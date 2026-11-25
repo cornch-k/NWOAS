@@ -1,0 +1,139 @@
+File /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/data/bootlogo_128.png is a unknown type while file src-s264I/data/bootlogo_128.png is a unknown type
+File /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/data/bootlogo_256.png is a unknown type while file src-s264I/data/bootlogo_256.png is a unknown type
+File /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/data/bootlogo_48.png is a unknown type while file src-s264I/data/bootlogo_48.png is a unknown type
+diff -ruN --exclude build /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/display.c src-s264I/src/display.c
+--- /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/display.c	2026-11-16 19:59:20
++++ src-s264I/src/display.c	2026-11-26 00:30:33
+@@ -3,6 +3,7 @@
+ #include "../build/build_cfg.h"
+ 
+ #include "display.h"
++#include "nwoas_latch.h"
+ #include "adt.h"
+ #include "assert.h"
+ #include "dcp.h"
+@@ -1138,6 +1139,9 @@
+     u32 synthetic_id;
+     u32 applied_swap_id;
+     u64 applied_ticks;
++    /* NWOAS g262U: the applied id the last modeset replaced (nwoas_latch.h) */
++    u32 superseded_swap_id;
++    u64 superseded_latches, latch_mismatches;
+     u64 submit_ticks;
+     u64 latch_ticks;
+     bool clean;
+@@ -1458,6 +1462,10 @@
+             return 0;
+         if (r != DCP_IB_SWAP_ASYNC_APPLIED)
+             return nwsvc_fail("swap of the active surface", r);
++        /* NWOAS g262U: a present applied or retired before this modeset keeps a
++         * way to latch (it waited on the id replaced here). */
++        nwsvc.superseded_swap_id =
++            nwoas_latch_supersede(nwsvc.applied_swap_id, (u32)nwsvc.swap->swap_id);
+         nwsvc.applied_swap_id = nwsvc.swap->swap_id;
+         nwsvc.applied_ticks = get_ticks();
+         nwsvc.seq_us = ticks_to_usecs(get_ticks() - nwsvc.seq_start);
+@@ -1797,9 +1805,23 @@
+ /* Time-based LATCHED: APPLIED (SWAP_END reply) + the configured delay. */
+ int display_nwoas_svc_latch_poll(u32 expected_swap_id)
+ {
+-    if (!expected_swap_id || expected_swap_id != nwsvc.applied_swap_id)
+-        return -2;
+-    return get_ticks() - nwsvc.applied_ticks >= nwsvc.latch_ticks ? 1 : 0;
++    int r = nwoas_latch_decide(expected_swap_id, nwsvc.applied_swap_id, nwsvc.superseded_swap_id,
++                               get_ticks() - nwsvc.applied_ticks >= nwsvc.latch_ticks);
++    if (r == 1 && expected_swap_id != nwsvc.applied_swap_id) {
++        /* NWOAS g262U: latched by the modeset that replaced its id */
++        nwsvc.superseded_latches++;
++        if (nwsvc.superseded_latches <= 8 || !(nwsvc.superseded_latches & 0xff))
++            printf("display: NWOAS-DCP-G262U present %#x latched by modeset swap_id=%#x (#%lu)\n",
++                   expected_swap_id, nwsvc.applied_swap_id, nwsvc.superseded_latches);
++    } else if (r == -2) {
++        nwsvc.latch_mismatches++;
++        if (nwsvc.latch_mismatches <= 8 || !(nwsvc.latch_mismatches & 0xff))
++            printf("display: NWOAS-DCP-G262U latch MISMATCH expected=%#x applied=%#x superseded=%#x "
++                   "(#%lu)\n",
++                   expected_swap_id, nwsvc.applied_swap_id, nwsvc.superseded_swap_id,
++                   nwsvc.latch_mismatches);
++    }
++    return r;
+ }
+ 
+ /* RELEASE: put the POST framebuffer back before the pool is unmapped
+diff -ruN --exclude build /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/hv_agx_scanout_broker.c src-s264I/src/hv_agx_scanout_broker.c
+--- /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/hv_agx_scanout_broker.c	2026-11-16 19:34:27
++++ src-s264I/src/hv_agx_scanout_broker.c	2026-11-26 00:30:33
+@@ -542,6 +542,11 @@
+         return false;
+     broker->result = HV_AGX_SCANOUT_RESULT_PRESENT_FAILED;
+     broker->irq_status |= HV_AGX_SCANOUT_IRQ_ERROR;
++    /* NWOAS g262U: the failure is reported once (RESULT + IRQ_ERROR, no
++     * IRQ_LATCHED).  Do not keep applied != latched afterwards: that refused
++     * every later PRESENT and SET_POWER as BUSY with nothing left to clear it
++     * (2026-11-20, bugcheck 0x116 after a monitor reconnect). */
++    broker->latched_sequence = sequence;
+     return true;
+ }
+ 
+diff -ruN --exclude build /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/nwoas_latch.h src-s264I/src/nwoas_latch.h
+--- /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/nwoas_latch.h	1970-01-01 09:00:00
++++ src-s264I/src/nwoas_latch.h	2026-11-26 00:30:33
+@@ -0,0 +1,36 @@
++/* NWOAS g262U: the LATCHED decision of the DCP scanout service, kept free of
++ * hardware access so the host test (nwoas_scripts/hv-latch-g262U/hosttest)
++ * compiles the same code.
++ *
++ * Background (2026-11-20, bugcheck 0x116 after a monitor reconnect): a present
++ * retired during an S254 reconnect gets a synthetic id; the reconnect's modeset
++ * then swaps the active surface itself and replaces the applied id with its
++ * own.  The service asked "is <the present's id> latched" and got "wrong id",
++ * the broker raised IRQ_ERROR and kept applied != latched, so every later
++ * PRESENT was refused as BUSY and Windows' display driver stopped for good. */
++#ifndef NWOAS_LATCH_H
++#define NWOAS_LATCH_H
++
++/* The id a modeset replaces: remembered only when it differs from the new one. */
++static inline unsigned int nwoas_latch_supersede(unsigned int previous, unsigned int now)
++{
++    return previous && previous != now ? previous : 0u;
++}
++
++/* 1 = latched, 0 = not yet, -2 = not this present.
++ * `superseded` is the applied id the last modeset replaced: the modeset showed
++ * the active surface again, which is that present's surface, so the present
++ * counts as latched as soon as the modeset is applied. */
++static inline int nwoas_latch_decide(unsigned int expected, unsigned int applied,
++                                     unsigned int superseded, int delay_elapsed)
++{
++    if (!expected)
++        return -2;
++    if (expected == applied)
++        return delay_elapsed ? 1 : 0;
++    if (expected == superseded)
++        return 1;
++    return -2;
++}
++
++#endif
+diff -ruN --exclude build /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/nwoas_s264_plan.c src-s264I/src/nwoas_s264_plan.c
+--- /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/nwoas_s264_plan.c	2026-11-26 00:29:17
++++ src-s264I/src/nwoas_s264_plan.c	2026-11-26 00:30:57
+@@ -569,7 +569,7 @@
+     c->max_transfer = 1048576;
+     c->agx_mode = 2;                /* NWOAS_AGX_MODE=mediate */
+     c->agx_local_ipa = 0xa00000000ULL;
+-    c->agx_pool_ipa = 0;
++    c->agx_pool_ipa = 0xd00000000ULL; /* s264I: daily S269 NWOAS_S269_POOL=1 (4 GiB pool window) */
+     c->agx_scanout_intid = 889;
+     c->agx_base_pstate = 3;
+     c->agx_cfg_flags = 0x2;         /* NWOAS_AGX_DCP_SERVICE=1 */
+@@ -578,6 +578,9 @@
+     c->nvme_qd = 32ULL | (1ULL << 32); /* s264C: S268 default NWOAS_NVME_QD=32, QD_IRQ=1 */
+     c->audio_prot = S264_AUDIO_PROT_MODERATE; /* s264E: NWOAS_AUDIO_PROT=moderate (user decision,
+                                                * = what every delivery wrapper passes) */
++    /* s264I: daily S268/S269 power defaults NWOAS_PWR_WFI=1 + NWOAS_PWR_SECTICK=100 (agxdcp-s268:80-81):
++     * flags WFI_SLEEP (1 << 0) | SEC_TICK (1 << 1), sec_tick_hz 100 in bits 23:8 (nwoas_pwr.h:39-40). */
++    c->pwr = 0x3ULL | (100ULL << 8);
+ }
+ 
+ /* ------------------------------------------------------------------ s264C lower */

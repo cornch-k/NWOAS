@@ -522,3 +522,40 @@ bash /Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/standalone-s264/s264-dryru
 - 카드 명령 대조(`ANALYSIS-1tr-card-20261121.md`) → 막다른 줄 3곳 + 스텁 `step2.sh` 확인 1줄을 PLAN 8장에 반영.
 - `watch-after-go1.sh` 손 없는 시험(`runs/watchtest-*.txt`): W4 뒤 D4 대기에서 `--rollback` → `GO1-WATCH D4-BACK`(rc 0), 이어서 그냥 실행 → `ST1-S268 DONE … VERDICT=PASS` → `GO1-WATCH KEEP`(rc 0). 1TR 뒤 판정 경로 전체가 실기에서 돎(1단계 표시 검사는 D4라서 통과하는 쪽만 확인).
 - 시험 뒤 맥미니는 S268(풀 끔)로 켜져 있음.
+
+## 19. s264I — 맥북 없이 켜는 실행기를 평소 구성에 맞춤 (2026-11-26) [빌드만]
+
+결론: 맥북 없이 켜는 실행기를 평소 구성(S269)과 같은 하이퍼바이저 고침·전력 기본값·GPU 풀로 맞춘 s264I를 만들었습니다. 두 번 빌드해 같았고 호스트 시험은 모두 통과했습니다. 맥미니에서는 아직 한 번도 돌리지 않았습니다.
+
+| 부분 | s264G (11-21 리허설) | s264I | 평소 S269 |
+|---|---|---|---|
+| 하이퍼바이저 고침 | g262Q 계열 | + PMU 사이클 계수기(g262T) + 화면 재연결 경합(g262U) | g262U |
+| 페이로드 | S261 | S280 | S280 |
+| 전력 `pwr` 기본값 | 0 (모두 끔) | `0x6403` = WFI + 보조 틱 100 Hz | `NWOAS_PWR_WFI=1`, `NWOAS_PWR_SECTICK=100` |
+| GPU 풀 `agx_pool_ipa` 기본값 | 0 | `0xd00000000` | `NWOAS_S269_POOL=1` |
+| 설정 구조체 | 192 B, 깃발 `0xbeff` | 같음 | — |
+
+- 바이너리 `out-s264I/m1n1-s264I-agx-hv2-standalone.bin` (2,605,056 B, sha256 `35db01bfe1cc81e89a9474c578d1ec23645e063fd82a702ce637aecb274ce140`), 패치 `out-s264I/hv2-s264H-to-s264I.patch` (sha256 `ac6915d4…b2b2`) = g262U 패치 그대로 + `s264_default_config()` 두 줄. 지문 목록 `out-s264I/SHA256SUMS`.
+- 재현: `bash build-s264i.sh <새 폴더>` (s264A~I 전부, 지문 대조 포함). `pmu-cyc/build-pmu.sh s264H`는 `BASE_WORK` 없이 돌리면 바탕 폴더의 상위 폴더가 없어 첫 줄에서 멈추므로, `build-s264i.sh`는 s264G를 먼저 만들고 `BASE_WORK`로 넘깁니다.
+- 평소 실행기와의 차이 대조: `agxdcp-s269-guest-test.sh`의 모든 `export`·`-m` 모듈·고정 지문을 보았고, 쓰는 모듈 파일은 모두 s264G(11-20 04:07)보다 먼저 고쳐진 것이라 위 네 가지 말고는 다른 것이 없습니다. 풀 겹침 검사는 소리 창, 와이파이·블루투스 제어 페이지 모두 C에 있습니다(`nwoas_s264_plan.c` 1281~1300줄, Python `audio_module.py:157`·`bt_module.py:52`와 같은 범위).
+
+호스트 시험(기록 `runs/s264i-build-20261126/`)
+
+| 시험 | 결과 |
+|---|---|
+| 두 번 빌드 지문 (s264A~H 재현 포함) | 같음, 경고 44개 |
+| `test_latch` (g262U) / `test_pmu_filter` (g262T) | 18/18 / 6/6 |
+| 바이너리 `PMCR1_EL12` 읽기·쓰기 명령 / `NWOAS-DCP-G262U` 문자열 | 2·1개 / 2개 |
+| 옛 설정: s264G 호스트 시험 전체를 s264H + g262U 소스에 | PASS |
+| 새 평소 설정: `s264i_offline_test.py` (s264G 시험 전체를 Python 쪽 풀 `0xd00000000`·설정 `pack_config_i`로, C 기본값 바이트, 전력 12가지 + 평소 경우, 음성 대조 4개) | 6/6 SAME, PASS |
+| 음성 대조: Python 풀 0 대 C 기본값 | GPU 설정 블록 +0x24에서 DIFF로 잡힘 |
+
+실기 단계(맥미니 필요, 아직 안 함 — 처음 올리는 하이퍼바이저 판이므로 콘치님이 계실 때만)
+- (가) `run-s264i-compare-slot.sh <옛 .out> <옛 .link>`: C 미리보기 대 Python(평소 S269 환경), 게스트 시작 안 함. 끝나면 S269 평소 부팅.
+- (나) `run-s264i-launch-slot.sh <옛 .out> <옛 .link>`: C가 Windows 시작. 새 스위치 `S264I_NO_POOL=1`(풀 끔), `S264I_PWR0=1`(전력 0 = s264G 동작), 그 밖에 `S264C_*`~`S264F_*`.
+- 첫 (나)는 나눠서 권합니다: ① `S264I_NO_POOL=1 S264I_PWR0=1`(s264G와 같은 동작 + 새 하이퍼바이저·S280) → ② 풀만 끔(전력 기본값) → ③ 기본값 전부.
+- 0이 아닌 전력 설정과 풀은 C 실행기에서 돈 적이 없습니다(Python 실행기에서는 평소 구성으로 돎).
+
+풀 끈 부팅(드라이버 설치)
+- 맥북 없이 켤 때 ESP에 설정 파일이 없으면 C 기본값(풀 켬)을 씁니다. 풀을 끄려면 `python3 -I s264i_make_cfg.py --no-pool <파일>`로 만든 192 B 파일을 ESP `m1n1/nwoas-s264.cfg`에 둡니다(기본값과 풀 칸 1바이트만 다름). 4-2 배치(인계 4장 3번) 때 함께 정합니다.
+- 맥북 연결 부팅에서는 지금처럼 `NWOAS_S269_POOL=0`입니다.
