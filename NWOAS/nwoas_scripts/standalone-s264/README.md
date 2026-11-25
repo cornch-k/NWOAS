@@ -622,3 +622,24 @@ bash /Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/standalone-s264/s264-dryru
 - 카드에서 실제와 달랐던 점: Windows를 종료해도 본체는 꺼지지 않고 맥북 연결 대기로 돌아오므로, 0)에서 전원 버튼 10초로 먼저 꺼야 합니다. 스텁 이름은 이번에 `Windows 1`이었습니다.
 - 되돌리기는 쓰지 않았습니다. 되돌리기 줄: `sh "/Volumes/Windows 1/Finish Installation.app/Contents/Resources/step2.sh"`.
 - 남은 것: 4-2 배치(ESP `m1n1/boot.bin`을 새 판 s264I + `nwoas_autostart=3`으로, 페이로드 S280으로).
+
+## 22. 스마트 앱 컨트롤이 테스트 서명 드라이버 4개를 막음 (2026-11-26 01:33~) [사실, 끄기는 콘치님 확인 전]
+
+결론: 와이파이·블루투스·소리·GPU가 안 되는 원인은 Windows 스마트 앱 컨트롤입니다. 01:31:55에 평가 모드에서 켜짐으로 바뀌었고, 01:33 부팅부터 테스트 서명한 우리 드라이버 네 개를 막습니다. s264I, 자동 시작 길, 오늘 고친 것과는 무관하고, 맥북 연결 평소 부팅도 같습니다. 끄는 것은 보안 설정 변경이라 콘치님 확인 뒤에 합니다.
+
+| 근거 (읽기 전용 작업 `jobs/T8`~`T11`) | 값 |
+|---|---|
+| 레지스트리 `HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy\VerifiedAndReputablePolicyState` | 1 |
+| CodeIntegrity 01:31:55 | 정책 `VerifiedAndReputableDesktopEvaluation`(평가) → `VerifiedAndReputableDesktop`(적용)으로 갱신 (3101·3105·3099) |
+| CodeIntegrity 01:33:20 | 3004(파일 해시 없음), 3077("Authenticode signing level" 미달), 3118("Smart App Control Block") — AppleAgxRenderAdmission.sys, NwoasAudio.sys, nwbt4378.sys, nwoa4378 계열 |
+| System 219 | 01:33:20부터 매 부팅 네 장치(APPL0002, NWAU0001, NWOA5F69, NWOA4378) "로드하지 못함, 상태 0xC000026C" (01:21 부팅까지는 없음) |
+| 장치 상태 (01:43 평소 부팅) | 네 장치 모두 `CM_PROB_DRIVER_FAILED_LOAD` |
+| 테스트 서명 / 메모리 무결성 | `testsigning Yes` / VBS·HVCI 꺼짐 |
+| 평가 정책이 있던 기간 | CodeIntegrity 기록 시작(11-19 08:08)부터 |
+| 평소와 같은 것(무관) | "알 수 없는 장치" `ACPI\APPL8900\0`·`ACPI\APPL0100\0`(드라이버 없음), CPU 이름 "Not Specified" |
+
+끄기와 되돌리기 (Microsoft 문서 확인)
+- [사실: Microsoft "App & browser control" 도움말] 평가 모드에서는 아무것도 막지 않고, 적합하다고 판단하면 자동으로 켜집니다. 평가가 끝났거나 손으로 켜고 끈 뒤에는 Windows를 다시 설치·초기화하지 않으면 평가 모드로 돌아갈 수 없습니다.
+- 끄는 방법: Windows 보안 → 앱 및 브라우저 컨트롤 → 스마트 앱 컨트롤 설정 → 끔. 레지스트리 값 0 + 재부팅으로 끄는 방법은 Microsoft 공식 문서에서 확인하지 못했습니다(제3자 글에만 있음).
+- 다시 켜기: 출처마다 다릅니다. 예전 안내는 "끄면 초기화·재설치 전에는 다시 켤 수 없음"이고, 최근 업데이트 뒤에는 Windows 보안에서 다시 켤 수 있다는 글(Microsoft Q&A, 제3자)이 있습니다. 이 빌드에서 되는지는 확인하지 못했습니다.
+- 끄면 노출되는 것: Windows가 평판·서명이 확인되지 않은 앱과 드라이버를 미리 막지 않습니다(SmartScreen·Defender 백신은 그대로).
