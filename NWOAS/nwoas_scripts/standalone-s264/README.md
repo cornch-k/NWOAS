@@ -606,3 +606,19 @@ bash /Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/standalone-s264/s264-dryru
 - ④ C 실행 + 시작 작업 (2026-11-26 01:04:55, `logs/s264i-launch-20261126-010515.*`): 콘치님이 작업 관리자에서 GPU를 확인하셨습니다(눈 확인).
   - 맥북 쪽 기록: 기본값(`0xbeff`, pwr `0x6403`, 풀 `0xd00000000`), 102 ops, 계수기 14·1·39·2·14·7, 넘어온 예외 0번, `POLICY pol=1 … fatal=0`, `S264C LOWER` 12줄, `pool window v1 IPA=0xd00000000`, `MEDIATE armed … pool=1`, `flags=0x3`, EL2 예외 0줄.
   - 그 부팅의 `d28-boot.log` 줄은 아직 읽지 않았습니다(1TR 때문에 맥미니를 바로 껐음). 다음 평소 부팅에서 `jobs/T3-d28-boot-log.cmd`로 읽어 기록 근거로 남깁니다.
+
+## 1TR 등록 (2026-11-26 01:1x~01:24) [사실]
+
+결론: 1단계 `stage1.bin`을 스텁 `Windows 1`에 등록했고, 첫 부팅 판정이 `GO1-WATCH KEEP`입니다. 이제 전원을 켜면 iBoot → 1단계 → ESP `m1n1/boot.bin`(D4) 순서로 뜹니다. ESP의 boot.bin이 아직 D4라서 Windows를 띄우는 것은 지금도 맥북입니다(4-2 배치 전).
+
+| 단계 | 결과 |
+|---|---|
+| 3) ESP 확인 | `disk0s4`, Partition UUID 일치 (콘치님 확인) |
+| 4) 연결 | `diskutil mount readOnly disk0s4` 성공, Mount Point `/Volumes/SYSTEM` (13.5 복구에서 readOnly 옵션이 됨) |
+| 4-1) 스텁 step2.sh | `/Volumes/Windows 1/…/step2.sh`의 shasum 0줄. `/Volumes`에는 Windows, Windows 1, Windows - Data가 보임 |
+| 5) go1.sh | CHECK commands present / stage1.bin 2,097,152 B MD5 d01ab86bf4867f457d839cb4d6811dce / stub `/Volumes/Windows 1` / paired 1TR C15A9C5D-F2F8-486D-95CA-F47E3C47A7CD → Enter → GO1-DONE (사진: 콘치님 휴대폰) |
+| 6) 판정 (`runs/go1-watch-20261126-012051.txt`) | 다시 시작 11 s 뒤 프록시, `chosen.asahi,m1n1-stage1-version=stage1-s264G`, 대체 프록시 아님, D4 신원·배치 검사 통과, S268 DONE, QD ON, Q1S·Q2 PASS, chkdsk 0, 디스크 오류 0 → `GO1-WATCH KEEP` (01:24:03) |
+
+- 카드에서 실제와 달랐던 점: Windows를 종료해도 본체는 꺼지지 않고 맥북 연결 대기로 돌아오므로, 0)에서 전원 버튼 10초로 먼저 꺼야 합니다. 스텁 이름은 이번에 `Windows 1`이었습니다.
+- 되돌리기는 쓰지 않았습니다. 되돌리기 줄: `sh "/Volumes/Windows 1/Finish Installation.app/Contents/Resources/step2.sh"`.
+- 남은 것: 4-2 배치(ESP `m1n1/boot.bin`을 새 판 s264I + `nwoas_autostart=3`으로, 페이로드 S280으로).
