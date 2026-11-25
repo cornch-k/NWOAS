@@ -535,7 +535,7 @@ bash /Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/standalone-s264/s264-dryru
 | GPU 풀 `agx_pool_ipa` 기본값 | 0 | `0xd00000000` | `NWOAS_S269_POOL=1` |
 | 설정 구조체 | 192 B, 깃발 `0xbeff` | 같음 | — |
 
-- 바이너리 `out-s264I/m1n1-s264I-agx-hv2-standalone.bin` (2,605,056 B, sha256 `35db01bfe1cc81e89a9474c578d1ec23645e063fd82a702ce637aecb274ce140`), 패치 `out-s264I/hv2-s264H-to-s264I.patch` (sha256 `ac6915d4…b2b2`) = g262U 패치 그대로 + `s264_default_config()` 두 줄. 지문 목록 `out-s264I/SHA256SUMS`.
+- 바이너리 `out-s264I/m1n1-s264I-agx-hv2-standalone.bin` (2,605,056 B, sha256 `35db01bfe1cc81e89a9474c578d1ec23645e063fd82a702ce637aecb274ce140`), 패치 `out-s264I/hv2-s264H-to-s264I.patch` (sha256 `b240f0ff…5164`) = g262U 패치 그대로 + `s264_default_config()` 두 줄. 지문 목록 `out-s264I/SHA256SUMS`.
 - 재현: `bash build-s264i.sh <새 폴더>` (s264A~I 전부, 지문 대조 포함). `pmu-cyc/build-pmu.sh s264H`는 `BASE_WORK` 없이 돌리면 바탕 폴더의 상위 폴더가 없어 첫 줄에서 멈추므로, `build-s264i.sh`는 s264G를 먼저 만들고 `BASE_WORK`로 넘깁니다.
 - 평소 실행기와의 차이 대조: `agxdcp-s269-guest-test.sh`의 모든 `export`·`-m` 모듈·고정 지문을 보았고, 쓰는 모듈 파일은 모두 s264G(11-20 04:07)보다 먼저 고쳐진 것이라 위 네 가지 말고는 다른 것이 없습니다. 풀 겹침 검사는 소리 창, 와이파이·블루투스 제어 페이지 모두 C에 있습니다(`nwoas_s264_plan.c` 1281~1300줄, Python `audio_module.py:157`·`bt_module.py:52`와 같은 범위).
 
@@ -555,6 +555,15 @@ bash /Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/standalone-s264/s264-dryru
 - (나) `run-s264i-launch-slot.sh <옛 .out> <옛 .link>`: C가 Windows 시작. 새 스위치 `S264I_NO_POOL=1`(풀 끔), `S264I_PWR0=1`(전력 0 = s264G 동작), 그 밖에 `S264C_*`~`S264F_*`.
 - 첫 (나)는 나눠서 권합니다: ① `S264I_NO_POOL=1 S264I_PWR0=1`(s264G와 같은 동작 + 새 하이퍼바이저·S280) → ② 풀만 끔(전력 기본값) → ③ 기본값 전부.
 - 0이 아닌 전력 설정과 풀은 C 실행기에서 돈 적이 없습니다(Python 실행기에서는 평소 구성으로 돎).
+- 통과 기준(감시 도구의 `logs/s264i-launch-*.log`와 진단 출력 `.vuart`):
+
+| 단계 | 기준 |
+|---|---|
+| 전부 | 바탕화면, 맥북으로 넘어온 사건 0번(①은 `S264C LOWER` 줄만), `Exception taken from EL2` 0줄, 계수기 14·1·39·2·14·7 |
+| ② 전력 | `.vuart`에 `NWOAS-PWR S260 config flags=0x3 sectick_hz=100 … (S264F C)` |
+| ③ 풀 | `.vuart`에 `NWOAS-AGX: pool window v1 IPA=0xd00000000 bytes=0x100000000`와 `MEDIATE armed: … pool=1` (평소 래퍼 `run-s269.sh:65`와 같은 판정) |
+
+- 미결 [사실: 코드·기록]: 평소 래퍼는 부팅마다 작업 통로로 GPU 다시 켜기(`agx-s248/jobs/D28-rearm.cmd` = `G3Armed=1` + 장치 다시 시작)를 돌립니다. C 실행기 부팅에는 작업 통로가 없고, Windows 시작 작업 `jobs/T1-install-d28-boot-task.cmd`는 준비만 했을 뿐 설치하지 않았습니다(10장). 그래서 ③에서 하이퍼바이저의 풀 창은 마련돼도, GPU 드라이버가 켜져 그 창을 쓰는지는 이 시험으로 알 수 없습니다. 맥북 없이 GPU 가속까지 쓰려면 D28을 부팅 때 돌릴 방법을 정해야 합니다.
 
 풀 끈 부팅(드라이버 설치)
 - 맥북 없이 켤 때 ESP에 설정 파일이 없으면 C 기본값(풀 켬)을 씁니다. 풀을 끄려면 `python3 -I s264i_make_cfg.py --no-pool <파일>`로 만든 192 B 파일을 ESP `m1n1/nwoas-s264.cfg`에 둡니다(기본값과 풀 칸 1바이트만 다름). 4-2 배치(인계 4장 3번) 때 함께 정합니다.

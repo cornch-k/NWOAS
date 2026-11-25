@@ -1,9 +1,9 @@
-File /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/data/bootlogo_128.png is a unknown type while file src-s264I/data/bootlogo_128.png is a unknown type
-File /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/data/bootlogo_256.png is a unknown type while file src-s264I/data/bootlogo_256.png is a unknown type
-File /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/data/bootlogo_48.png is a unknown type while file src-s264I/data/bootlogo_48.png is a unknown type
-diff -ruN --exclude build /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/display.c src-s264I/src/display.c
---- /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/display.c	2026-11-16 19:59:20
-+++ src-s264I/src/display.c	2026-11-26 00:30:33
+File a/data/bootlogo_128.png is a unknown type while file b/data/bootlogo_128.png is a unknown type
+File a/data/bootlogo_256.png is a unknown type while file b/data/bootlogo_256.png is a unknown type
+File a/data/bootlogo_48.png is a unknown type while file b/data/bootlogo_48.png is a unknown type
+diff -ruN --exclude build a/src/display.c b/src/display.c
+--- a/src/display.c	2026-11-16 19:59:20
++++ b/src/display.c	2026-11-26 00:42:55
 @@ -3,6 +3,7 @@
  #include "../build/build_cfg.h"
  
@@ -60,9 +60,9 @@ diff -ruN --exclude build /private/tmp/claude-501/-Users-angigyeom--claude-spare
  }
  
  /* RELEASE: put the POST framebuffer back before the pool is unmapped
-diff -ruN --exclude build /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/hv_agx_scanout_broker.c src-s264I/src/hv_agx_scanout_broker.c
---- /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/hv_agx_scanout_broker.c	2026-11-16 19:34:27
-+++ src-s264I/src/hv_agx_scanout_broker.c	2026-11-26 00:30:33
+diff -ruN --exclude build a/src/hv_agx_scanout_broker.c b/src/hv_agx_scanout_broker.c
+--- a/src/hv_agx_scanout_broker.c	2026-11-16 19:34:27
++++ b/src/hv_agx_scanout_broker.c	2026-11-26 00:42:55
 @@ -542,6 +542,11 @@
          return false;
      broker->result = HV_AGX_SCANOUT_RESULT_PRESENT_FAILED;
@@ -75,9 +75,9 @@ diff -ruN --exclude build /private/tmp/claude-501/-Users-angigyeom--claude-spare
      return true;
  }
  
-diff -ruN --exclude build /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/nwoas_latch.h src-s264I/src/nwoas_latch.h
---- /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/nwoas_latch.h	1970-01-01 09:00:00
-+++ src-s264I/src/nwoas_latch.h	2026-11-26 00:30:33
+diff -ruN --exclude build a/src/nwoas_latch.h b/src/nwoas_latch.h
+--- a/src/nwoas_latch.h	1970-01-01 09:00:00
++++ b/src/nwoas_latch.h	2026-11-26 00:42:55
 @@ -0,0 +1,36 @@
 +/* NWOAS g262U: the LATCHED decision of the DCP scanout service, kept free of
 + * hardware access so the host test (nwoas_scripts/hv-latch-g262U/hosttest)
@@ -115,9 +115,9 @@ diff -ruN --exclude build /private/tmp/claude-501/-Users-angigyeom--claude-spare
 +}
 +
 +#endif
-diff -ruN --exclude build /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/nwoas_s264_plan.c src-s264I/src/nwoas_s264_plan.c
---- /private/tmp/claude-501/-Users-angigyeom--claude-spares-spare-gHojJ8/efc5c7f5-8797-4e5f-9e63-b17ba2ff774f/scratchpad/w-s264H/src-s264H/src/nwoas_s264_plan.c	2026-11-26 00:29:17
-+++ src-s264I/src/nwoas_s264_plan.c	2026-11-26 00:30:57
+diff -ruN --exclude build a/src/nwoas_s264_plan.c b/src/nwoas_s264_plan.c
+--- a/src/nwoas_s264_plan.c	2026-11-26 00:41:47
++++ b/src/nwoas_s264_plan.c	2026-11-26 00:42:55
 @@ -569,7 +569,7 @@
      c->max_transfer = 1048576;
      c->agx_mode = 2;                /* NWOAS_AGX_MODE=mediate */

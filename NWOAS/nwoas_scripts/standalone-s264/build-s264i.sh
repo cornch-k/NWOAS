@@ -13,9 +13,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 WORK="${1:?usage: build-s264i.sh <new work dir>}"
 [ -e "$WORK" ] && { echo "work dir exists: $WORK"; exit 2; }
-PATCH="$HERE/out-s264I/hv2-s264H-to-s264I.patch"; P_SHA=ac6915d47c159a1ef8079b94cfbf360a7cc6057980ea72ad4b3c6527d3e8b2b2
+PATCH="$HERE/out-s264I/hv2-s264H-to-s264I.patch"; P_SHA=b240f0ffb2413b3a80673220e82cb8c0c49405680204b6b36a84551b158e5164
 H_SHA=e5070a2e3268a04cb0571c96e4ea2ee382efdcf154c6699ee291a0c9ff466949
-I_SHA="${S264I_EXPECT_SHA:-}"
+I_SHA="${S264I_EXPECT_SHA:-35db01bfe1cc81e89a9474c578d1ec23645e063fd82a702ce637aecb274ce140}"
 [ "$(shasum -a 256 "$PATCH" | awk '{print $1}')" = "$P_SHA" ] || { echo 'STOP: hv2-s264H-to-s264I.patch differs from the recorded one'; exit 2; }
 mkdir -p "$WORK"
 H="${H_WORK:-}"
