@@ -643,3 +643,20 @@ bash /Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/standalone-s264/s264-dryru
 - 끄는 방법: Windows 보안 → 앱 및 브라우저 컨트롤 → 스마트 앱 컨트롤 설정 → 끔. 레지스트리 값 0 + 재부팅으로 끄는 방법은 Microsoft 공식 문서에서 확인하지 못했습니다(제3자 글에만 있음).
 - 다시 켜기: 출처마다 다릅니다. 예전 안내는 "끄면 초기화·재설치 전에는 다시 켤 수 없음"이고, 최근 업데이트 뒤에는 Windows 보안에서 다시 켤 수 있다는 글(Microsoft Q&A, 제3자)이 있습니다. 이 빌드에서 되는지는 확인하지 못했습니다.
 - 끄면 노출되는 것: Windows가 평판·서명이 확인되지 않은 앱과 드라이버를 미리 막지 않습니다(SmartScreen·Defender 백신은 그대로).
+
+### 22.1 스마트 앱 컨트롤 끄기 (2026-11-26 01:50, 콘치님 이 세션에서 직접 승인) [사실]
+
+- 끄기 전 기준값(`runs/sac-20261126/before-ci-policy.txt`): `VerifiedAndReputablePolicyState=1`, `SAC_PreviousState=2`, `SAC_EnforcementReason=1`, `EmodePolicyRequired=0`, `SkuPolicyRequired=0`.
+- 바꾼 것은 값 하나: 작업 `jobs/T13-sac-off.cmd`로 `VerifiedAndReputablePolicyState=0`, 다시 읽어 0 확인(`runs/sac-20261126/sac-off-write.txt`). 다른 보호 기능(Defender, SmartScreen, 메모리 무결성)은 건드리지 않음.
+- W4 → 평소 구성(S269) 01:54:00 `S269 DONE … pool=1 el2_exc=0`. 확인 작업 `jobs/T14-after-sac-off.cmd`(`runs/sac-20261126/after-sac-off-verify.txt`):
+
+| 항목 | 결과 |
+|---|---|
+| 이번 부팅 System 219 / CodeIntegrity 3077 / 3118 | 0 / 0 / 0 |
+| 값 (재부팅 뒤) | 0 |
+| 소리 NWAU0001, 블루투스 NWOA5F69, 와이파이 NWOA4378 | OK |
+| 와이파이 | 어댑터 Up 866.5 Mbps, 8.8.8.8 핑 성공 |
+| GPU APPL0002 | `CM_PROB_FAILED_POST_START`. D28 뒤 시작 단계 8~10에서 `0xC0000483`으로 실패. 드라이버 차단은 풀렸음(219 없음) |
+
+- GPU 시작 실패는 같은 시각 콘치님이 맥미니 모니터 전원을 끄신 것과 겹칩니다. 화면이 없어 시작이 실패한 것인지는 확인하지 못했습니다 [가설]. 모니터를 켠 뒤 D28(또는 다시 시작)로 다시 확인합니다.
+- Windows 보안 화면에 "끔"으로 보이는지는 콘치님이 나중에 확인합니다.
