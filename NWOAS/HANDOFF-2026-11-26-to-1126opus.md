@@ -83,3 +83,19 @@
 | `nwoas_scripts/wifi-s258/ANALYSIS-fwstate-20261120.md` | 와이파이 근본 원인 |
 | `nwoas_scripts/pmu-cyc/README.md`, `hv-latch-g262U/README.md` | 클럭 표시, 화면 경합 고침 |
 | `ROADMAP-2026-11-17.md`, `research-20261117/roadmap/` | 전체 로드맵 |
+
+## 7. 1126opus 진행 기록 (2026-11-26 00:2x~01:1x)
+
+결론: 4장 1번(맥북 없이 켜는 실행기 새 판)이 실기까지 끝났고, 맥북 없이 켤 때 GPU를 켜는 Windows 시작 작업(1-2)도 설치·검증했습니다. 01:1x에 콘치님이 1TR(2번)로 들어가셨습니다.
+
+| 일 | 결과 | 기록 |
+|---|---|---|
+| 1번 새 판 s264I (s264H + g262U, C 기본값 풀 `0xd00000000`·전력 WFI·틱 100 Hz, S280) | 두 번 빌드 같음, 호스트 시험 PASS [사실] | `standalone-s264/README.md` 19장 |
+| (가) 미리보기 비교 | 11개 항목 SAME [사실] | README 20장 |
+| (나) C 실행 ①②③ | 모두 바탕화면, 기본값에서 넘어온 예외 0, 풀 창·전력 깃발 확인, 와이파이·소리 동작(콘치님 눈) [사실] | README 20장 |
+| 1-2 GPU 시작 작업 `NWOAS-S264-D28` (부팅마다 D28, 블루스크린·끄기 파일·이미 켜짐이면 건너뜀) | noD28 부팅에서 혼자 GPU 켬, 평소 부팅에서 건너뜀 [사실] | README 21장 |
+| ④ 시작 작업을 깐 뒤 C 실행 | 작업 관리자에 GPU 잡힘(콘치님 눈), 맥북 쪽 기록 정상 [사실]. 그 부팅의 `d28-boot.log` 줄은 아직 안 읽음 | README 21장 |
+
+- 맥미니 Windows에 시작 작업 `NWOAS-S264-D28`이 깔려 있습니다(`C:\NWOAS\s264\D28-boot.ps1`). 끄려면 `C:\NWOAS\s264\d28-off` 파일을 두거나 `standalone-s264/jobs/T2-remove-d28-boot-task.cmd`.
+- 남은 것: 다음 평소 부팅에서 `T3-d28-boot-log.cmd`로 ④ 부팅 줄 읽기, 3번 4-2 배치 때 ESP의 실행기·페이로드를 s264I·S280으로 바꾸기(풀 끈 부팅용 192 B 설정 파일은 `s264i_make_cfg.py --no-pool`).
+- 공개 저장소: 커밋만, 푸시 안 함.

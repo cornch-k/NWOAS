@@ -583,9 +583,9 @@ bash /Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/standalone-s264/s264-dryru
 - 각 회차 뒤 감시 도구가 `Errno 6`(USB 끊김) Traceback으로 끝나는 것은 콘치님이 다시 시작을 누른 결과이고, 11-21과 같습니다.
 - 끝난 뒤 평소 구성으로 돌려놓음: `S269 DONE … pool=1 el2_exc=0` (00:57:18).
 
-## 21. 1-2 맥북 없이 켤 때 GPU 켜기 — Windows 시작 작업 (2026-11-26) [사실, C 실행 확인은 아직]
+## 21. 1-2 맥북 없이 켤 때 GPU 켜기 — Windows 시작 작업 (2026-11-26) [사실]
 
-결론: 맥북이 부팅마다 보내던 GPU 켜기(D28)를 Windows 시작 작업 `NWOAS-S264-D28`이 대신합니다. 작업은 맥미니 Windows에 설치돼 있습니다. 맥북 연결 부팅에서 시작 작업만으로 GPU가 켜지는 것과, 래퍼의 D28과 겹칠 때 한 번만 다시 시작되는 것을 확인했습니다. C 실행기로 켠 부팅에서 GPU 가속이 실제로 켜지는지는 아직 보지 않았습니다(콘치님 눈 필요).
+결론: 맥북이 부팅마다 보내던 GPU 켜기(D28)를 Windows 시작 작업 `NWOAS-S264-D28`이 대신합니다. 작업은 맥미니 Windows에 설치돼 있습니다. 맥북 연결 부팅에서 시작 작업만으로 GPU가 켜지는 것과, 래퍼의 D28과 겹칠 때 한 번만 다시 시작되는 것을 확인했습니다. C 실행기로 켠 부팅(④)에서도 작업 관리자에 GPU가 잡혔습니다(콘치님 눈 확인). 그 부팅의 시작 작업 기록 줄은 아직 읽지 않았습니다.
 
 - 왜 부팅마다 필요한가 [사실: 코드]: 드라이버가 시작할 때마다 `G3Armed` 값을 읽고 지웁니다(`port-j274/gpu/driver-p15/drivers/apple-agx/render-admission/src/lifecycle.c:65-110`). 값이 없으면 `STATUS_NOT_SUPPORTED`로 GPU 없이 뜹니다. 1회용으로 만든 이유는 코드에 적혀 있지 않습니다. 블루스크린 뒤 GPU 없이 뜨게 하는 안전장치로 보는 것은 [가설]이므로, 그 역할을 시작 작업이 대신합니다.
 - 설치: `jobs/T4-install-d28-boot-task-v2.cmd`(작업 통로로 한 번). 부팅 1분 뒤 SYSTEM으로 `C:\NWOAS\s264\D28-boot.ps1` 실행, 기록 `C:\NWOAS\s264\d28-boot.log`(모든 줄에 판정 전 장치 상태). 되돌리기 `T2`, 기록 보기 `T3`.
@@ -603,4 +603,6 @@ bash /Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/standalone-s264/s264-dryru
 
 - "이미 켜짐" 판정은 지난 부팅 값에 속지 않습니다. GPU 없이 시작이 실패한 부팅에서는 `stage=1`, `status=0xC00000BB`로 덮어써집니다(01:00 기록).
 - 알려진 한계: 맥북 없이 켜면 부팅 뒤 첫 1분 동안 GPU가 꺼져 있고, 그 뒤 화면이 한 번 깜빡입니다(장치 다시 시작). 줄이는 것은 4-2 배치 뒤에 봅니다.
-- 남은 확인(④): 시작 작업이 깔린 상태로 C 실행 ③(기본값)을 한 번 더 하고, 콘치님이 작업 관리자 GPU 탭이나 `edge://gpu`로 GPU 가속을 봅니다.
+- ④ C 실행 + 시작 작업 (2026-11-26 01:04:55, `logs/s264i-launch-20261126-010515.*`): 콘치님이 작업 관리자에서 GPU를 확인하셨습니다(눈 확인).
+  - 맥북 쪽 기록: 기본값(`0xbeff`, pwr `0x6403`, 풀 `0xd00000000`), 102 ops, 계수기 14·1·39·2·14·7, 넘어온 예외 0번, `POLICY pol=1 … fatal=0`, `S264C LOWER` 12줄, `pool window v1 IPA=0xd00000000`, `MEDIATE armed … pool=1`, `flags=0x3`, EL2 예외 0줄.
+  - 그 부팅의 `d28-boot.log` 줄은 아직 읽지 않았습니다(1TR 때문에 맥미니를 바로 껐음). 다음 평소 부팅에서 `jobs/T3-d28-boot-log.cmd`로 읽어 기록 근거로 남깁니다.
