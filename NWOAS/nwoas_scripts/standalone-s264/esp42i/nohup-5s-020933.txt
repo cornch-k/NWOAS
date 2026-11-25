@@ -1,0 +1,2 @@
+02:11:28 boot: 02:11:24 S269 DONE link=/Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/logs/agxmed1g-s249-20261126-020953.mmFPQY.link out=/Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/logs/launcher-agxdcp269-pool-20261126-020953.out log=/Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/logs/agxmed1g-s249-20261126-020953.mmFPQY pool=1 el2_exc=0
+02:11:33 ABORT deliver
