@@ -1,0 +1,2 @@
+01:34:22 boot: 01:34:19 S269 DONE link=/Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/logs/agxmed1g-s249-20261126-013248.xWaZO1.link out=/Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/logs/launcher-agxdcp269-pool-20261126-013248.out log=/Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/logs/agxmed1g-s249-20261126-013248.xWaZO1 pool=1 el2_exc=0
+01:34:42 ESP41 FAIL

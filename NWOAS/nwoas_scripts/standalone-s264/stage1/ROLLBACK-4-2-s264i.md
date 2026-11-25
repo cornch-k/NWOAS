@@ -36,3 +36,23 @@
 3. ①의 도우미를 만들어 리허설 상태에서 시험: `stage1-42i`로 s264I 프록시를 띄우고 3초 안에 붙어 D4 되올림 → 평소 래퍼.
 4. ②·③용 `.cmd` 두 개를 Windows에 넣음(작업 통로).
 5. 그 뒤에 배치: `esp42i/run-esp42i-boot-copy.sh` (`boot.bin` 교체, 원래 D4는 `C:\NWOAS\drop\esp-4-2i\before\boot.bin`).
+
+## 5. 최후의 길 (위에서부터 차례로)
+
+| 순서 | 상황 | 할 일 |
+|---|---|---|
+| (가) | 맥북이 붙어 있음 | 재부팅 뒤 3초 창에서 맥북 도우미가 s264I 프록시를 잡고 D4를 다시 올림(③ 도우미) |
+| (나) | Windows는 뜸, 맥북은 못 잡음 | Windows 바탕화면에서 `C:\NWOAS\s264\D4-back.cmd`(boot.bin을 D4로) 또는 `nowin-on.cmd`(다음 부팅부터 맥북 대기) |
+| (다) | Windows도 안 뜨고 맥북도 못 잡음 | 1TR(전원 버튼 길게) → 터미널에서 `ls /Volumes`로 스텁 이름 확인 → `sh "/Volumes/Windows 1/Finish Installation.app/Contents/Resources/step2.sh"`(D4 직접 등록, 11-26 go1.sh가 보여 준 줄; 스텁 이름은 1TR마다 다를 수 있음) |
+| (라) | 위가 모두 안 됨 | 시동 옵션에서 Macintosh HD로 macOS 부팅 |
+
+## 6. 실기 기록
+
+- 2026-11-26 01:32~01:35 ① `esp42i/run-esp42i-rehearsal-copy.sh`: S269 부팅으로 전달 → ESP 복사. `nwoas-s264i.bin`(`20f4a948…`)·`nwoas-payload.bin`(S280 `8b0730fd…`) 되읽기 MATCH, `NWOAS ESP-42I COPY COMPLETE`. `boot.bin`(D4, 11-21)·`stage1.bin`·`nwoas-s264g.bin` 그대로, `nowin` 없음. S261 페이로드는 `C:\NWOAS\drop\esp-42i\before\`. 기록 `esp42i/runs/esp42i-20261126-013222.txt` [사실].
+
+## 7. 한계와 11-26 리허설 결과
+
+- **맥북 없이 켠 부팅을 맥북에서 끝낼 길이 없습니다.** 자동 시작으로 뜬 Windows에는 작업 통로(NS2)가 없어 원격으로 다시 시작시킬 수 없습니다. 맥북이 끼어들 수 있는 것은 켜질 때의 3초 창(③ 도우미)뿐이고, 그 뒤에는 사람이 다시 시작을 눌러야 합니다.
+- 11-26 01:36 4-2 리허설(stage1-42i): 맥북 쪽 판정 PASS(`no MacBook proxy client within 3 s` → `auto-start … -> launch` → `S264 entering guest`, host 바이트 없음). 콘치님 화면: 바탕화면은 떴으나 와이파이·소리·GPU·블루투스 드라이버 시작 실패.
+- 원인 [사실: CodeIntegrity 01:33:20 사건 3077·3118, `VerifiedAndReputablePolicyState=1`]: Windows 스마트 앱 컨트롤이 켜짐으로 바뀌어 01:33 부팅부터 테스트 서명 드라이버 네 개를 막음(맥북 연결 평소 부팅도 같음). 자동 시작 길·s264I와는 무관. 끄는 것은 콘치님 확인 뒤에 함. 끈 뒤 리허설을 다시 해야 4-2 화면 판정이 확정됨.
+- 장치 관리자의 "알 수 없는 장치" 2개(`ACPI\APPL8900\0`, `ACPI\APPL0100\0`)와 CPU 이름 "Not Specified"는 평소 부팅에도 있음(무관).
