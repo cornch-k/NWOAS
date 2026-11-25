@@ -1,0 +1,6 @@
+@echo off
+rem 1-2 T5 (read only): are System events 41/6008/1001 (the T4 skip rule) present in normal NWOAS boots?
+echo 1-2 T5 SHUTDOWN EVENTS
+powershell -NoProfile -NonInteractive -Command "$b=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime; 'T5 BOOT '+$b.ToString('s'); $e=@(Get-WinEvent -FilterHashtable @{LogName='System';Id=41,6008,1001;StartTime=(Get-Date).AddDays(-8)} -ErrorAction SilentlyContinue); 'T5 EVENTS '+$e.Count; foreach($x in ($e | Select-Object -First 40)){ 'T5 EV '+$x.TimeCreated.ToString('s')+' id='+$x.Id+' '+$x.ProviderName }; $r=@(Get-WinEvent -FilterHashtable @{LogName='System';Id=12,13,1074;StartTime=(Get-Date).AddDays(-8)} -ErrorAction SilentlyContinue); 'T5 STARTSTOP '+$r.Count; foreach($x in ($r | Select-Object -First 40)){ 'T5 SS '+$x.TimeCreated.ToString('s')+' id='+$x.Id }; $k=Get-Item 'HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters'; 'T5 REG Wom1StartStage='+$k.GetValue('Wom1StartStage')+' Wom1StartStatus='+$k.GetValue('Wom1StartStatus')+' G3Armed='+$k.GetValue('G3Armed'); if(Test-Path C:\Windows\Minidump){ Get-ChildItem C:\Windows\Minidump | Sort-Object LastWriteTime -Descending | Select-Object -First 5 | ForEach-Object { 'T5 DUMP '+$_.Name+' '+$_.LastWriteTime.ToString('s') } }"
+echo 1-2 T5 DONE
+exit /b 0

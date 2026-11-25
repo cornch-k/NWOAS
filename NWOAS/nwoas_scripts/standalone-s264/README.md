@@ -560,7 +560,7 @@ bash /Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/standalone-s264/s264-dryru
 | 단계 | 기준 |
 |---|---|
 | 전부 | 바탕화면, 맥북으로 넘어온 사건 0번(①은 `S264C LOWER` 줄만), `Exception taken from EL2` 0줄, 계수기 14·1·39·2·14·7 |
-| ② 전력 | `.vuart`에 `NWOAS-PWR S260 config flags=0x3 sectick_hz=100 … (S264F C)` |
+| ② 전력 | `.vuart`의 다시 시작 줄 `NWOAS-PWR: PSCI SYSTEM_RESET … flags=0x3` (전력 끔이면 `flags=0x0`; C 전력 단계의 `config` 줄은 진단 출력에 찍히지 않음, 11-26 실기에서 확인) |
 | ③ 풀 | `.vuart`에 `NWOAS-AGX: pool window v1 IPA=0xd00000000 bytes=0x100000000`와 `MEDIATE armed: … pool=1` (평소 래퍼 `run-s269.sh:65`와 같은 판정) |
 
 - 미결 [사실: 코드·기록]: 평소 래퍼는 부팅마다 작업 통로로 GPU 다시 켜기(`agx-s248/jobs/D28-rearm.cmd` = `G3Armed=1` + 장치 다시 시작)를 돌립니다. C 실행기 부팅에는 작업 통로가 없고, Windows 시작 작업 `jobs/T1-install-d28-boot-task.cmd`는 준비만 했을 뿐 설치하지 않았습니다(10장). 그래서 ③에서 하이퍼바이저의 풀 창은 마련돼도, GPU 드라이버가 켜져 그 창을 쓰는지는 이 시험으로 알 수 없습니다. 맥북 없이 GPU 가속까지 쓰려면 D28을 부팅 때 돌릴 방법을 정해야 합니다.
@@ -568,3 +568,39 @@ bash /Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/standalone-s264/s264-dryru
 풀 끈 부팅(드라이버 설치)
 - 맥북 없이 켤 때 ESP에 설정 파일이 없으면 C 기본값(풀 켬)을 씁니다. 풀을 끄려면 `python3 -I s264i_make_cfg.py --no-pool <파일>`로 만든 192 B 파일을 ESP `m1n1/nwoas-s264.cfg`에 둡니다(기본값과 풀 칸 1바이트만 다름). 4-2 배치(인계 4장 3번) 때 함께 정합니다.
 - 맥북 연결 부팅에서는 지금처럼 `NWOAS_S269_POOL=0`입니다.
+
+## 20. s264I 실기 (2026-11-26 00:44~00:57) [사실]
+
+결론: 맥북 연결 상태에서 (가) 미리보기 비교가 통과했고, (나) C 실행기로 Windows 켜기 세 번이 모두 바탕화면까지 갔습니다. 기본값(풀·전력 포함)에서 맥북으로 넘어온 예외는 0번이고, 콘치님이 와이파이·소리 동작을 확인하셨습니다. GPU 가속은 이 시험에 들어 있지 않습니다(21장).
+
+| 단계 | 기록 | 결과 |
+|---|---|---|
+| (가) 미리보기 비교 (Python 쪽 평소 S269 환경) | `runs/compare-s264i-20261126-004448.txt`, `logs/s264i-compare-20261126-004448/compare.md` | 11개 항목 모두 SAME, rc 0 |
+| (나) ① 추가 기능 전부 끔 + 풀 끔 + 전력 0 | `logs/s264i-launch-20261126-004948.*` | 바탕화면. 계수기 14·1·39·2·14·7, 99 ops, 넘어온 예외 201번(모두 `BRK #0xF002`, 예외 자체 처리를 끈 회차라 예상대로), `PSCI SYSTEM_RESET flags=0x0` |
+| (나) ② 기본값에서 풀만 끔 (`S264I_NO_POOL=1`) | `logs/s264i-launch-20261126-005123.*` | 바탕화면·와이파이·소리. 102 ops, 넘어온 예외 0번, `POLICY pol=1 … fatal=0`, `S264C LOWER` 13줄, `pool window: none configured`, `flags=0x3` |
+| (나) ③ 기본값 | `logs/s264i-launch-20261126-005347.*` | 바탕화면·와이파이·소리. 102 ops, 넘어온 예외 0번, 계수기 같음, `pool window v1 IPA=0xd00000000 bytes=0x100000000`, `MEDIATE armed … pool=1`, `flags=0x3`, EL2 예외 0줄 |
+
+- 각 회차 뒤 감시 도구가 `Errno 6`(USB 끊김) Traceback으로 끝나는 것은 콘치님이 다시 시작을 누른 결과이고, 11-21과 같습니다.
+- 끝난 뒤 평소 구성으로 돌려놓음: `S269 DONE … pool=1 el2_exc=0` (00:57:18).
+
+## 21. 1-2 맥북 없이 켤 때 GPU 켜기 — Windows 시작 작업 (2026-11-26) [사실, C 실행 확인은 아직]
+
+결론: 맥북이 부팅마다 보내던 GPU 켜기(D28)를 Windows 시작 작업 `NWOAS-S264-D28`이 대신합니다. 작업은 맥미니 Windows에 설치돼 있습니다. 맥북 연결 부팅에서 시작 작업만으로 GPU가 켜지는 것과, 래퍼의 D28과 겹칠 때 한 번만 다시 시작되는 것을 확인했습니다. C 실행기로 켠 부팅에서 GPU 가속이 실제로 켜지는지는 아직 보지 않았습니다(콘치님 눈 필요).
+
+- 왜 부팅마다 필요한가 [사실: 코드]: 드라이버가 시작할 때마다 `G3Armed` 값을 읽고 지웁니다(`port-j274/gpu/driver-p15/drivers/apple-agx/render-admission/src/lifecycle.c:65-110`). 값이 없으면 `STATUS_NOT_SUPPORTED`로 GPU 없이 뜹니다. 1회용으로 만든 이유는 코드에 적혀 있지 않습니다. 블루스크린 뒤 GPU 없이 뜨게 하는 안전장치로 보는 것은 [가설]이므로, 그 역할을 시작 작업이 대신합니다.
+- 설치: `jobs/T4-install-d28-boot-task-v2.cmd`(작업 통로로 한 번). 부팅 1분 뒤 SYSTEM으로 `C:\NWOAS\s264\D28-boot.ps1` 실행, 기록 `C:\NWOAS\s264\d28-boot.log`(모든 줄에 판정 전 장치 상태). 되돌리기 `T2`, 기록 보기 `T3`.
+- 건너뛰는 경우(셋):
+  - `C:\NWOAS\s264\d28-off` 파일이 있을 때.
+  - 직전 부팅이 블루스크린이었을 때: System 1001(WER-SystemErrorReporting) 또는 41의 BugcheckCode ≠ 0. 41(코드 0)·6008만 있으면(전원이 그냥 끊김) 켭니다.
+  - 이미 켜져 있을 때(DEV OK, stage 12, status 0).
+- 규칙 대조(`jobs/T5-shutdown-events.cmd`, `T6-check-events-and-script.cmd`, 읽기만): W4 다시 시작과 정상 종료 뒤 부팅에는 41/6008/1001이 없습니다. 지난 10일의 41 가운데 블루스크린(11-20 18:03, 11-18 04:44·04:57·05:06, 11-16 07:06은 278 = 0x116, 11-16 09:23은 292)은 건너뛰고, 전원 끊김(11-20 09:08, 11-18 02:38·09:47, 11-16 01:55·04:40, 코드 0)은 켭니다. 스크립트 문법 오류 0개.
+- 실기(맥북 연결, 작업 통로로 기록 확인):
+
+| 부팅 | 래퍼 | 기록 줄 |
+|---|---|---|
+| 01:00 | `bt-s268/run-s269-noD28.sh`(D28만 뺀 복사본) | `v3 RUN … before: DEV Error CM_PROB_FAILED_POST_START stage=1 status=-1073741637 … -> DEV OK CM_PROB_NONE stage=12 status=0`, `pool armed=1`, EL2 예외 0 |
+| 01:03 | 평소 `bt-s268/run-s269.sh` | `v3 SKIP already started … before: DEV OK CM_PROB_NONE stage=12 status=0` (래퍼 D28이 부팅 약 14초 뒤 먼저 켬), EL2 예외 0 |
+
+- "이미 켜짐" 판정은 지난 부팅 값에 속지 않습니다. GPU 없이 시작이 실패한 부팅에서는 `stage=1`, `status=0xC00000BB`로 덮어써집니다(01:00 기록).
+- 알려진 한계: 맥북 없이 켜면 부팅 뒤 첫 1분 동안 GPU가 꺼져 있고, 그 뒤 화면이 한 번 깜빡입니다(장치 다시 시작). 줄이는 것은 4-2 배치 뒤에 봅니다.
+- 남은 확인(④): 시작 작업이 깔린 상태로 C 실행 ③(기본값)을 한 번 더 하고, 콘치님이 작업 관리자 GPU 탭이나 `edge://gpu`로 GPU 가속을 봅니다.
