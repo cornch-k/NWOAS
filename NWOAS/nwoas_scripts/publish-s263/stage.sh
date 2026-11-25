@@ -27,6 +27,7 @@ mkdir -p $D/nwoas_scripts/standalone-s264/patches
 for p in $S/nwoas_scripts/standalone-s264/out-s264*/hv2-*.patch; do [ -f "$p" ] && cp -p "$p" $D/nwoas_scripts/standalone-s264/patches/; done
 [ -f $S/HANDOFF-2026-11-20.md ] && cp -p $S/HANDOFF-2026-11-20.md $D/ || true
 [ -f $S/HANDOFF-2026-11-21.md ] && cp -p $S/HANDOFF-2026-11-21.md $D/ || true
+[ -f $S/HANDOFF-2026-11-26-to-1126opus.md ] && cp -p $S/HANDOFF-2026-11-26-to-1126opus.md $D/ || true
 [ -f $S/MORNING-2026-11-20.md ] && cp -p $S/MORNING-2026-11-20.md $D/ || true
 # redact again: files copied after the first pass
 cd $D && grep -rl -I -i -E 'home-ap|neighbour-ap' --exclude-dir=.git . 2>/dev/null | grep -v 'rtc-s184/README.md' | while read f; do sed -i '' -e 's/home-ap/home-ap/g; s/home-ap/home-ap/g; s/neighbour-ap/neighbour-ap/g; s/neighbour-ap/neighbour-ap/g; s/neighbour-ap/neighbour-ap/g' "$f"; done
