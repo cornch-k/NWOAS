@@ -1,0 +1,17 @@
+{
+ "version": 1,
+ "artifacts": [
+  {
+   "name": "nwoas-payload.bin",
+   "path": "/Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/standalone-s264/stage1/esp-42i/nwoas-payload.bin",
+   "bytes": 33669120,
+   "sha256": "8b0730fd6787306f4ada28bf858c5c60c846fe47b4777ccc05d318b5a84da158"
+  },
+  {
+   "name": "nwoas-s264i.bin",
+   "path": "/Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/standalone-s264/stage1/esp-42i/nwoas-s264i.bin",
+   "bytes": 2605078,
+   "sha256": "20f4a9481a5320ed8b45695f03caa5b3edc3dfd5cd45274ff3c5e72ab3734735"
+  }
+ ]
+}
