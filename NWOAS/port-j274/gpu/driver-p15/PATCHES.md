@@ -832,3 +832,116 @@ NWGL vendor="Parallels and Apple" renderer="Parallels using Metal (Apple M1 Max)
 - 이 VM의 다른 ARM64 빌드에 주는 영향: 08w는 실행마다 `nir-arm64-wgl`에 고정된 `asahi-arm64-*` 증거 폴더를 새로 남깁니다. 옛 `08b-runtime.ps1`(build-p45.sh 등)은 가장 새 `asahi-arm64-*`를 고르므로 이제 그 폴더를 잡고, 클로저가 "No pinned library hash"로 멈춥니다(`build-asahi-runtime-closure.py`의 라이브러리 해시 찾기를 읽고 판단, 실행해 보지는 않음). 이 VM에서 앞으로 ARM64 D3D UMD를 빌드할 때는(P46 포함) `agx-build-p47/08b-runtime-p47.ps1`을 쓰십시오.
 - 시험 프로그램 실행 파일은 VM의 `C:\agx\p47-gl-smoke\nwgl_smoke.exe`(출력 `nwgl_smoke.txt`), 맥 쪽 기록은 `vm-share/media/nwoas/build-logs/p47-gl-smoke-run.txt`입니다.
 - 맥미니 실기에서 볼 것(지휘 세션 몫): 설치 뒤 `nwgl_smoke.exe`를 사용자 세션에서 실행해 `renderer`가 AGX(Mesa asahi)인지와 `result=`, 그리고 `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-…}\<번호>\OpenGLDriverName`이 드라이버 저장소의 파일을 가리키는지.
+
+## P48 (NWOAS-J274, 2026-11-27) — OpenGL ICD가 실제 판(4.x)을 알리게, GL 컨텍스트·스레드 여럿에서 드라이버 한 잠금 (판 2782)
+
+결론: **2781 ICD가 2.1을 낸 원인은 코드로 확정했고 고쳤습니다. Windows 화면(screen) 생성자가 모든 소유자(D3D·GL)에 대해 다중 표본(MSAA)을 끄고 compute·스트림 출력·질의 버퍼·SO 넘침 caps를 꺼서, Mesa의 판 계산이 3.0 조건(`GL_MAX_SAMPLES >= 4`, `EXT_transform_feedback`)에서 멈췄습니다. 이제 ICD만 이것들을 켭니다(D3D 화면은 그대로). `glBufferData`의 `GL_OUT_OF_MEMORY`와 보조 컨텍스트의 죽음은 원인이 코드로 하나로 확정되지 않았습니다. 대신 코드로 확인한 결함 둘(한 프로세스의 모든 GL 컨텍스트가 잠금 없는 백엔드 하나를 함께 씀, GL 컨텍스트 16개 한도)을 고쳤고, 나머지 후보를 가르는 시험을 `nwgl_probe.exe`와 `P48-HW-REQUEST.md`에 넣었습니다** [빌드만, 실기 전].
+
+### A. 판이 2.1이던 원인 (코드로 확정)
+
+Mesa의 판 계산(고정 Mesa `src/mesa/main/version.c` `compute_version`)은 아래 조건을 차례로 봅니다. 확장은 `src/mesa/state_tracker/st_extensions.c`가 화면 caps에서 만듭니다. 2781의 Windows 화면 생성자(바탕 커밋 `a51e2bf`의 `drivers/apple-agx/mesa/scripts/native-asahi-batch-lifecycle.py`가 Asahi `agx_screen_create`를 고쳐 쓰는 부분)는 그 caps를 꺼 두었습니다.
+
+| 판 | version.c 조건 | st_extensions.c가 보는 cap | 2781의 Windows 화면(lifecycle.py, 바탕 커밋 줄) |
+|---|---|---|---|
+| 3.0 | 272 `MaxSamples >= 4` | 1421 `MaxSamples` = 다중 표본 형식 지원(`is_format_supported`) | 857 `if (!backend->Multisample) dev.debug \|= AGX_DBG_NOMSAA` → 투영 `agx_pipe.c` 2661이 표본 2 이상을 거절. ICD는 `Multisample`을 넣지 않음(`agx_win32_asahi_bo.h` 66 주석 "OpenGL ICD keeps AGX_DBG_NOMSAA") |
+| 3.0 | 289 `EXT_transform_feedback` | 1131 `max_stream_output_buffers` | 894 `max_stream_output_buffers = 0` |
+| 4.0 | 332-333 `ARB_transform_feedback2/3` | 1096-1097 `stream_output_pause_resume`, `stream_output_interleave_buffers` | 895-896 둘 다 false |
+| 4.3 | 361 `ARB_compute_shader` | 1721 `caps.compute` 그리고 `compute_caps.max_threads_per_block >= 1024` | 893 `compute = false`, 882 `agx_init_compute_caps` 호출을 지움(compute caps 0) |
+| 4.4 | 379 `ARB_query_buffer_object` | 1066 `query_buffer_object` | 892 false |
+| 4.6 | 402 `ARB_transform_feedback_overflow_query` | 1098 `query_so_overflow` | 889 false |
+
+즉 MSAA 하나만 풀어도 2.1이고(3.0의 스트림 출력), compute까지 풀지 않으면 4.2에서 멈춥니다. `GL_RASTERIZER_DISCARD`는 `EXT_transform_feedback`의 열거값이라 이 확장이 없으면 Mesa가 `glDisable(GL_RASTERIZER_DISCARD)`를 `GL_INVALID_ENUM`으로 거절합니다(B12의 2번). 같은 이유로 Blender 시작 검사의 `Cubemap Workaround Start`에 걸린 INVALID_ENUM도 이것의 앞선 오류로 봅니다 [추정: Blender 쪽 순서는 출력 순서로만 봄].
+
+이 caps는 D3D 프런트엔드가 읽지 않습니다(`d3d10umd`는 `caps.max_dual_source_render_targets` 하나, 우리 `mesa/d3d11`·`d3d12`·`winsys`는 위 caps를 읽지 않음 — grep). D3D는 같은 기능을 pipe_context로 직접 부릅니다(D3D11 compute는 2773 K42에서 `d3d11 compute result=PASS`, D3D12 질의 해석은 `agx_get_query_result_resource_gpu`, D3D10/11 스트림 출력은 `agx_streamout.c`). 그래서 꺼진 caps의 영향은 사실상 GL ICD에만 있었습니다. 기능 자체는 투영된 Asahi 소스에 그대로 있습니다(`agx_launch_grid`, `agx_streamout.c`, `agx_query.c`의 SO 넘침 질의, `agx_init_compute_caps`).
+
+고친 것: 백엔드에 `GlCaps` 칸을 두고 ICD만 1로 둡니다. 1이면 화면 생성자가 위 caps를 끄지 않고 `agx_init_compute_caps`를 부릅니다. ICD는 `Multisample`도 1로 둡니다(D3D UMD는 P35부터 기본 켬, KMD는 D3D-G5부터 1·2·4표본을 인코딩, 제출 검사 `agx_win32_gpuva_batch.c` 972줄도 1·2·4를 받음). 창 픽셀 형식은 예전처럼 단일 표본으로 둡니다(EXP1162: GoldSrc가 4x 창 형식을 바로 골랐음. winsys 프레임버퍼와 present 고리도 단일 표본). stw는 창 형식을 `PIPE_BIND_DISPLAY_TARGET`으로 묻고(`stw_pixelformat.c` `add_color_format_variants`) FBO·`GL_MAX_SAMPLES`는 그것 없이 묻기 때문에, ICD의 `is_format_supported` 감싸기가 `DISPLAY_TARGET` + 표본 2 이상만 거절합니다. 강제 환경 변수를 코드에 넣지 않았습니다. 판은 Mesa가 이 caps로 스스로 계산합니다.
+
+`query_memory_info`, `query_pipeline_statistics_single`은 판 조건이 아니라 그대로 꺼 두었습니다. `APPLE_AGX_ICD_GL_CAPS=0`이면 2781과 같은 화면(비교용)입니다.
+
+### B. `GL_OUT_OF_MEMORY`와 보조 컨텍스트 (원인 하나로 확정 못 함 → 확인한 결함 두 개를 고치고 가르는 시험을 넣음)
+
+코드로 확인한 사실:
+
+1. **한 프로세스의 모든 GL 컨텍스트가 잠금 없는 백엔드 하나를 함께 씁니다.** `agx_wgl_icd.cpp` 253줄(바탕) `if (AgxWgl) return AgxWgl->Screen;` — 화면·winsys 백엔드·umd_* 장치가 프로세스에 하나입니다. 백엔드의 `agx_bo_create`(바탕 `agx_win32_asahi_bo.c` 405-554)는 잠금 없이 BO 캐시(451 `cache_take`), 핸들 표(544 `handle_map_put`), GPUVA 공간, `LiveBos`를 고치고, 등급 선택에 `EncoderAllocationIntent`(430)·`NextVirtual`(448)을 숨은 인자처럼 읽습니다. 다른 스레드가 명령 인코딩 중이면(`EncoderAllocationIntent`=1) 이 스레드의 `glBufferData`가 명령 버퍼 등급으로 가는 식의 섞임이 생길 수 있습니다. D3D12 소유자는 같은 문제를 이미 겪고 진입점마다 재귀 잠금을 둡니다(`agx_d3d12_windows.cpp` 173 EXP1822 "The pipe_context is not thread-safe, so every entry point holds this recursive lock"). OpenGL은 스레드마다 다른 컨텍스트를 동시에 쓸 수 있고(Blender `GPUSecondaryContext`는 작업 스레드에서 셰이더를 컴파일), Mesa glthread(`agx_wgl_glthread.c`)는 화면이 `map_unsynchronized_thread_safe`(투영 `agx_pipe.c` 2620)를 알리므로 앱 스레드에서 버퍼를 매핑하고 작업 스레드는 그리기를 합니다. draw hook의 표와 계수(`agx_wgl_draw_hook.c`)도 잠금이 없습니다.
+2. **GL 컨텍스트가 프로세스에 16개까지였습니다.** `agx_wgl_draw_hook.c` 31 `AGX_WGL_HOOK_CONTEXTS 16u`, 203 빈 칸이 없으면 pipe 컨텍스트를 지우고 NULL → `wglCreateContext*`가 실패합니다. Blender는 셰이더 컴파일 작업자마다 컨텍스트를 하나 만듭니다. 17번째가 실패하면 Blender가 받는 컨텍스트가 NULL입니다 [가설: B12의 `GPU_fence_wait`(주소 0 읽기) ← `GPUSecondaryContext` 스택과 맞지만, Blender가 이 때 몇 개를 만들었는지는 모름].
+
+고친 것:
+
+- `agx_wgl_serialize.c` (새 파일): 화면과 그 화면이 만드는 모든 pipe_context의 함수 포인터 전부를 "하나의 재귀 CRITICAL_SECTION을 잡고 원래 함수를 부르는" 감싸기로 바꿉니다. D3D12 `OwnerLock`의 GL판입니다. 목록은 빌드 때 고정 Mesa의 `p_screen.h`·`p_context.h`에서 만듭니다(`gen-wgl-serialize.py` → `agx_wgl_serialize_gen.h`, 이번 빌드: screen 78개, context 148개 — 두 헤더의 함수 포인터 멤버 수와 같음을 grep으로 맞춤). 첫 인자가 화면·컨텍스트가 아닌 멤버나 읽을 수 없는 선언이 생기면 생성기가 멈춥니다. NULL 멤버는 NULL로 둡니다. 컨텍스트 기록은 64칸, 넘치면 그 컨텍스트를 만들지 않고 `reject-wgl-serial-context`를 남깁니다. present(`agx_wgl_present_window`, 메모리 DC 표시)는 드라이버 잠금 → present 잠금 순서로 잡습니다(감싸진 드라이버 함수 안에서 present 잠금을 잡는 곳은 없음). `APPLE_AGX_ICD_SERIALIZE=0`이면 2781처럼 감싸지 않습니다(비교용). 비용: 경합 없는 CRITICAL_SECTION 진입·해제와 컨텍스트 기록 찾기(마지막 것 먼저)입니다. 펜스 대기(`fence_finish`) 중에도 잠금을 잡고 있으므로 그동안 다른 스레드의 드라이버 호출은 기다립니다(교착은 아님: `agx_flush`가 펜스를 만들 때 항상 제출까지 하므로 대기는 GPU만 기다림, 투영 `agx_pipe.c` agx_flush).
+- `agx_wgl_draw_hook.c`: 컨텍스트 표 16 → 64(`AGX_WGL_SERIAL_CONTEXTS`), 찾기는 마지막 것 먼저.
+- `agx_wgl_icd.cpp` `wgl_resource_create`: 자원 만들기가 NULL이면(Mesa가 `GL_OUT_OF_MEMORY`로 보고하는 경우) 템플릿과 백엔드 상태(`Failed`, `GpuvaReady`, `EncoderAllocationIntent`, `NextVirtual`, `LiveBos`, `CacheCount`)를 `reject-wgl-resource`로 남깁니다(기록 전용, 프로세스당 64줄). winsys가 KMD 할당을 거절하면 원래대로 `reject-batch` 첫 값 5가 남습니다.
+
+한 번의 실패가 모든 할당 실패로 번지는 길(코드로 확인, 그 첫 실패가 무엇인지는 모름): 배치 시작이 실패하면 투영된 `agx_batch_init`이 `ctx->any_faults = true`와 백엔드 `Failed = 1`을 둡니다(`native-asahi-batch-lifecycle.py` 144-147). 그 뒤 `agx_bo_create`는 `b->Failed`면 바로 NULL입니다(`agx_win32_asahi_bo.c` 415). 그러면 크기와 상관없이 이후의 모든 `glBufferData`·텍스처 만들기가 `GL_OUT_OF_MEMORY`가 되고(B12: 버퍼 10번, 큐브맵 검사 1번), 실패한 `glBufferData` 뒤의 `glBufferSubData`는 크기 0 버퍼에 쓰는 `GL_INVALID_VALUE`가 됩니다(B12: 6번). 또 `any_faults`인 컨텍스트의 `agx_flush`는 펜스를 NULL로 돌려줍니다(투영 `agx_pipe.c` `agx_flush`) [가설: Blender `GPU_fence_wait`의 주소 0 읽기와 맞음]. 첫 실패는 추적의 첫 `reject-batch` 줄(GPUVA 배치 시작 `agx_win32_gpuva_batch.c` 560의 `batch_refuse(1, 줄)`, KMD 할당 거절 5 등)이 이름으로 보여 줍니다. 이번에 넣은 `reject-wgl-resource` ⑦의 1 비트가 "이미 막힌 상태"인지를 가릅니다.
+
+잠금이 닿는 범위: ICD의 GPUVA 배치 상태는 배치마다(`batch->windows_batch`) 있고 여러 배치가 동시에 열려 있어도 됩니다(`agx_win32_gpuva_batch.c` 560 EXP1071 주석). 백엔드 전체에 걸리는 `EncoderAllocationIntent`는 `AgxWin32AsahiEncoderCreate` 한 호출 안에서 켜고 끕니다(`agx_win32_asahi_bo.c` 561·567). `ActiveCapture`는 비GPUVA 배치 경로(`agx_win32_asahi_batch.c` 111 켬, 467 끔: 배치 시작부터 제출까지 걸침)의 것이라 ICD(GPUVA) 경로에서는 쓰이지 않는다고 봅니다 [코드상: GPUVA 빌드의 `AgxWin32AsahiBatchBegin`은 `agx_win32_gpuva_batch.c` 것]. `ActiveEmission`은 파이프라인 방출 범위(`agx_win32_asahi_pipeline.c`)에서 켜고 끄며, 한 호출 안인지는 끝까지 따라가 보지 않았습니다 [미확인].
+
+코드로 확정하지 못한 후보와 그것을 가르는 시험(`nwgl_probe.exe`, 요청서 2·3·4절):
+
+| 후보 | 코드에서 본 것 | 가르는 시험 |
+|---|---|---|
+| 위 1의 경합 | 잠금 없음은 확인, Blender에서 실제로 겹쳤는지는 모름 | `shared`(두 스레드가 동시에 300번씩 할당, 공유 버퍼·프로그램·펜스 주고받기), 추적의 `measure-wgl-serial-*` 넷째 값(겹친 횟수), P1과 P3(`APPLE_AGX_ICD_SERIALIZE=0`) 비교 |
+| 위 2의 16개 한도 | 확인 | `shared contexts wanted=24 made=` |
+| umd_* 장치의 할당 4096개 한도(코드상 확실, Blender가 닿았는지가 미확인) | `umd_win32_screen.c` 1010 `AdmissionUmdScreenFreeSlot`, `ADMISSION_UMD_SCREEN_BUFFER_LIMIT` = `AGX_WIN32_CONSTRUCTION_MAX_OBJECTS` 4096. 빈 칸이 없으면 할당 실패. BO는 64 KiB 단위라 작은 GL 버퍼도 한 칸씩 씀. Blender가 몇 개를 쓰는지는 모름. Blender 시작 검사(작은 큐브맵)에서도 OOM이 나서 이것만으로는 설명되지 않음 | `buffers live wanted=5000 made=`, `reject-wgl-resource` ⑧(LiveBos) |
+| General 등급 최대 크기 | KMD `lifecycle.c` 735 `AdmissionGeneralMaximumBytes`(값은 실행 때 정해짐) | `buffers size=268435456 ...` 등 크기별 줄 |
+| 큐브맵·밉 1 레이어 연결·float 읽기 | Blender 시작 검사(`detect_mip_render_workaround`)가 OOM으로 끝남 | `cubemap`(같은 순서, 호출마다 `glGetError`) |
+| 숨긴 창 보조 컨텍스트, Win32 오류 1400 | 어디서 1400이 나는지 코드로 못 찾음 | `shared step=window/create/current-main-thread/worker-current`의 `GetLastError` |
+
+### 바꾼 것
+
+| 파일 | 내용 |
+|---|---|
+| `drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h` | 백엔드 칸 `int GlCaps` 추가(주석 포함). `Multisample` 주석 고침 |
+| `drivers/apple-agx/mesa/scripts/native-asahi-batch-lifecycle.py` | 화면 생성자: `backend->GlCaps`면 `agx_init_compute_caps(screen)`, 아니면 2781과 같은 여섯 줄(`query_so_overflow`, `query_buffer_object`, `compute`, `max_stream_output_buffers`, `stream_output_pause_resume`, `stream_output_interleave_buffers`)을 끔. `query_memory_info`·`query_pipeline_statistics_single`은 모두에게 그대로 끔. NOMSAA 주석 고침 |
+| `drivers/apple-agx/windows/icd/agx_wgl_icd.cpp` | `GlCaps`·`Multisample` = 1(`APPLE_AGX_ICD_GL_CAPS=0`이면 0), `wgl_is_format_supported`(창 형식은 단일 표본), `wgl_resource_create` 실패 기록, 잠금 설치(훅 설치 뒤 마지막)와 `measure-wgl-p48` 기록, present·메모리 DC 표시에 드라이버 잠금 |
+| `drivers/apple-agx/windows/icd/agx_wgl_serialize.c`, `.h` (새 파일) | 위 B의 잠금 |
+| `drivers/apple-agx/windows/icd/gen-wgl-serialize.py` (새 파일) | 감싸기 목록 생성기 |
+| `drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c` | 컨텍스트 표 64칸, 마지막 것 먼저 찾기 |
+| `drivers/apple-agx/windows/icd/build-icd-arm64.ps1`, `build-icd-x86.ps1` | 생성기 실행(출력 폴더에 헤더, 포함 경로에 출력 폴더), 단위에 `agx_wgl_serialize.c` 추가(x86 스크립트는 같은 단위 목록을 유지하려고 함께 고침, 이번 패키지에는 x86 ICD 없음) |
+| `nwoas-tests/p48-gl-probe/` (새 폴더) | `nwgl_probe.c`, `build.ps1` — 시험 일곱 개(info, buffers, cubemap, shared, xfb, msaa, compute) |
+| `agx-build-p48/14-probe-p48.ps1` (새 파일) | 결과물 폴더 맨 위에 `nwgl_probe.exe`, `source/nwgl_probe/`, `logs/build-nwgl-probe.log`, SHA256SUMS 다시 씀 |
+| `build-p48.sh` (새 파일) | build-p47.sh 바탕, PACKAGE_BUILD 2782, 실행 이름 `j274p48-<시각>`, 14단계 추가. P47 단계 스크립트는 `agx-build-p47/`에서 그대로 씀(같은 내용으로 다시 복사) |
+
+D3D UMD 4개와 KMD: 소스 차이는 백엔드 구조체의 칸 하나(0으로 할당되는 HeapAlloc, `HEAP_ZERO_MEMORY` 확인: `agx_d3d10_windows.cpp` 591 장치 구조체, `agx_d3d12_windows.cpp` 1073 소유자)와 0일 때 2781과 같은 줄을 실행하는 분기 하나입니다. D3D 소유자는 `GlCaps`를 쓰지 않으므로 동작은 같다고 봅니다 [코드상, 실기 확인 전]. 바이너리는 다시 빌드되어 바이트가 다릅니다. KMD 소스는 바꾸지 않았습니다.
+
+### 빌드 기록
+
+`build-p48.sh`를 처음부터 한 번(실행 이름 `j274p48-11270323`, 2026-11-27 03:23~03:31): 14단계 모두 rc=0, prlctl 재시도 없음. DriverVer 30.0.2782.0, KMD 빌드 경고 46 · 오류 0(2781과 같음), STAMPINF/INF2CAT/SIGN 0, `Package versions coherent: 30.0.2782.0`. INFVERIF_RC 1627, 내용은 2781과 같은 ERROR(1322) 넷(결과물 경로만 빼고 `diff` 0). ICD 단계: 생성기 `screen=78 context=148`, `COMPILE_PASS 25 warnings=63`(2781은 24개·61: 늘어난 2개는 새 단위의 clang-cl 미사용 인자 `/Zc:*` 둘, 새 코드의 경고 없음), `LINK_PASS`, `PE AA64 machine (ARM64)`, `EXPORTS_DRV 19/19`, 내보내기 51개·의존 DLL은 2781과 같음. 결과물 `vm-share/media/nwoas/out/j274-full-20261127-0323-p48`(맨 위에 `nwgl_probe.exe`), 단계 기록 `build-logs/p48-20261127-0323-p48-step*.log`, 전체 출력 `build-logs/p48-full-run.txt`.
+
+- 앞선 시도 셋(기록 `build-logs/p48-full-run-attempt{1,2,3}-*.txt`): 1·3은 prlctl이 `PrlJob_GetRetCode`/`PrlJob_GetResult: Invalid argument`로 단계를 끝냄(rc=255, VM의 tasklist에 남은 빌드 없음). 그래서 `build-p48.sh`는 rc=255이고 기록이 그 줄뿐일 때만 그 단계를 한 번 더 돌립니다. 2는 `agx_wgl_serialize.c`가 `pipe_screen`의 const 칸(`caps` 등) 때문에 구조체 대입을 못 해 컴파일 실패 → `memcpy`로 고침. 이 시도들의 클로저 폴더(`AD04-fullcompiler-001\asahi-*-j274p48-1127030{5,6}`, `-11270316`)와 시도 2의 `C:\agx\p47-icd-20261127-0306-p48`(컴파일 오류 기록), `C:\agx\p37-forwarder-20261127-0306-p48`는 VM에 기록으로 남겼습니다. 개발 중에만 쓴 `C:\agx\p48-gl-probe-dev`, `C:\agx\p47-icd-p48dev1`과 맥 쪽 참고 사본 `vm-share/media/nwoas/p48-ref`(VM에서 복사한 Mesa 소스)는 지웠습니다(실행 출력은 `build-logs/p48-probe-vm-dev-run.txt`로 옮김).
+- 첫 P48 빌드의 D3D UMD·KMD 단계(09·11·11y)는 시도 2·마지막 실행에서 모두 통과했습니다.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18372096 | `fc5685a0d6b278638626b94d62957fb39636ce663c53153d0f0415d3dbb234f1` |
+| AppleAgxRenderAdmission.sys | 654096 | `fbb785ca449becf5ed1a19fe0bc9974162acdca7c98a82e04d82b51c5dd5efe4` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `e21955a4a85274bd735fa681d0fd124072a8a2c5c9f8ab60fe893e07ffafc183` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13524480 | `f687bbe0ce78c7f8c62176e11d001999f492ec908db9cd9ca50e225a991ccd89` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14093824 | `9d774a3e91ed469298eb64eb0adf3f23b92ab956889670cb3c8979036cd6c5df` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13740544 | `27468028816d3ced00490b05d557e9e6959e8f458162aac56bc13c6d2f3c141a` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `440673b004001b1b90cea95a82134d68f6b35a586861bf18050d6c8a19c36071` |
+| appleagxrenderadmission.cat | 5101 | `268098c03562d602cd7f9f1946841ab1773ebc288e8904d5fa18617cad1bd671` |
+| nwgl_probe.exe (결과물 폴더 맨 위, 패키지 밖) | 225280 | `551293c317e713a545709aa45b3db8167cf16da2f8706c976a910e8c2c363e70` |
+
+### 시험 프로그램(VM에서 돈 것만 확인)
+
+`nwgl_probe.exe`를 VM의 로그인 사용자 세션(`prlctl exec "Windows 11" --current-user`)에서 실행했습니다. VM의 OpenGL은 Parallels의 것이고 우리 ICD가 아닙니다. 프로그램이 일곱 시험을 모두 돌고 각각 `result=` 줄을 내는지만 본 것입니다(전문 `build-logs/p48-probe-vm-run.txt`, 개발 중 실행 `build-logs/p48-probe-vm-dev-run.txt`):
+
+```
+NWGL start core-request=4.6 ok=0 error=0x2095   (4.5, 4.4도 같음)
+NWGL start core-request=4.3 ok=1 error=0x0
+NWGL info version="4.3 - Build 27.1.0" glsl="4.30" GL_MAJOR=4 GL_MINOR=3 profile_mask=0x1 override=0 result=PASS
+NWGL buffers failed_checks=0 gl_errors=0 result=PASS
+NWGL cubemap status=0x8cd5 read=1.000,0.500,0.000,0.000 matches_clear=1 gl_errors=0 result=PASS
+NWGL shared failed_checks=0 result=PASS
+NWGL xfb overflow_ext=0 gl_errors=0 result=PASS
+NWGL msaa gl_errors=0 result=PASS
+NWGL compute gl_errors=0 result=PASS
+NWGL summary info=PASS buffers=PASS cubemap=PASS shared=PASS xfb=PASS msaa=PASS compute=PASS passed=7 failed=0
+```
+
+### 아직 모르는 것 (실기에서 가를 것, `P48-HW-REQUEST.md`)
+
+- M1에서 실제로 몇 판이 나오는지. 코드상 이번에 푼 caps가 version.c의 확장 조건 전부를 채우는지는 실행해 봐야 압니다. `info`의 `gate=X.Y missing=` 줄이 남은 것을 이름으로 보여 줍니다. 상수 조건(예: 4.3의 정점 단계 uniform block 14개 이상)은 `limit` 줄로 봅니다.
+- 켠 기능이 GL 경로에서 실제로 맞게 도는지: compute(`compute`), 변환 피드백과 SO 넘침 질의(`xfb`), 4x MSAA와 resolve(`msaa`). D3D가 같은 pipe 함수를 쓰지만 GL에서 처음 쓰는 조합이 있습니다(예: GL 변환 피드백, `glBlitFramebuffer` resolve).
+- Blender의 `GL_OUT_OF_MEMORY`가 위 B의 어느 후보였는지, 그리고 잠금·64칸으로 사라지는지. `Win32 Error 1400`의 출처.
+- 잠금의 비용(한 스레드만 쓰는 게임 등에서는 경합이 없어 진입·해제 비용만 듦)과, 펜스 대기 중 다른 스레드가 기다리는 것이 Blender 반응성에 주는 영향.

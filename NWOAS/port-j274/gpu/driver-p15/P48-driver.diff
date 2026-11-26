@@ -1,0 +1,710 @@
+diff --git a/drivers/apple-agx/mesa/scripts/native-asahi-batch-lifecycle.py b/drivers/apple-agx/mesa/scripts/native-asahi-batch-lifecycle.py
+index 77fd066..2328956 100644
+--- a/drivers/apple-agx/mesa/scripts/native-asahi-batch-lifecycle.py
++++ b/drivers/apple-agx/mesa/scripts/native-asahi-batch-lifecycle.py
+@@ -851,9 +851,11 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
+    agx_screen->dev.user_timestamp_to_ns.num = 1u;
+    agx_screen->dev.user_timestamp_to_ns.den = 1u;
+    /* EXP1162: GoldSrc picked a 4x multisampled GL framebuffer as soon as
+-    * the screen advertised one; the OpenGL ICD keeps advertising none.
+-    * D3D-G5: the D3D UMD (Backend.Multisample) advertises 2x/4x, which the
+-    * KMD encodes (utile_config log2, tib_blocks). */
++    * the screen advertised one. D3D-G5: the D3D UMD (Backend.Multisample)
++    * advertises 2x/4x, which the KMD encodes (utile_config log2,
++    * tib_blocks). P48: the OpenGL ICD sets Multisample too (GL 3.0 needs
++    * GL_MAX_SAMPLES >= 4) and keeps its window pixel formats single-sample
++    * itself (agx_wgl_icd.cpp, wgl_is_format_supported). */
+    if (!backend->Multisample) agx_screen->dev.debug |= AGX_DBG_NOMSAA;
+    /* The Linux driver's ASAHI_MESA_DEBUG=nocompress (agx_open_device, which
+     * this Windows screen does not call): no lossless compression for the
+@@ -886,14 +888,26 @@ AgxWin32AsahiScreenCreate(AGX_WIN32_ASAHI_BACKEND *backend, AGX_WIN32_SCREEN *wi
+    /* GPU timestamps (docs/superpowers/plans/2026-10-16-gpu-timestamps.md). */
+    windows_caps->query_timestamp = true;
+    windows_caps->query_time_elapsed = true;
+-   windows_caps->query_so_overflow = false;
+    windows_caps->query_memory_info = false;
+    windows_caps->query_pipeline_statistics_single = false;
+-   windows_caps->query_buffer_object = false;
+-   windows_caps->compute = false;
+-   windows_caps->max_stream_output_buffers = 0;
+-   windows_caps->stream_output_pause_resume = false;
+-   windows_caps->stream_output_interleave_buffers = false;''')
++   /* NWOAS-J274 PATCH P48: the OpenGL ICD (backend->GlCaps) keeps the caps
++    * agx_init_screen_caps set for the features the D3D owners already drive
++    * through the same pipe_context (launch_grid, agx_streamout.c, the
++    * get_query_result_resource copy, SO overflow queries) and gets the
++    * compute caps; Mesa's GL version needs them (version.c: 3.0
++    * EXT_transform_feedback, 4.0 ARB_transform_feedback2/3, 4.3
++    * ARB_compute_shader, 4.4 ARB_query_buffer_object, 4.6
++    * ARB_transform_feedback_overflow_query). The D3D screens are unchanged. */
++   if (backend->GlCaps) {
++      agx_init_compute_caps(screen);
++   } else {
++      windows_caps->query_so_overflow = false;
++      windows_caps->query_buffer_object = false;
++      windows_caps->compute = false;
++      windows_caps->max_stream_output_buffers = 0;
++      windows_caps->stream_output_pause_resume = false;
++      windows_caps->stream_output_interleave_buffers = false;
++   }''')
+     original=replace(original,'''      struct agx_bo *bo =
+          agx_bo_create(&agx_screen->dev, 16384, 0, 0, "Rodata");
+ 
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h
+index 483f495..5cfb038 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h
+@@ -62,13 +62,19 @@ typedef struct {
+   /* Depth/stencil (ZLS) attachments may be submitted: set by the OpenGL ICD
+    * (CS 1.6, EXP1149) and the D3D UMD (D3D-G4). */
+   int ZlsAttachments;
+-  /* D3D-G5: the screen advertises 2x/4x multisampling (D3D UMD only; the
+-   * OpenGL ICD keeps AGX_DBG_NOMSAA, EXP1162). */
++  /* D3D-G5: the screen advertises 2x/4x multisampling (D3D UMD; P48: also
++   * the OpenGL ICD, whose window pixel formats stay single-sample, EXP1162). */
+   int Multisample;
+   /* D3D-H6: the screen's contexts give D3D10/11 out-of-bounds buffer
+    * semantics (D3D UMD only; the OpenGL ICD keeps the robustness its
+    * contexts ask for). */
+   int D3dRobustness;
++  /* NWOAS-J274 PATCH P48: the screen keeps Asahi's own compute, stream
++   * output, query-buffer and SO-overflow caps (and fills the compute caps).
++   * Set by the OpenGL ICD only, whose Mesa state tracker derives the GL
++   * version from them; the D3D owners leave it 0 (zeroed allocation), so
++   * their screens keep the P47 overrides (native-asahi-batch-lifecycle.py). */
++  int GlCaps;
+   int Failed;
+   struct pipe_context *(*ContextCreate)(struct pipe_screen *, void *, unsigned);
+   void (*ContextDestroy)(struct pipe_context *);
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c b/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c
+index a6b4549..867b79e 100644
+--- a/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c
++++ b/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c
+@@ -22,13 +22,16 @@
+ #include "util/os_time.h"
+ #include "agx_wgl_draw_merge.h"
+ #include "agx_wgl_draw_hook.h"
++#include "agx_wgl_serialize.h"
+ 
+ _Static_assert(offsetof(struct pipe_draw_start_count_bias, start) == 0,
+                "merge reads start at offset 0");
+ _Static_assert(offsetof(struct pipe_draw_start_count_bias, count) == 4,
+                "merge reads count at offset 4");
+ 
+-#define AGX_WGL_HOOK_CONTEXTS 16u
++/* P48: as many contexts as agx_wgl_serialize.c records (it was 16; a 17th GL context of a process
++ * failed to create here, and Blender opens one per shader-compilation worker). */
++#define AGX_WGL_HOOK_CONTEXTS AGX_WGL_SERIAL_CONTEXTS
+ 
+ typedef struct {
+   struct pipe_context *pipe;
+@@ -63,8 +66,15 @@ static bool AgxWglDrawTiming;  /* EXP1206: only with APPLE_AGX_ICD_PHASES=1 */
+ void agx_wgl_draw_hook_timing(bool enabled) { AgxWglDrawTiming = enabled; }
+ 
+ static AGX_WGL_HOOK *hook_of(struct pipe_context *pipe) {
++  /* P48: the last hit first (the table grew from 16 to 64 entries; one context draws at a time). */
++  static unsigned last;
++  unsigned hit = last;
++  if (hit < AGX_WGL_HOOK_CONTEXTS && pipe && AgxWglHooks[hit].pipe == pipe) return &AgxWglHooks[hit];
+   for (unsigned i = 0; i < AGX_WGL_HOOK_CONTEXTS; ++i)
+-    if (AgxWglHooks[i].pipe == pipe) return &AgxWglHooks[i];
++    if (AgxWglHooks[i].pipe == pipe) {
++      if (pipe) last = i;
++      return &AgxWglHooks[i];
++    }
+   return NULL;
+ }
+ 
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp b/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp
+index 1b03a46..ee6d5e8 100644
+--- a/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp
++++ b/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp
+@@ -22,6 +22,7 @@ extern "C" {
+ #include "agx_win32_screen.h"
+ }
+ #include "agx_wgl_draw_hook.h"
++#include "agx_wgl_serialize.h" /* P48 */
+ /* winsys (closure): EXP1206 switch for the native draw phase marks. */
+ extern "C" int AgxWin32AsahiDrawPhasesOn;
+ #include "umd_internal.h"
+@@ -169,10 +170,63 @@ static struct pipe_resource *(*AgxWglResourceCreate)(struct pipe_screen *,
+ static struct pipe_resource *wgl_resource_create(struct pipe_screen *screen,
+                                                  const struct pipe_resource *templ) {
+   struct pipe_resource local;
++  struct pipe_resource *created;
+   if (!templ) return NULL;
+   local = *templ;
+   local.bind &= ~(unsigned)PIPE_BIND_DISPLAY_TARGET;
+-  return AgxWglResourceCreate(screen, &local);
++  created = AgxWglResourceCreate(screen, &local);
++  if (!created) {
++    /* P48 receipt-only: a resource Mesa reports as GL_OUT_OF_MEMORY (glBufferData,
++     * glTexImage*). Template: target | format << 8, width, height | depth << 16,
++     * array_size | last_level << 16 | nr_samples << 24, bind, flags | usage << 24;
++     * backend: Failed | GpuvaReady << 1 | EncoderAllocationIntent << 2 |
++     * NextVirtual << 3, LiveBos, CacheCount. The first 64 per process. */
++    static volatile LONG notes;
++    if (InterlockedIncrement(&notes) <= 64) {
++      const AGX_WIN32_ASAHI_BACKEND *b = AgxWgl ? &AgxWgl->Backend : NULL;
++      UINT values[9] = {(UINT)local.target | ((UINT)local.format << 8), local.width0,
++                        (UINT)local.height0 | ((UINT)local.depth0 << 16),
++                        (UINT)local.array_size | ((UINT)local.last_level << 16) |
++                            ((UINT)local.nr_samples << 24),
++                        local.bind, local.flags | ((UINT)local.usage << 24),
++                        b ? ((b->Failed ? 1u : 0u) | (b->GpuvaReady ? 2u : 0u) |
++                             (b->EncoderAllocationIntent ? 4u : 0u) | (b->NextVirtual ? 8u : 0u))
++                          : 0xffffffffu,
++                        b ? b->LiveBos : 0u, b ? b->CacheCount : 0u};
++      AdmissionUmdDiagnostic("reject-wgl-resource", E_OUTOFMEMORY, values, 9u);
++    }
++  }
++  return created;
++}
++
++/* P48: the screen now advertises 2x/4x (Backend.Multisample, GL 3.0 needs
++ * GL_MAX_SAMPLES >= 4). Window pixel formats stay single-sample, as before
++ * (EXP1162: GoldSrc took a 4x window format as soon as one was listed, and
++ * the winsys framebuffer and the present ring are single-sample,
++ * agx_wgl_framebuffer.c): stw lists window formats with
++ * PIPE_BIND_DISPLAY_TARGET (stw_pixelformat.c add_color_format_variants),
++ * framebuffer objects and pbuffers ask without it. */
++static bool (*AgxWglIsFormatSupported)(struct pipe_screen *, enum pipe_format,
++                                       enum pipe_texture_target, unsigned, unsigned,
++                                       unsigned);
++static bool wgl_is_format_supported(struct pipe_screen *screen, enum pipe_format format,
++                                    enum pipe_texture_target target, unsigned samples,
++                                    unsigned storage_samples, unsigned bind) {
++  if ((bind & PIPE_BIND_DISPLAY_TARGET) && (samples > 1 || storage_samples > 1)) return false;
++  return AgxWglIsFormatSupported(screen, format, target, samples, storage_samples, bind);
++}
++
++/* P48: the lock's receipts (agx_wgl_serialize.c) into the UMD trace. */
++static void wgl_serial_note(const char *stage, long status, const unsigned *values, unsigned count) {
++  AdmissionUmdDiagnostic(stage, (HRESULT)status, (const UINT *)values, count);
++}
++
++/* P48: APPLE_AGX_ICD_GL_CAPS=0 keeps the 2781 screen (no multisampling, no
++ * compute/stream-output/query-buffer caps: OpenGL 2.1) for comparison. */
++static BOOL wgl_gl_caps(void) {
++  char value[4];
++  return !(GetEnvironmentVariableA("APPLE_AGX_ICD_GL_CAPS", value, sizeof(value)) == 1u &&
++           value[0] == '0');
+ }
+ 
+ /* EXP1206: the per-draw and per-note diagnostics (draw phase and
+@@ -269,6 +323,12 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
+     a->Owner.Backend = &a->Backend;
+     /* Every Mesa WGL pixel format has depth: GL windows submit ZLS. */
+     a->Backend.ZlsAttachments = 1;
++    /* P48: the GL caps Mesa's version needs (agx_win32_asahi_bo.h GlCaps,
++     * native-asahi-batch-lifecycle.py) and 2x/4x multisampling (as the D3D
++     * UMD, D3D-G5/P35; without it the screen sets AGX_DBG_NOMSAA and
++     * GL_MAX_SAMPLES is 0, which alone keeps the context at 2.1). */
++    a->Backend.GlCaps = wgl_gl_caps() ? 1 : 0;
++    a->Backend.Multisample = a->Backend.GlCaps;
+     AdmissionUmdAsahiOwnerOperations(&a->OwnerOperations);
+     a->Screen = AgxWin32AsahiScreenCreateForWindows(&a->Backend, &a->Device.Screen,
+         &a->OwnerOperations, &a->Owner, AdmissionUmdAsahiBatchOperations());
+@@ -282,6 +342,17 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
+       /* EXP1183: merge GL multi-draws before Asahi splits them per draw. */
+       if (!agx_wgl_draw_hook_install(a->Screen))
+         wgl_note("reject-wgl-draw-hook", E_FAIL);
++      if (a->Backend.Multisample && a->Screen->is_format_supported) {
++        AgxWglIsFormatSupported = a->Screen->is_format_supported;
++        a->Screen->is_format_supported = wgl_is_format_supported;
++      }
++      /* P48: last, so the lock wraps the hooks above too. */
++      AgxWglSerialNote = wgl_serial_note;
++      {
++        UINT values[3] = {agx_wgl_serialize_install(a->Screen) ? 1u : 0u,
++                          (UINT)a->Backend.GlCaps, (UINT)a->Backend.Multisample};
++        AdmissionUmdDiagnostic("measure-wgl-p48", S_OK, values, 3u);
++      }
+     }
+   }
+   a->Failure = result;
+@@ -1635,10 +1706,15 @@ extern "C" BOOL agx_wgl_present_window(struct pipe_screen *screen,
+     return FALSE;
+   }
+   QueryPerformanceCounter(&start);
++  /* P48: the driver lock first, then the present lock (the present calls the
++   * driver several times and keeps the ring's state between the calls; one
++   * order everywhere, no wrapped driver function takes the present lock). */
++  agx_wgl_serial_enter();
+   AcquireSRWLockExclusive(&AgxWglPresentLock);
+   wgl_sampler_start();
+   shown = wgl_kmt_present(ctx, res, window, start.QuadPart);
+   ReleaseSRWLockExclusive(&AgxWglPresentLock);
++  agx_wgl_serial_leave();
+   return shown;
+ }
+ 
+@@ -1655,14 +1731,17 @@ static void wgl_present(struct pipe_screen *screen, struct pipe_context *ctx,
+   HWND window = hdc ? WindowFromDC(hdc) : NULL;
+   if (!ctx || !res || !hdc) return;
+   if (window) {
++    /* agx_wgl_present_window takes the driver lock itself. */
+     (void)agx_wgl_present_window(screen, ctx, res, window);
+     return;
+   }
+   /* A DC without a window (memory DC): show synchronously. */
++  agx_wgl_serial_enter(); /* P48: map, copy and unmap as one driver call */
+   if (res->format == PIPE_FORMAT_B8G8R8A8_UNORM || res->format == PIPE_FORMAT_B8G8R8X8_UNORM)
+     wgl_show_now(ctx, res, hdc, res->width0, res->height0, TRUE);
+   else if (res->format == PIPE_FORMAT_R8G8B8A8_UNORM || res->format == PIPE_FORMAT_R8G8B8X8_UNORM)
+     wgl_show_now(ctx, res, hdc, res->width0, res->height0, FALSE);
++  agx_wgl_serial_leave();
+ }
+ 
+ static bool wgl_get_adapter_luid(struct pipe_screen *screen, HDC hdc, LUID *luid) {
+diff --git a/drivers/apple-agx/windows/icd/build-icd-arm64.ps1 b/drivers/apple-agx/windows/icd/build-icd-arm64.ps1
+index 3365a3e..03727e2 100644
+--- a/drivers/apple-agx/windows/icd/build-icd-arm64.ps1
++++ b/drivers/apple-agx/windows/icd/build-icd-arm64.ps1
+@@ -39,7 +39,12 @@ $includes = @($result.compiler.includes) + @(
+   "$mesa\src\mesa", "$build\src\mesa", "$mesa\src\gallium\frontends\wgl",
+   "$agx\render-admission\umd\src", "$agx\render-admission\umd\include",
+   "$agx\render-admission\include", "$agx\shared\include", "$agx\mesa\winsys",
+-  "$agx\windows\icd") | ForEach-Object { "/I$_" }
++  "$agx\windows\icd", $Out) | ForEach-Object { "/I$_" }
++# NWOAS-J274 PATCH P48: agx_wgl_serialize_gen.h (every pipe_screen/pipe_context function of the pinned Mesa,
++# for agx_wgl_serialize.c) is generated from the Mesa headers this ICD compiles against.
++& "$builderRoot\AD04-fullcompiler-001\venv\Scripts\python.exe" "$agx\windows\icd\gen-wgl-serialize.py" `
++  "$mesa\src\gallium\include\pipe" "$Out\agx_wgl_serialize_gen.h"
++if ($LASTEXITCODE) { throw 'gen-wgl-serialize.py failed' }
+ $cpp = @('render-admission\umd\src\umd_runtime_device.c', 'render-admission\umd\src\umd_win32_screen.c',
+   'render-admission\umd\src\umd_draw_composer.c', 'render-admission\umd\src\umd_asahi_batch_adapter.c',
+   'render-admission\umd\src\umd_asahi_owner.c', 'render-admission\umd\src\umd_gpuva_windows.c',
+@@ -51,7 +56,8 @@ $c = @('render-admission\umd\src\umd_resource_lifetime.c', 'render-admission\umd
+   'mesa\winsys\agx_win32_construction_address.c', 'mesa\winsys\agx_win32_native_device.c',
+   'mesa\winsys\agx_win32_reloc_capture.c', 'windows\icd\agx_wgl_glthread.c',
+   'windows\icd\agx_wgl_glthread_mesa.c', 'windows\icd\agx_wgl_draw_merge.c',
+-  'windows\icd\agx_wgl_draw_hook.c', 'windows\icd\agx_wgl_framebuffer.c')
++  'windows\icd\agx_wgl_draw_hook.c', 'windows\icd\agx_wgl_framebuffer.c',
++  'windows\icd\agx_wgl_serialize.c')
+ $objects = @()
+ # Windows PowerShell turns native stderr (clang warnings) into terminating
+ # errors under 'Stop'; native failures are judged by exit codes below.
+diff --git a/drivers/apple-agx/windows/icd/build-icd-x86.ps1 b/drivers/apple-agx/windows/icd/build-icd-x86.ps1
+index 341f2ff..d1b6e01 100644
+--- a/drivers/apple-agx/windows/icd/build-icd-x86.ps1
++++ b/drivers/apple-agx/windows/icd/build-icd-x86.ps1
+@@ -32,7 +32,12 @@ $includes = @($result.compiler.includes) + @(
+   "$mesa\src\mesa", "$build\src\mesa", "$mesa\src\gallium\frontends\wgl",
+   "$agx\render-admission\umd\src", "$agx\render-admission\umd\include",
+   "$agx\render-admission\include", "$agx\shared\include", "$agx\mesa\winsys",
+-  "$agx\windows\icd") | ForEach-Object { "/I$_" }
++  "$agx\windows\icd", $Out) | ForEach-Object { "/I$_" }
++# NWOAS-J274 PATCH P48: agx_wgl_serialize_gen.h (every pipe_screen/pipe_context function of the pinned Mesa,
++# for agx_wgl_serialize.c) is generated from the Mesa headers this ICD compiles against.
++& "$builderRoot\AD04-fullcompiler-001\venv\Scripts\python.exe" "$agx\windows\icd\gen-wgl-serialize.py" `
++  "$mesa\src\gallium\include\pipe" "$Out\agx_wgl_serialize_gen.h"
++if ($LASTEXITCODE) { throw 'gen-wgl-serialize.py failed' }
+ $cpp = @('render-admission\umd\src\umd_runtime_device.c', 'render-admission\umd\src\umd_win32_screen.c',
+   'render-admission\umd\src\umd_draw_composer.c', 'render-admission\umd\src\umd_asahi_batch_adapter.c',
+   'render-admission\umd\src\umd_asahi_owner.c', 'render-admission\umd\src\umd_gpuva_windows.c',
+@@ -44,7 +49,8 @@ $c = @('render-admission\umd\src\umd_resource_lifetime.c', 'render-admission\umd
+   'mesa\winsys\agx_win32_construction_address.c', 'mesa\winsys\agx_win32_native_device.c',
+   'mesa\winsys\agx_win32_reloc_capture.c', 'windows\icd\agx_wgl_glthread.c',
+   'windows\icd\agx_wgl_glthread_mesa.c', 'windows\icd\agx_wgl_draw_merge.c',
+-  'windows\icd\agx_wgl_draw_hook.c', 'windows\icd\agx_wgl_framebuffer.c')
++  'windows\icd\agx_wgl_draw_hook.c', 'windows\icd\agx_wgl_framebuffer.c',
++  'windows\icd\agx_wgl_serialize.c')
+ $objects = @()
+ # Windows PowerShell turns native stderr (clang warnings) into terminating
+ # errors under 'Stop'; native failures are judged by exit codes below.
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_serialize.c b/drivers/apple-agx/windows/icd/agx_wgl_serialize.c
+new file mode 100644
+index 0000000..e19fd9f
+--- /dev/null
++++ b/drivers/apple-agx/windows/icd/agx_wgl_serialize.c
+@@ -0,0 +1,190 @@
++/* NWOAS-J274 PATCH P48: one process-wide recursive lock around every call into the AGX driver from the
++ * OpenGL ICD.
++ *
++ * The ICD has one pipe_screen per process (agx_wgl_icd.cpp, wgl_screen_create) and so one winsys backend
++ * (AGX_WIN32_ASAHI_BACKEND) and one umd_* device for every GL context of the process. That backend keeps
++ * process-wide state without any lock -- the BO cache, the handle map, the GPUVA space, the live-BO count
++ * and, as implicit arguments of agx_bo_create, EncoderAllocationIntent and NextVirtual
++ * (mesa/winsys/agx_win32_asahi_bo.c) -- and the draw hook's table and counters (agx_wgl_draw_hook.c) are
++ * unlocked too. The D3D runtimes call one D3D device from one thread at a time; the D3D12 owner, whose
++ * queues are used from several threads, takes a recursive lock in every entry point for this reason
++ * (agx_d3d12_windows.cpp, OwnerLock, EXP1822). OpenGL has no such rule: a program may make one context
++ * current on each of several threads (Blender's GPUSecondaryContext compiles shaders on worker threads
++ * with contexts that share the main context's objects), every context calls the same screen, and Mesa's
++ * glthread (agx_wgl_glthread.c) maps buffers from the application thread while its worker thread draws
++ * (the screen reports map_unsynchronized_thread_safe). Without a lock two threads enter agx_bo_create,
++ * the batch submission or the umd_* device at the same time.
++ *
++ * This file is the GL counterpart of OwnerLock: every function pointer of the screen and of each context
++ * the screen creates is replaced by a wrapper that holds one CRITICAL_SECTION (recursive, so driver code
++ * that calls back through the tables -- u_blitter, u_primconvert, pipe_resource_reference -- re-enters
++ * freely) around the original function. The wrapper list is generated at build time from the pinned
++ * Mesa p_screen.h and p_context.h (gen-wgl-serialize.py -> agx_wgl_serialize_gen.h), so no member is
++ * left out. A NULL member stays NULL (Mesa tests members for NULL to pick features).
++ * APPLE_AGX_ICD_SERIALIZE=0 leaves the tables as they are (the 2781 behaviour) for comparison. */
++#include <windows.h>
++#include <stdlib.h>
++#include <string.h>
++#include "pipe/p_context.h"
++#include "pipe/p_screen.h"
++#include "pipe/p_state.h"
++#include "agx_wgl_serialize.h"
++#include "agx_wgl_serialize_gen.h"
++
++typedef struct {
++  struct pipe_context *ctx;
++  struct pipe_context saved; /* the context's table before wrapping */
++} AGX_WGL_SERIAL_CONTEXT;
++
++void (*AgxWglSerialNote)(const char *stage, long status, const unsigned *values, unsigned count);
++
++static CRITICAL_SECTION AgxWglSerialLock;
++static volatile LONG AgxWglSerialOn;
++static struct pipe_screen AgxWglSerialScreen; /* the screen's table before wrapping */
++static AGX_WGL_SERIAL_CONTEXT AgxWglSerialContexts[AGX_WGL_SERIAL_CONTEXTS];
++static unsigned AgxWglSerialLast, AgxWglSerialLive, AgxWglSerialPeak, AgxWglSerialCreated,
++    AgxWglSerialRefused;
++static volatile LONG AgxWglSerialContended;
++
++void agx_wgl_serial_enter(void) {
++  if (!AgxWglSerialOn) return;
++  if (!TryEnterCriticalSection(&AgxWglSerialLock)) {
++    InterlockedIncrement(&AgxWglSerialContended);
++    EnterCriticalSection(&AgxWglSerialLock);
++  }
++}
++
++void agx_wgl_serial_leave(void) {
++  if (AgxWglSerialOn) LeaveCriticalSection(&AgxWglSerialLock);
++}
++
++/* Called with the lock held. Every wrapped context has a record until its destroy returned. */
++static const struct pipe_context *serial_saved(struct pipe_context *ctx) {
++  if (AgxWglSerialContexts[AgxWglSerialLast].ctx == ctx) return &AgxWglSerialContexts[AgxWglSerialLast].saved;
++  for (unsigned i = 0; i < AGX_WGL_SERIAL_CONTEXTS; ++i)
++    if (AgxWglSerialContexts[i].ctx == ctx) {
++      AgxWglSerialLast = i;
++      return &AgxWglSerialContexts[i].saved;
++    }
++  /* A wrapper reached with a context that was never wrapped: the tables are corrupt. */
++  __fastfail(FAST_FAIL_INVALID_ARG);
++  return NULL;
++}
++
++static void serial_note(const char *stage, long status) {
++  unsigned values[6];
++  if (!AgxWglSerialNote) return;
++  agx_wgl_serialize_counters(values);
++  AgxWglSerialNote(stage, status, values, 6u);
++}
++
++/* Screen wrappers. */
++#define AGX_WGL_SERIAL_S_VOID(name, ret, params, args, first)                                              \
++  static void serial_s_##name params {                                                                     \
++    agx_wgl_serial_enter();                                                                                \
++    AgxWglSerialScreen.name args;                                                                          \
++    agx_wgl_serial_leave();                                                                                \
++  }
++#define AGX_WGL_SERIAL_S_RET(name, ret, params, args, first)                                               \
++  static ret serial_s_##name params {                                                                      \
++    ret agx_serial_result;                                                                                 \
++    agx_wgl_serial_enter();                                                                                \
++    agx_serial_result = AgxWglSerialScreen.name args;                                                      \
++    agx_wgl_serial_leave();                                                                                \
++    return agx_serial_result;                                                                              \
++  }
++AGX_WGL_SERIAL_S_LIST
++#undef AGX_WGL_SERIAL_S_VOID
++#undef AGX_WGL_SERIAL_S_RET
++
++/* Context wrappers. */
++#define AGX_WGL_SERIAL_C_VOID(name, ret, params, args, first)                                              \
++  static void serial_c_##name params {                                                                     \
++    agx_wgl_serial_enter();                                                                                \
++    serial_saved(first)->name args;                                                                        \
++    agx_wgl_serial_leave();                                                                                \
++  }
++#define AGX_WGL_SERIAL_C_RET(name, ret, params, args, first)                                               \
++  static ret serial_c_##name params {                                                                      \
++    ret agx_serial_result;                                                                                 \
++    agx_wgl_serial_enter();                                                                                \
++    agx_serial_result = serial_saved(first)->name args;                                                    \
++    agx_wgl_serial_leave();                                                                                \
++    return agx_serial_result;                                                                              \
++  }
++AGX_WGL_SERIAL_C_LIST
++#undef AGX_WGL_SERIAL_C_VOID
++#undef AGX_WGL_SERIAL_C_RET
++
++/* The record stays while the original destroy runs (it calls back through the table) and goes after. */
++static void serial_context_destroy(struct pipe_context *ctx) {
++  agx_wgl_serial_enter();
++  serial_c_destroy(ctx);
++  for (unsigned i = 0; i < AGX_WGL_SERIAL_CONTEXTS; ++i)
++    if (AgxWglSerialContexts[i].ctx == ctx) {
++      memset(&AgxWglSerialContexts[i], 0, sizeof(AgxWglSerialContexts[i]));
++      --AgxWglSerialLive;
++      break;
++    }
++  serial_note("measure-wgl-serial-destroy", 0);
++  agx_wgl_serial_leave();
++}
++
++static struct pipe_context *serial_context_create(struct pipe_screen *screen, void *priv, unsigned flags) {
++  struct pipe_context *ctx;
++  AGX_WGL_SERIAL_CONTEXT *record = NULL;
++  agx_wgl_serial_enter();
++  ctx = serial_s_context_create(screen, priv, flags);
++  if (ctx) {
++    for (unsigned i = 0; i < AGX_WGL_SERIAL_CONTEXTS && !record; ++i)
++      if (!AgxWglSerialContexts[i].ctx) record = &AgxWglSerialContexts[i];
++    if (!record || !ctx->destroy) {
++      /* No record: this context would run without the lock. */
++      ++AgxWglSerialRefused;
++      if (ctx->destroy) ctx->destroy(ctx);
++      ctx = NULL;
++      serial_note("reject-wgl-serial-context", (long)E_OUTOFMEMORY);
++    } else {
++      record->ctx = ctx;
++      memcpy(&record->saved, ctx, sizeof(record->saved));
++#define AGX_WGL_SERIAL_C_VOID(name, ret, params, args, first) if (ctx->name) ctx->name = serial_c_##name;
++#define AGX_WGL_SERIAL_C_RET(name, ret, params, args, first) if (ctx->name) ctx->name = serial_c_##name;
++      AGX_WGL_SERIAL_C_LIST
++#undef AGX_WGL_SERIAL_C_VOID
++#undef AGX_WGL_SERIAL_C_RET
++      ctx->destroy = serial_context_destroy;
++      ++AgxWglSerialCreated;
++      if (++AgxWglSerialLive > AgxWglSerialPeak) AgxWglSerialPeak = AgxWglSerialLive;
++      serial_note("measure-wgl-serial-create", 0);
++    }
++  }
++  agx_wgl_serial_leave();
++  return ctx;
++}
++
++bool agx_wgl_serialize_install(struct pipe_screen *screen) {
++  char value[4];
++  if (!screen || AgxWglSerialOn || !screen->context_create) return false;
++  if (GetEnvironmentVariableA("APPLE_AGX_ICD_SERIALIZE", value, sizeof(value)) == 1u && value[0] == '0')
++    return false;
++  InitializeCriticalSection(&AgxWglSerialLock);
++  /* memcpy: pipe_screen has const members (caps, shader_caps, compute_caps) */
++  memcpy(&AgxWglSerialScreen, screen, sizeof(AgxWglSerialScreen));
++#define AGX_WGL_SERIAL_S_VOID(name, ret, params, args, first) if (screen->name) screen->name = serial_s_##name;
++#define AGX_WGL_SERIAL_S_RET(name, ret, params, args, first) if (screen->name) screen->name = serial_s_##name;
++  AGX_WGL_SERIAL_S_LIST
++#undef AGX_WGL_SERIAL_S_VOID
++#undef AGX_WGL_SERIAL_S_RET
++  screen->context_create = serial_context_create;
++  InterlockedExchange(&AgxWglSerialOn, 1);
++  return true;
++}
++
++void agx_wgl_serialize_counters(unsigned out[6]) {
++  out[0] = AgxWglSerialLive;
++  out[1] = AgxWglSerialPeak;
++  out[2] = AgxWglSerialCreated;
++  out[3] = (unsigned)AgxWglSerialContended;
++  out[4] = AgxWglSerialRefused;
++  out[5] = AgxWglSerialOn ? 1u : 0u;
++}
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_serialize.h b/drivers/apple-agx/windows/icd/agx_wgl_serialize.h
+new file mode 100644
+index 0000000..8632fb4
+--- /dev/null
++++ b/drivers/apple-agx/windows/icd/agx_wgl_serialize.h
+@@ -0,0 +1,35 @@
++/* NWOAS-J274 PATCH P48: one process-wide lock around every call into the AGX driver from the OpenGL ICD.
++ * See agx_wgl_serialize.c. */
++#ifndef AGX_WGL_SERIALIZE_H
++#define AGX_WGL_SERIALIZE_H
++
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct pipe_screen;
++
++/* At most this many live GL contexts per process (the draw hook's table has the same size). */
++#define AGX_WGL_SERIAL_CONTEXTS 64u
++
++/* Wrap every function of the screen (and of every context it creates afterwards). Call once, after the
++ * ICD's own screen hooks are installed and before Mesa uses the screen. FALSE when switched off
++ * (APPLE_AGX_ICD_SERIALIZE=0) or already installed. */
++bool agx_wgl_serialize_install(struct pipe_screen *screen);
++/* Recursive; no-ops while the lock is not installed. For ICD code that calls the driver outside the
++ * wrapped functions or keeps its own state across several driver calls (present). */
++void agx_wgl_serial_enter(void);
++void agx_wgl_serial_leave(void);
++/* Receipt values: live contexts, peak live contexts, contexts created, contended lock entries, refused
++ * contexts (table full), 1 when installed. */
++void agx_wgl_serialize_counters(unsigned out[6]);
++/* Set by agx_wgl_icd.cpp: writes one UMD trace line (AdmissionUmdDiagnostic). */
++extern void (*AgxWglSerialNote)(const char *stage, long status, const unsigned *values, unsigned count);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/drivers/apple-agx/windows/icd/gen-wgl-serialize.py b/drivers/apple-agx/windows/icd/gen-wgl-serialize.py
+new file mode 100644
+index 0000000..21f59b9
+--- /dev/null
++++ b/drivers/apple-agx/windows/icd/gen-wgl-serialize.py
+@@ -0,0 +1,152 @@
++#!/usr/bin/env python3
++# NWOAS-J274 PATCH P48: generate agx_wgl_serialize_gen.h, the X-macro list of every function-pointer member of
++# struct pipe_screen and struct pipe_context of the pinned Mesa (src/gallium/include/pipe/p_screen.h and
++# p_context.h). agx_wgl_serialize.c turns each entry into a wrapper that holds the ICD's one driver lock.
++#
++#   python gen-wgl-serialize.py <mesa>/src/gallium/include/pipe agx_wgl_serialize_gen.h
++#
++# Entries: AGX_WGL_SERIAL_<S|C>_<VOID|RET>(name, ret, (params), (args), first)
++#   S = pipe_screen member, C = pipe_context member; first = the name of the first parameter (the screen or
++#   context the call is made on). Unnamed parameters get the names a0, a1, ...
++# The script refuses any member it cannot parse and any member whose first parameter is not the
++# struct pipe_screen * / struct pipe_context * itself (one exception: pipe_context::stream_output_target_offset
++# takes the target, whose ->context names the context), so a new Mesa header cannot silently lose a wrapper.
++# It also writes the member count; agx_wgl_serialize.c checks it against the count of pointer-sized
++# function members it wraps (see AGX_WGL_SERIAL_*_COUNT).
++import re
++import sys
++from pathlib import Path
++
++KEYWORDS = {'struct', 'enum', 'union', 'const', 'unsigned', 'signed', 'int', 'char', 'bool', 'float', 'double',
++            'void', 'long', 'short', 'volatile'}
++
++
++def strip_comments(text):
++    text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
++    return re.sub(r'//[^\n]*', ' ', text)
++
++
++def struct_body(text, name):
++    m = re.search(r'\bstruct\s+' + name + r'\s*\{', text)
++    if not m:
++        raise SystemExit('no struct ' + name)
++    depth, i = 1, m.end()
++    while depth:
++        c = text[i]
++        depth += c == '{'
++        depth -= c == '}'
++        i += 1
++    return text[m.end():i - 1]
++
++
++def split_top(s, sep=','):
++    out, depth, cur = [], 0, ''
++    for c in s:
++        if c in '([':
++            depth += 1
++        elif c in ')]':
++            depth -= 1
++        if c == sep and depth == 0:
++            out.append(cur)
++            cur = ''
++        else:
++            cur += c
++    if cur.strip():
++        out.append(cur)
++    return [p.strip() for p in out]
++
++
++def param(p, index):
++    """(declaration text with a name, name) for one parameter."""
++    p = ' '.join(p.split())
++    fp = re.match(r'^(.*)\(\s*\*\s*(\w*)\s*\)\s*(\(.*\))$', p)
++    if fp:  # function pointer parameter
++        name = fp.group(2) or 'a%d' % index
++        return '%s(*%s)%s' % (fp.group(1), name, fp.group(3)), name
++    arr = re.match(r'^(.*?)(\w+)\s*(\[[^\]]*\])$', p)
++    if arr and arr.group(1).strip():
++        return p, arr.group(2)
++    tokens = re.findall(r'\w+|\*|\S', p)
++    if len(tokens) >= 2 and re.match(r'^\w+$', tokens[-1]) and tokens[-1] not in KEYWORDS and \
++            tokens[-2] not in ('struct', 'enum', 'union'):
++        return p, tokens[-1]
++    name = 'a%d' % index
++    return p + ' ' + name, name
++
++
++def members(body, typedefs, owner):
++    out = []
++    # function pointer members: ret (*name)(params);
++    member = re.compile(r'([A-Za-z_][\w\s\*]*?)\(\s*\*\s*(\w+)\s*\)\s*\(')
++    pos = 0
++    while True:
++        m = member.search(body, pos)
++        if not m:
++            break
++        start = m.end()
++        depth, i = 1, start
++        while depth:
++            depth += body[i] == '('
++            depth -= body[i] == ')'
++            i += 1
++        rest = body[i:].lstrip()
++        if not rest.startswith(';'):
++            raise SystemExit('cannot parse member %s' % m.group(2))
++        pos = i  # parameters of this member (function pointer parameters) are not members
++        ret = ' '.join(m.group(1).split())
++        # the regex may have swallowed the end of the previous declaration
++        ret = ret.split(';')[-1].strip()
++        out.append((m.group(2), ret, body[start:i - 1]))
++    # typedef'd members: pipe_xxx_func name;
++    for t, (ret, params) in typedefs.items():
++        for m in re.finditer(r'\b' + t + r'\s+(\w+)\s*;', body):
++            out.append((m.group(1), ret, params))
++    result = []
++    for name, ret, params in out:
++        ps = split_top(params)
++        if ps == ['void'] or not ps:
++            raise SystemExit('member %s has no %s parameter' % (name, owner))
++        decl = [param(p, k) for k, p in enumerate(ps)]
++        first_type = ' '.join(ps[0].split())
++        first = decl[0][1]
++        if owner == 'pipe_context' and re.match(r'^struct\s+pipe_stream_output_target\s*\*', first_type):
++            first = '%s->context' % first  # pipe_stream_output_target::context (p_state.h)
++        elif not re.match(r'^struct\s+%s\s*\*' % owner, first_type):
++            raise SystemExit('member %s: first parameter is %r, not struct %s *' % (name, first_type, owner))
++        result.append((name, ret, ', '.join(d for d, _ in decl), ', '.join(n for _, n in decl), first))
++    return result
++
++
++def typedefs_of(text):
++    found = {}
++    for m in re.finditer(r'typedef\s+([\w\s\*]+?)\s*\(\s*\*\s*(\w+)\s*\)\s*\(([^;]*)\)\s*;', text):
++        found[m.group(2)] = (' '.join(m.group(1).split()), m.group(3))
++    return found
++
++
++def main():
++    if len(sys.argv) != 3:
++        raise SystemExit(__doc__)
++    pipe = Path(sys.argv[1])
++    screen_text = strip_comments((pipe / 'p_screen.h').read_text())
++    context_text = strip_comments((pipe / 'p_context.h').read_text())
++    tdefs = typedefs_of(screen_text)
++    tdefs.update(typedefs_of(context_text))
++    screen = members(struct_body(screen_text, 'pipe_screen'), tdefs, 'pipe_screen')
++    context = members(struct_body(context_text, 'pipe_context'), tdefs, 'pipe_context')
++    lines = ['/* Generated by gen-wgl-serialize.py from the pinned Mesa p_screen.h / p_context.h. Do not edit. */',
++             '#define AGX_WGL_SERIAL_S_COUNT %du' % len(screen),
++             '#define AGX_WGL_SERIAL_C_COUNT %du' % len(context)]
++    for tag, items in (('S', screen), ('C', context)):
++        lines.append('#define AGX_WGL_SERIAL_%s_LIST \\' % tag)
++        for name, ret, params, args, first in sorted(items):
++            kind = 'VOID' if ret == 'void' else 'RET'
++            lines.append('  AGX_WGL_SERIAL_%s_%s(%s, %s, (%s), (%s), %s) \\' % (tag, kind, name, ret, params, args,
++                                                                            first))
++        lines.append('  /* end */')
++    Path(sys.argv[2]).write_text('\n'.join(lines) + '\n', newline='\n')
++    print('screen=%d context=%d' % (len(screen), len(context)))
++
++
++if __name__ == '__main__':
++    main()
