@@ -115,3 +115,21 @@
 | D3D 시험(A5, 2782) | 아래 한 줄 |
 
 원문: `runs/G3-p1a-*.txt`, `G3-p1c-*.txt`, `G3-p1b-*.txt`, `B13-*.txt`, 저장소의 `P48-HW-RESULTS.md`. 설치는 `run-2782-install.sh`(I45). baton 2회차는 구현 1차례 + 검토 통과로 끝났고, 원인(Windows용 화면 생성 코드가 OpenGL에서도 멀티샘플·컴퓨트·스트림 출력·질의 버퍼 기능을 꺼 둠)은 `PATCHES.md` P48 절에 있습니다.
+
+## 10. 판 2783(P50) 실기 — Blender가 뜸 (11-27 04:58~05:05)
+
+결론: **Blender 4.5.9(ARM64)가 강제 설정 없이 우리 OpenGL 드라이버(4.6 코어)로 뜨고, 뷰포트 4가지 방식과 Workbench·EEVEE·Cycles(CPU) 렌더가 모두 끝까지 됩니다** [사실]. 기본 장면의 EEVEE 렌더(GPU)는 Cycles CPU 렌더와 같은 그림입니다(지휘 세션이 두 그림을 눈으로 비교).
+
+| 시험 | 결과 |
+|---|---|
+| `nwgl_probe --isolate` (11개) | 10 PASS: info, cubemap, readback(134가지), layered(층마다 지우기 6/6), recover, blenderinit, shared, xfb, msaa, compute |
+| 같은 것의 실패 1개 | buffers: 버퍼 2만 개는 만들어지나 그 뒤 그리기가 검게 나옴(`reject-batch … 00000494 00000146 00000100`) |
+| 층에 한 번에 그리기(`gl_Layer`) | 커널 드라이버가 거절, 그 배치만 버려지고 이후 그리기는 정상 |
+| B14 Blender 시작 → 캡처 → 종료 | 정상, 거절 0줄. 캡처 `runs/B14-blender-2783-screenshot.jpg` |
+| B15 뷰포트 솔리드·와이어·재질 미리보기·렌더 | 캡처 4장 정상 |
+| B15 렌더 960×540 | Workbench 0.4초, EEVEE 4.6초, Cycles CPU(16표본) 3.2초. `runs/B15-r-eevee.jpg`, `B15-r-cycles.jpg` |
+| B15 추적 | `reject-batch hr=0x80004005 00000006 00000010` 8줄(원인 미확인) |
+
+- 원인과 고침은 저장소 `PATCHES.md` P50 절: 큐브맵 밉을 층으로 붙인 프레임버퍼의 `glClear`가 "층 6개짜리 렌더"가 되는데 커널 드라이버는 층 1개만 받음 → OpenGL 드라이버가 층마다 지우게 함. 한 번의 거절이 드라이버를 실패 상태로 굳히던 것과 동시 할당 4,096칸 한도도 고침.
+- 도구: `pull-image.sh <Windows 그림 경로> <로컬 jpg>`로 맥미니의 그림을 가져옵니다.
+- baton: 2회차(P48)·3회차(P50) 모두 구현 1차례 + 검토 통과. 4회차(P49, D3D11 성능) 진행 중.

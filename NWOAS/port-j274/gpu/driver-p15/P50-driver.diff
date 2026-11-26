@@ -1,0 +1,949 @@
+diff --git a/drivers/apple-agx/mesa/scripts/native-asahi-batch-lifecycle.py b/drivers/apple-agx/mesa/scripts/native-asahi-batch-lifecycle.py
+index 2328956..92524ae 100644
+--- a/drivers/apple-agx/mesa/scripts/native-asahi-batch-lifecycle.py
++++ b/drivers/apple-agx/mesa/scripts/native-asahi-batch-lifecycle.py
+@@ -143,7 +143,11 @@ extern __declspec(thread) uint64_t agx_win32_scratch_page_va;
+     part=part[:begin]+'''   agx_batch_mark_active(batch);
+    if (!AgxWin32AsahiBatchBegin(batch)) {
+       ctx->any_faults = true;
+-      ((AGX_WIN32_ASAHI_BACKEND *)dev->windows_private)->Failed = 1;
++      /* NWOAS-J274 PATCH P50: the OpenGL ICD (GlRecover) drops this batch
++       * and returns the context to service after the call
++       * (AgxWin32AsahiRecoverContext); the D3D owners fail the backend. */
++      if (!((AGX_WIN32_ASAHI_BACKEND *)dev->windows_private)->GlRecover)
++         ((AGX_WIN32_ASAHI_BACKEND *)dev->windows_private)->Failed = 1;
+    }
+ '''+part[end+len('   agx_batch_mark_active(batch);'):]
+     s=s[:a]+part+s[b:]
+@@ -194,7 +198,14 @@ extern __declspec(thread) uint64_t agx_win32_scratch_page_va;
+    if (!entered && !AgxWin32AsahiBatchAbort(batch)) { ctx->any_faults = true; return; }
+    agx_batch_mark_submitted(batch);
+    if (ctx->batch == batch) ctx->batch = NULL;
++   /* NWOAS-J274 PATCH P50: under the OpenGL ICD (GlRecover) a refusal whose
++    * rollback was certain loses this batch only; the context stays in
++    * service (D3D owners: unchanged, AgxWin32AsahiRefusalRecoverable is 0). */
++#ifdef APPLE_AGX_GPUVA_WINSYS
++   if (!entered && !AgxWin32AsahiRefusalRecoverable(batch)) ctx->any_faults = true;
++#else
+    if (!entered) ctx->any_faults = true;
++#endif
+    /* The event may already be signalled before flush returns. Keep the
+     * capsule until explicit Windows retirement so the owner can snapshot the
+     * exact completed graph and submission result without a dangling pointer.
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_batch.h b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_batch.h
+index 3343686..296332f 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_batch.h
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_batch.h
+@@ -64,6 +64,12 @@ int AgxWin32AsahiBatchTimestamps(struct agx_batch *);
+ /* Immutable per-batch output; borrowed until capsule release. Timestamp
+  * snapshots and GPU consumers take their own BO references. */
+ struct agx_bo *AgxWin32AsahiBatchTimestampBo(struct agx_batch *);
++/* NWOAS-J274 PATCH P50 (OpenGL ICD, GlRecover): a refused submission fails
++ * that batch only; a faulted context is returned to service after the call.
++ * See agx_win32_gpuva_batch.c. */
++struct pipe_context;
++int AgxWin32AsahiRefusalRecoverable(struct agx_batch *);
++int AgxWin32AsahiRecoverContext(struct pipe_context *, unsigned out[4]);
+ void AgxWin32AsahiQueryCleanup(struct agx_context *);
+ #endif
+ void AgxWin32AsahiBatchDiagnostic(struct agx_batch *,APPLE_AGX_U32 out[2]);
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.c b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.c
+index b4da56c..15cf935 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.c
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.c
+@@ -215,6 +215,14 @@ int AgxWin32AsahiAttach(AGX_WIN32_ASAHI_BACKEND *b, struct agx_device *native,
+     ops->Leave(owner);
+     return 0;
+   }
++  /* NWOAS-J274 PATCH P50: the OpenGL ICD's live-BO capacity (0: the 4096 of
++   * every D3D owner, whose construction table is then the 2782 one). */
++  if(b->LiveCapacity>AGX_WIN32_CONSTRUCTION_MAX_OBJECTS &&
++     AgxWin32ConstructionSetCapacity(&b->Buffers.Construction,b->LiveCapacity)!=
++         AgxWin32ConstructionSuccess) {
++    ops->Leave(owner);
++    return 0;
++  }
+ #ifdef APPLE_AGX_GPUVA_WINSYS
+   if(!AgxWin32GpuvaInit(&b->Gpuva,screen->Operations.GpuvaOps,screen->Context)) {
+     ops->Leave(owner);
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h
+index 5cfb038..193f431 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h
+@@ -75,6 +75,18 @@ typedef struct {
+    * version from them; the D3D owners leave it 0 (zeroed allocation), so
+    * their screens keep the P47 overrides (native-asahi-batch-lifecycle.py). */
+   int GlCaps;
++  /* NWOAS-J274 PATCH P50 (OpenGL ICD only; the D3D owners leave both 0, as
++   * GlCaps). GlRecover: a refused render/compute submission whose rollback
++   * left no uncertain residency (Gpuva.Terminal stays 0), and a refused
++   * batch start, fail that batch only -- the backend does not go Failed and
++   * the ICD returns the context to service after the call
++   * (AgxWin32AsahiRecoverContext). Failures that keep a Windows resource
++   * the driver can no longer account for (the AGX_WIN32_ASAHI_FAIL sites of
++   * asahi_bo.c, capture.c, pipeline.c) stay sticky. LiveCapacity: live
++   * native BOs this backend may hold (construction table, 0 = 4096). */
++  int GlRecover;
++  APPLE_AGX_U32 LiveCapacity;
++  APPLE_AGX_U32 RecoveredRefusals; /* P50 receipt: refusals that failed one batch only */
+   int Failed;
+   struct pipe_context *(*ContextCreate)(struct pipe_screen *, void *, unsigned);
+   void (*ContextDestroy)(struct pipe_context *);
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_construction_address.c b/drivers/apple-agx/mesa/winsys/agx_win32_construction_address.c
+index 2aeb2ea..a917c57 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_construction_address.c
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_construction_address.c
+@@ -1,8 +1,43 @@
+ #include "agx_win32_construction_address.h"
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #define ALIGN16K(x) (((x) + 0x3fffULL) & ~0x3fffULL)
+ 
++/* NWOAS-J274 PATCH P50: the table may continue past Objects[] (see the header). */
++static AGX_WIN32_CONSTRUCTION_OBJECT *object_at(AGX_WIN32_CONSTRUCTION_SPACE *s, unsigned i) {
++  return i < AGX_WIN32_CONSTRUCTION_MAX_OBJECTS ? &s->Objects[i]
++                                                : &s->Extra[i - AGX_WIN32_CONSTRUCTION_MAX_OBJECTS];
++}
++static const AGX_WIN32_CONSTRUCTION_OBJECT *object_at_const(const AGX_WIN32_CONSTRUCTION_SPACE *s,
++                                                            unsigned i) {
++  return i < AGX_WIN32_CONSTRUCTION_MAX_OBJECTS ? &s->Objects[i]
++                                                : &s->Extra[i - AGX_WIN32_CONSTRUCTION_MAX_OBJECTS];
++}
++static unsigned capacity_of(const AGX_WIN32_CONSTRUCTION_SPACE *s) {
++  return s->Capacity ? s->Capacity : AGX_WIN32_CONSTRUCTION_MAX_OBJECTS;
++}
++/* Index of the active object with this token, or -1. A hint is verified before use; a miss scans
++ * below HighWater (every active object is there) and refreshes the hint. */
++static long find_token(const AGX_WIN32_CONSTRUCTION_SPACE *s, APPLE_AGX_U64 token) {
++  unsigned i;
++  if (s->Hint) {
++    APPLE_AGX_U32 h = s->Hint[(unsigned)token & s->HintMask];
++    if (h && h - 1u < s->HighWater) {
++      const AGX_WIN32_CONSTRUCTION_OBJECT *o = object_at_const(s, h - 1u);
++      if (o->Active && o->Token == token) return (long)(h - 1u);
++    }
++  }
++  for (i = 0; i < s->HighWater; i++) {
++    const AGX_WIN32_CONSTRUCTION_OBJECT *o = object_at_const(s, i);
++    if (o->Active && o->Token == token) {
++      if (s->Hint) s->Hint[(unsigned)token & s->HintMask] = i + 1u;
++      return (long)i;
++    }
++  }
++  return -1;
++}
++
+ AGX_WIN32_CONSTRUCTION_RESULT AgxWin32ConstructionInitialize(
+     AGX_WIN32_CONSTRUCTION_SPACE *s, APPLE_AGX_U64 base, APPLE_AGX_U32 gen) {
+   if (!s || !base || (base & 0x3fffULL) || !gen) return AgxWin32ConstructionArgument;
+@@ -12,18 +47,65 @@ AGX_WIN32_CONSTRUCTION_RESULT AgxWin32ConstructionInitialize(
+ AGX_WIN32_CONSTRUCTION_RESULT AgxWin32ConstructionReserve(
+     AGX_WIN32_CONSTRUCTION_SPACE *s, APPLE_AGX_U64 token, APPLE_AGX_U64 serial,
+     APPLE_AGX_U64 bytes, APPLE_AGX_U64 *address) {
+-  APPLE_AGX_U64 size; unsigned i;
++  APPLE_AGX_U64 size; unsigned i, cap; long found;
+   if(address) *address=0; if(!s||!address||!token||!serial||!bytes||!s->Generation) return AgxWin32ConstructionArgument;
+   size=ALIGN16K(bytes); if(size<bytes||s->Next>~0ULL-size) return AgxWin32ConstructionRange;
+-  for(i=0;i<AGX_WIN32_CONSTRUCTION_MAX_OBJECTS;i++) if(s->Objects[i].Active&&s->Objects[i].Token==token) return s->Objects[i].Serial==serial?AgxWin32ConstructionState:AgxWin32ConstructionStale;
+-  for(i=0;i<AGX_WIN32_CONSTRUCTION_MAX_OBJECTS;i++) if(!s->Objects[i].Active) { s->Objects[i]=(AGX_WIN32_CONSTRUCTION_OBJECT){token,serial,s->Next,bytes,s->Generation,APPLE_AGX_TRUE}; *address=s->Next; s->Next+=size; return AgxWin32ConstructionSuccess; }
+-  return AgxWin32ConstructionCapacity;
++  found=find_token(s,token);
++  if(found>=0) return object_at(s,(unsigned)found)->Serial==serial?AgxWin32ConstructionState:AgxWin32ConstructionStale;
++  cap=capacity_of(s);
++  /* The lowest free index: below HighWater, or HighWater itself. */
++  for(i=s->FreeHint;i<s->HighWater && object_at(s,i)->Active;i++) {}
++  if(i>=cap) return AgxWin32ConstructionCapacity;
++  if(i>=AGX_WIN32_CONSTRUCTION_MAX_OBJECTS+s->ExtraCount) {
++    unsigned want=s->ExtraCount?s->ExtraCount*2u:AGX_WIN32_CONSTRUCTION_MAX_OBJECTS;
++    AGX_WIN32_CONSTRUCTION_OBJECT *grown;
++    if(want>cap-AGX_WIN32_CONSTRUCTION_MAX_OBJECTS) want=cap-AGX_WIN32_CONSTRUCTION_MAX_OBJECTS;
++    grown=(AGX_WIN32_CONSTRUCTION_OBJECT *)realloc(s->Extra,(size_t)want*sizeof(*grown));
++    if(!grown) return AgxWin32ConstructionCapacity;
++    memset(grown+s->ExtraCount,0,(size_t)(want-s->ExtraCount)*sizeof(*grown));
++    s->Extra=grown; s->ExtraCount=want;
++  }
++  *object_at(s,i)=(AGX_WIN32_CONSTRUCTION_OBJECT){token,serial,s->Next,bytes,s->Generation,APPLE_AGX_TRUE};
++  if(i>=s->HighWater) s->HighWater=i+1u;
++  s->FreeHint=i+1u;
++  if(s->Hint) s->Hint[(unsigned)token&s->HintMask]=i+1u;
++  *address=s->Next; s->Next+=size; return AgxWin32ConstructionSuccess;
+ }
+ AGX_WIN32_CONSTRUCTION_RESULT AgxWin32ConstructionResolve(
+     const AGX_WIN32_CONSTRUCTION_SPACE *s, APPLE_AGX_U64 token, APPLE_AGX_U64 serial,
+     APPLE_AGX_U64 off, APPLE_AGX_U64 bytes, APPLE_AGX_U64 *address) {
+-  unsigned i; if(address)*address=0; if(!s||!address||!token||!serial||!bytes)return AgxWin32ConstructionArgument;
+-  for(i=0;i<AGX_WIN32_CONSTRUCTION_MAX_OBJECTS;i++) { const AGX_WIN32_CONSTRUCTION_OBJECT *o=&s->Objects[i]; if(o->Active&&o->Token==token) { if(o->Serial!=serial||o->Generation!=s->Generation)return AgxWin32ConstructionStale; if(off>o->Bytes||bytes>o->Bytes-off)return AgxWin32ConstructionRange; *address=o->Address+off; return AgxWin32ConstructionSuccess; }} return AgxWin32ConstructionStale;
++  long found; const AGX_WIN32_CONSTRUCTION_OBJECT *o;
++  if(address)*address=0; if(!s||!address||!token||!serial||!bytes)return AgxWin32ConstructionArgument;
++  found=find_token(s,token); if(found<0) return AgxWin32ConstructionStale;
++  o=object_at_const(s,(unsigned)found);
++  if(o->Serial!=serial||o->Generation!=s->Generation)return AgxWin32ConstructionStale; if(off>o->Bytes||bytes>o->Bytes-off)return AgxWin32ConstructionRange; *address=o->Address+off; return AgxWin32ConstructionSuccess;
+ }
+ AGX_WIN32_CONSTRUCTION_RESULT AgxWin32ConstructionRelease(
+-    AGX_WIN32_CONSTRUCTION_SPACE *s, APPLE_AGX_U64 token, APPLE_AGX_U64 serial) { unsigned i; if(!s||!token||!serial)return AgxWin32ConstructionArgument; for(i=0;i<AGX_WIN32_CONSTRUCTION_MAX_OBJECTS;i++)if(s->Objects[i].Active&&s->Objects[i].Token==token){if(s->Objects[i].Serial!=serial)return AgxWin32ConstructionStale;memset(&s->Objects[i],0,sizeof(s->Objects[i]));return AgxWin32ConstructionSuccess;}return AgxWin32ConstructionStale; }
++    AGX_WIN32_CONSTRUCTION_SPACE *s, APPLE_AGX_U64 token, APPLE_AGX_U64 serial) {
++  long found; AGX_WIN32_CONSTRUCTION_OBJECT *o;
++  if(!s||!token||!serial)return AgxWin32ConstructionArgument;
++  found=find_token(s,token); if(found<0) return AgxWin32ConstructionStale;
++  o=object_at(s,(unsigned)found);
++  if(o->Serial!=serial)return AgxWin32ConstructionStale;
++  memset(o,0,sizeof(*o));
++  if((unsigned)found<s->FreeHint) s->FreeHint=(unsigned)found;
++  return AgxWin32ConstructionSuccess;
++}
++AGX_WIN32_CONSTRUCTION_RESULT AgxWin32ConstructionSetCapacity(
++    AGX_WIN32_CONSTRUCTION_SPACE *s, APPLE_AGX_U32 capacity) {
++  unsigned entries=1u; APPLE_AGX_U32 *hint;
++  if(!s||!s->Generation||capacity<AGX_WIN32_CONSTRUCTION_MAX_OBJECTS||capacity>0x40000000u)
++    return AgxWin32ConstructionArgument;
++  while(entries<capacity) entries<<=1;
++  hint=(APPLE_AGX_U32 *)calloc(entries,sizeof(*hint));
++  if(!hint) return AgxWin32ConstructionCapacity;
++  free(s->Hint); s->Hint=hint; s->HintMask=entries-1u; s->Capacity=capacity;
++  return AgxWin32ConstructionSuccess;
++}
++void AgxWin32ConstructionFinalize(AGX_WIN32_CONSTRUCTION_SPACE *s) {
++  if(!s) return;
++  free(s->Extra); free(s->Hint);
++  s->Extra=NULL; s->Hint=NULL; s->ExtraCount=0u; s->HintMask=0u;
++  if(s->HighWater>AGX_WIN32_CONSTRUCTION_MAX_OBJECTS) s->HighWater=AGX_WIN32_CONSTRUCTION_MAX_OBJECTS;
++  s->Capacity=0u;
++}
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_construction_address.h b/drivers/apple-agx/mesa/winsys/agx_win32_construction_address.h
+index 4d6a751..fb81bdf 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_construction_address.h
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_construction_address.h
+@@ -16,10 +16,27 @@ typedef struct _AGX_WIN32_CONSTRUCTION_OBJECT {
+   APPLE_AGX_BOOL Active;
+ } AGX_WIN32_CONSTRUCTION_OBJECT;
+ 
++/* NWOAS-J274 PATCH P50: every live native BO holds one object here, so this
++ * table was a second 4096-buffer ceiling of a process (the GL probe made 4088
++ * live buffers, P48-HW-RESULTS P1b). Objects[] stays the first 4096 entries;
++ * AgxWin32ConstructionSetCapacity (the OpenGL ICD only) lets the table go on
++ * in a heap block (Extra, grown on demand; no pointer to an entry is kept
++ * outside this file, so it may move). Without that call the capacity is
++ * AGX_WIN32_CONSTRUCTION_MAX_OBJECTS and the results are those of 2782:
++ * entries at or above HighWater are never active and FreeHint is a lower
++ * bound of the free indices, so the scans below return what the old
++ * whole-table scans returned (the lowest free index, the one active token). */
+ typedef struct _AGX_WIN32_CONSTRUCTION_SPACE {
+   APPLE_AGX_U64 Base;
+   APPLE_AGX_U64 Next;
+   APPLE_AGX_U32 Generation;
++  APPLE_AGX_U32 HighWater;  /* P50: no active object at or above this index */
++  APPLE_AGX_U32 FreeHint;   /* P50: no free object below this index */
++  APPLE_AGX_U32 Capacity;   /* P50: 0 = AGX_WIN32_CONSTRUCTION_MAX_OBJECTS */
++  APPLE_AGX_U32 ExtraCount; /* P50: entries allocated in Extra */
++  APPLE_AGX_U32 HintMask;   /* P50: Hint has HintMask + 1 entries, or none */
++  AGX_WIN32_CONSTRUCTION_OBJECT *Extra; /* P50: indices 4096.. */
++  APPLE_AGX_U32 *Hint;      /* P50: token & HintMask -> index + 1, verified */
+   AGX_WIN32_CONSTRUCTION_OBJECT Objects[AGX_WIN32_CONSTRUCTION_MAX_OBJECTS];
+ } AGX_WIN32_CONSTRUCTION_SPACE;
+ 
+@@ -45,5 +62,13 @@ AGX_WIN32_CONSTRUCTION_RESULT AgxWin32ConstructionResolve(
+ AGX_WIN32_CONSTRUCTION_RESULT AgxWin32ConstructionRelease(
+     AGX_WIN32_CONSTRUCTION_SPACE *Space, APPLE_AGX_U64 Token,
+     APPLE_AGX_U64 Serial);
++/* P50: allow up to Capacity live objects (>= AGX_WIN32_CONSTRUCTION_MAX_OBJECTS;
++ * call after Initialize, before the first Reserve beyond 4096). Also sets up the
++ * token hint table. Argument for a smaller capacity, Capacity when the hint
++ * table cannot be allocated (the space then keeps its previous capacity). */
++AGX_WIN32_CONSTRUCTION_RESULT AgxWin32ConstructionSetCapacity(
++    AGX_WIN32_CONSTRUCTION_SPACE *Space, APPLE_AGX_U32 Capacity);
++/* P50: free Extra and Hint (the objects in them are forgotten). */
++void AgxWin32ConstructionFinalize(AGX_WIN32_CONSTRUCTION_SPACE *Space);
+ 
+ #endif
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_construction_address_test.c b/drivers/apple-agx/mesa/winsys/agx_win32_construction_address_test.c
+index a88725d..f4273aa 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_construction_address_test.c
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_construction_address_test.c
+@@ -10,4 +10,55 @@ assert(AgxWin32ConstructionReserve(&s,AGX_WIN32_CONSTRUCTION_MAX_OBJECTS+1u,AGX_
+ assert(AgxWin32ConstructionRelease(&s,1,1)==AgxWin32ConstructionSuccess);
+ assert(AgxWin32ConstructionReserve(&s,AGX_WIN32_CONSTRUCTION_MAX_OBJECTS+1u,AGX_WIN32_CONSTRUCTION_MAX_OBJECTS+1u,1,&a)==AgxWin32ConstructionSuccess && a==b);
+ assert(AgxWin32ConstructionResolve(&s,1,1,0,1,&r)==AgxWin32ConstructionStale);
++/* NWOAS-J274 PATCH P50: without SetCapacity the 4096 ceiling and the lowest-free-index choice of 2782 hold
++ * (above); with it (the OpenGL ICD) the table goes on in Extra, keeps tokens unique, reuses the lowest freed
++ * index, keeps addresses and refuses at the new capacity. */
++{
++  static AGX_WIN32_CONSTRUCTION_SPACE g; unsigned cap=3u*AGX_WIN32_CONSTRUCTION_MAX_OBJECTS+5u;
++  assert(AgxWin32ConstructionInitialize(&g,0x1000000000ULL,7)==AgxWin32ConstructionSuccess);
++  assert(AgxWin32ConstructionSetCapacity(&g,AGX_WIN32_CONSTRUCTION_MAX_OBJECTS-1u)==AgxWin32ConstructionArgument);
++  assert(AgxWin32ConstructionSetCapacity(&g,cap)==AgxWin32ConstructionSuccess);
++  for(unsigned i=0;i<cap;++i) {
++    APPLE_AGX_U64 x=0;
++    assert(AgxWin32ConstructionReserve(&g,i+1,i+100,0x4000,&x)==AgxWin32ConstructionSuccess);
++    assert(x==0x1000000000ULL+(APPLE_AGX_U64)i*0x4000ULL);
++  }
++  assert(g.HighWater==cap);
++  assert(AgxWin32ConstructionReserve(&g,cap+1,cap+1,1,&a)==AgxWin32ConstructionCapacity && !a);
++  assert(AgxWin32ConstructionReserve(&g,5000,5099,1,&a)==AgxWin32ConstructionState);
++  assert(AgxWin32ConstructionReserve(&g,5000,5098,1,&a)==AgxWin32ConstructionStale);
++  for(unsigned i=0;i<cap;i+=997u) {
++    APPLE_AGX_U64 x=0;
++    assert(AgxWin32ConstructionResolve(&g,i+1,i+100,0x10,0x10,&x)==AgxWin32ConstructionSuccess);
++    assert(x==0x1000000000ULL+(APPLE_AGX_U64)i*0x4000ULL+0x10ULL);
++  }
++  /* free two entries past 4096 and one below; the next reservations take the lowest first */
++  assert(AgxWin32ConstructionRelease(&g,9001,9100)==AgxWin32ConstructionSuccess);
++  assert(AgxWin32ConstructionRelease(&g,6001,6100)==AgxWin32ConstructionSuccess);
++  assert(AgxWin32ConstructionRelease(&g,11,110)==AgxWin32ConstructionSuccess);
++  assert(AgxWin32ConstructionResolve(&g,9001,9100,0,1,&r)==AgxWin32ConstructionStale);
++  assert(AgxWin32ConstructionReserve(&g,cap+10,1,1,&a)==AgxWin32ConstructionSuccess && g.Objects[10].Token==cap+10);
++  assert(AgxWin32ConstructionReserve(&g,cap+11,1,1,&a)==AgxWin32ConstructionSuccess &&
++         g.Extra[6000-AGX_WIN32_CONSTRUCTION_MAX_OBJECTS].Token==cap+11);
++  assert(AgxWin32ConstructionReserve(&g,cap+12,1,1,&a)==AgxWin32ConstructionSuccess &&
++         g.Extra[9000-AGX_WIN32_CONSTRUCTION_MAX_OBJECTS].Token==cap+12);
++  assert(AgxWin32ConstructionReserve(&g,cap+13,1,1,&a)==AgxWin32ConstructionCapacity);
++  /* a hint left by a released token (index 9000 held token 9001, now cap+12) is verified, not trusted */
++  assert(AgxWin32ConstructionResolve(&g,cap+12,1,0,1,&r)==AgxWin32ConstructionSuccess);
++  assert(AgxWin32ConstructionResolve(&g,9001,9100,0,1,&r)==AgxWin32ConstructionStale);
++  /* release everything, then a fresh reservation takes index 0 */
++  for(unsigned i=0;i<cap;++i) {
++    unsigned t=i+1, sr=i+100;
++    if(t==11) { t=cap+10; sr=1; } else if(t==6001) { t=cap+11; sr=1; } else if(t==9001) { t=cap+12; sr=1; }
++    assert(AgxWin32ConstructionRelease(&g,t,sr)==AgxWin32ConstructionSuccess);
++  }
++  assert(AgxWin32ConstructionReserve(&g,1,1,1,&a)==AgxWin32ConstructionSuccess && g.Objects[0].Token==1);
++  /* tokens equal modulo the hint size share a hint entry; both still resolve */
++  assert(AgxWin32ConstructionReserve(&g,1+(APPLE_AGX_U64)g.HintMask+1u,2,1,&a)==AgxWin32ConstructionSuccess);
++  assert(AgxWin32ConstructionResolve(&g,1,1,0,1,&r)==AgxWin32ConstructionSuccess);
++  assert(AgxWin32ConstructionResolve(&g,1+(APPLE_AGX_U64)g.HintMask+1u,2,0,1,&r)==AgxWin32ConstructionSuccess);
++  assert(AgxWin32ConstructionResolve(&g,1,1,0,1,&r)==AgxWin32ConstructionSuccess);
++  AgxWin32ConstructionFinalize(&g);
++  assert(!g.Extra && !g.Hint && g.Capacity==0u && g.HighWater<=AGX_WIN32_CONSTRUCTION_MAX_OBJECTS);
++}
+ return 0;}
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c b/drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c
+index 9368ef2..1b0488a 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c
+@@ -1184,8 +1184,12 @@ fail:
+   g->Rejected=1;
+   /* Native submission also marks the context faulted. Publish that failure
+    * to Windows FlushStatus even when residency rollback completed safely.
+-   * Keep Gpuva.Terminal separate: a rejected batch can still be released. */
+-  AGX_WIN32_ASAHI_FAIL(b, 4u);
++   * Keep Gpuva.Terminal separate: a rejected batch can still be released.
++   * NWOAS-J274 PATCH P50: the OpenGL ICD (GlRecover) loses this batch only
++   * when the rollback was certain; the context fault it gets is cleared by
++   * AgxWin32AsahiRecoverContext after the GL call. */
++  if(!b->GlRecover || b->Gpuva.Terminal) AGX_WIN32_ASAHI_FAIL(b, 4u);
++  else ++b->RecoveredRefusals;
+   return 0;
+ }
+ 
+@@ -1310,7 +1314,9 @@ fail:
+   free(refs);
+   (void)batch_refuse(3u, fail_site, b->Gpuva.LastFailure, b->Gpuva.LastDetail);
+   g->Rejected=1;
+-  AGX_WIN32_ASAHI_FAIL(b, 4u);
++  /* NWOAS-J274 PATCH P50: as the render path above. */
++  if(!b->GlRecover || b->Gpuva.Terminal) AGX_WIN32_ASAHI_FAIL(b, 4u);
++  else ++b->RecoveredRefusals;
+   return 0;
+ }
+ 
+@@ -1429,3 +1435,59 @@ int AgxWin32AsahiBatchRelease(struct agx_batch *batch) {
+   free(g);
+   return 1;
+ }
++
++/* NWOAS-J274 PATCH P50 (OpenGL ICD only: GlRecover is 0 for every D3D owner).
++ * A refused submission whose rollback was certain fails that batch only: the
++ * backend is not Failed and Gpuva holds nothing uncertain. agx_batch_submit
++ * then leaves the context in service (native-asahi-batch-lifecycle.py). */
++int AgxWin32AsahiRefusalRecoverable(struct agx_batch *batch) {
++  AGX_WIN32_ASAHI_BACKEND *b=batch && batch->ctx ? backend(batch) : NULL;
++  return b && b->GlRecover && !b->Failed && !b->Gpuva.Terminal && !b->Closing;
++}
++/* P50: return a faulted GL context to service after the GL call that faulted
++ * it (the ICD calls this from its driver lock, agx_wgl_serialize.c, when the
++ * outermost wrapped call returns). Every other fault of a context
++ * (ctx->any_faults: refused batch start, refused encoder or descriptor
++ * allocation, unbalanced Enter/Leave) leaves the context refusing all later
++ * work in 2782; here, unless the backend itself failed or holds uncertain
++ * residency, the context's active batches -- built partly before or during the
++ * failure, so not trusted -- are dropped (Abort + reset, as a flush of a
++ * faulted context does), rejected submitted batches are cleaned up, and the
++ * fault is cleared. Submitted batches still running stay and retire normally.
++ * Returns 0 nothing to do, 1 recovered, -1 left faulted. out[4]: active batches
++ * dropped, batches that could not be dropped, backend state (1 Failed,
++ * 2 Terminal, 4 Closing, 8 GlRecover), recoveries so far. */
++int AgxWin32AsahiRecoverContext(struct pipe_context *pctx,unsigned out[4]) {
++  static unsigned recovered;
++  struct agx_context *ctx=(struct agx_context *)pctx;
++  AGX_WIN32_ASAHI_BACKEND *b;
++  unsigned idx,dropped=0u,kept=0u;
++  if(out) { out[0]=out[1]=out[2]=0u; out[3]=recovered; }
++  if(!ctx || !ctx->any_faults) return 0;
++  b=agx_device(ctx->base.screen)->windows_private;
++  if(out && b) out[2]=(unsigned)(b->Failed!=0)|((unsigned)(b->Gpuva.Terminal!=0)<<1)|
++      ((unsigned)(b->Closing!=0)<<2)|((unsigned)(b->GlRecover!=0)<<3);
++  if(!b || !b->GlRecover || b->Failed || b->Gpuva.Terminal || b->Closing) return -1;
++  BITSET_FOREACH_SET(idx,ctx->batches.active,AGX_MAX_BATCHES) {
++    struct agx_batch *batch=&ctx->batches.slots[idx];
++    if(agx_batch_is_submitted(batch) || !AgxWin32AsahiBatchAbort(batch)) { ++kept; continue; }
++    agx_batch_reset(ctx,batch);
++    if(agx_batch_is_active(batch) || agx_batch_is_submitted(batch)) ++kept;
++    else ++dropped;
++  }
++  /* agx_cleanup_batches cleans one finished (retired or rejected) batch per call. */
++  for(unsigned pass=0;pass<AGX_MAX_BATCHES;++pass)
++    if(agx_cleanup_batches(ctx)<0) break;
++  BITSET_FOREACH_SET(idx,ctx->batches.submitted,AGX_MAX_BATCHES) {
++    AGX_G4_BATCH *g=capsule(&ctx->batches.slots[idx]);
++    if(!g || g->Rejected) ++kept; /* a rejected batch that cannot be released */
++  }
++  if(out) { out[0]=dropped; out[1]=kept; }
++  if(kept || b->Failed || b->Gpuva.Terminal) return -1;
++  ctx->any_faults=false;
++  ctx->batch=NULL;
++  agx_dirty_all(ctx);
++  ++recovered;
++  if(out) out[3]=recovered;
++  return 1;
++}
+diff --git a/drivers/apple-agx/render-admission/umd/src/umd_internal.h b/drivers/apple-agx/render-admission/umd/src/umd_internal.h
+index 21c15c0..4ec4b2a 100644
+--- a/drivers/apple-agx/render-admission/umd/src/umd_internal.h
++++ b/drivers/apple-agx/render-admission/umd/src/umd_internal.h
+@@ -243,7 +243,19 @@ typedef struct _ADMISSION_UMD_DEVICE {
+ #endif
+ #endif
+   AGX_WIN32_SCREEN Screen;
+-  ADMISSION_UMD_SCREEN_BUFFER ScreenBuffers[ADMISSION_UMD_SCREEN_BUFFER_LIMIT];
++  /* NWOAS-J274 PATCH P50: ScreenBuffers points at ScreenBufferInline (every
++   * D3D device: ADMISSION_UMD_SCREEN_BUFFER_LIMIT slots, as in 2782) or, for
++   * the OpenGL ICD, at a reserved table (AdmissionUmdScreenBuffersReserve)
++   * whose entries never move and whose pages are committed as FreeSlot needs
++   * them. ScreenBufferCapacity: slots FreeSlot may hand out now (committed);
++   * ScreenBufferReserved: slots the table can grow to (0 = inline).
++   * ScreenBufferFreeHint: no free slot below it (kept by every slot free in
++   * umd_win32_screen.c; FreeSlot starts there only for a reserved table). */
++  ADMISSION_UMD_SCREEN_BUFFER *ScreenBuffers;
++  UINT ScreenBufferCapacity;
++  UINT ScreenBufferReserved;
++  UINT ScreenBufferFreeHint;
++  ADMISSION_UMD_SCREEN_BUFFER ScreenBufferInline[ADMISSION_UMD_SCREEN_BUFFER_LIMIT];
+   UINT ScreenBufferHighWater;
+   volatile LONG TokenSlotHint[ADMISSION_UMD_SLOT_CACHE_SIZE];
+   volatile LONG NativeBoSlotHint[ADMISSION_UMD_SLOT_CACHE_SIZE];
+@@ -493,6 +505,10 @@ HRESULT AdmissionUmdRuntimeDeviceDestroyKernelContext(
+ HRESULT AdmissionUmdRuntimeDeviceFinalize(ADMISSION_UMD_DEVICE *Device,
+                                           BOOL *Consumed);
+ HRESULT AdmissionUmdScreenInitialize(ADMISSION_UMD_DEVICE *Device);
++/* NWOAS-J274 PATCH P50 (OpenGL ICD): replace the inline 4096-slot table by a
++ * reserved table of Slots slots, before the first slot is used. */
++HRESULT AdmissionUmdScreenBuffersReserve(ADMISSION_UMD_DEVICE *Device, UINT Slots);
++VOID AdmissionUmdScreenBuffersRelease(ADMISSION_UMD_DEVICE *Device);
+ #ifdef APPLE_AGX_GPUVA_WINSYS
+ D3DKMT_HANDLE AdmissionUmdScreenKernelAllocation(ADMISSION_UMD_DEVICE *Device,
+                                                  uint64_t Token);
+diff --git a/drivers/apple-agx/render-admission/umd/src/umd_runtime_device.c b/drivers/apple-agx/render-admission/umd/src/umd_runtime_device.c
+index f03d26a..52861b3 100644
+--- a/drivers/apple-agx/render-admission/umd/src/umd_runtime_device.c
++++ b/drivers/apple-agx/render-admission/umd/src/umd_runtime_device.c
+@@ -817,6 +817,10 @@ HRESULT AdmissionUmdRuntimeDeviceInitialize(
+     return E_INVALIDARG;
+   ZeroMemory(device, sizeof(*device));
+   device->Magic = ADMISSION_UMD_DEVICE_MAGIC;
++  /* NWOAS-J274 PATCH P50: the inline slot table (the ICD may replace it
++   * before its screen exists, AdmissionUmdScreenBuffersReserve). */
++  device->ScreenBuffers = device->ScreenBufferInline;
++  device->ScreenBufferCapacity = ADMISSION_UMD_SCREEN_BUFFER_LIMIT;
+   device->Adapter = adapter;
+   device->RuntimeDevice = Args->hRTDevice;
+   device->RuntimeCoreLayer = Args->hRTCoreLayer;
+@@ -907,6 +911,10 @@ HRESULT AdmissionUmdRuntimeDeviceInitializeForQueue(
+     return E_INVALIDARG;
+   ZeroMemory(device, sizeof(*device));
+   device->Magic = ADMISSION_UMD_DEVICE_MAGIC;
++  /* NWOAS-J274 PATCH P50: the inline slot table (the ICD may replace it
++   * before its screen exists, AdmissionUmdScreenBuffersReserve). */
++  device->ScreenBuffers = device->ScreenBufferInline;
++  device->ScreenBufferCapacity = ADMISSION_UMD_SCREEN_BUFFER_LIMIT;
+   device->Adapter = adapter;
+   device->RuntimeDevice.handle = runtimeDevice;
+   device->RuntimeCoreLayer = errorHandle;
+diff --git a/drivers/apple-agx/render-admission/umd/src/umd_win32_screen.c b/drivers/apple-agx/render-admission/umd/src/umd_win32_screen.c
+index 3b905ee..773b5c4 100644
+--- a/drivers/apple-agx/render-admission/umd/src/umd_win32_screen.c
++++ b/drivers/apple-agx/render-admission/umd/src/umd_win32_screen.c
+@@ -116,18 +116,115 @@ VOID AdmissionUmdScreenCpuAccessSnapshot(ADMISSION_UMD_DEVICE *Device,
+   AdmissionUmdDiagnosticFlush();
+ }
+ 
++/* NWOAS-J274 PATCH P50: commit the next part of a reserved (OpenGL ICD) slot
++ * table. Committed pages read as zero (inactive slots). Called with
++ * ScreenBufferLock held exclusively. */
++#define ADMISSION_UMD_SCREEN_BUFFER_GROW 4096u
++static BOOL AdmissionUmdScreenGrowSlots(ADMISSION_UMD_DEVICE *Device) {
++  UINT grow;
++  SIZE_T from, to;
++  if (Device->ScreenBuffers == Device->ScreenBufferInline ||
++      Device->ScreenBufferCapacity >= Device->ScreenBufferReserved)
++    return FALSE;
++  grow = Device->ScreenBufferReserved - Device->ScreenBufferCapacity;
++  if (grow > ADMISSION_UMD_SCREEN_BUFFER_GROW) grow = ADMISSION_UMD_SCREEN_BUFFER_GROW;
++  from = (SIZE_T)Device->ScreenBufferCapacity * sizeof(Device->ScreenBuffers[0]);
++  to = (SIZE_T)(Device->ScreenBufferCapacity + grow) * sizeof(Device->ScreenBuffers[0]);
++  if (VirtualAlloc((BYTE *)Device->ScreenBuffers + from, to - from, MEM_COMMIT,
++                   PAGE_READWRITE) == NULL)
++    return FALSE;
++  Device->ScreenBufferCapacity += grow;
++  return TRUE;
++}
++
++/* P50: release a reserved slot table (the OpenGL ICD, at device teardown); the
++ * device goes back to its inline table. */
++VOID AdmissionUmdScreenBuffersRelease(ADMISSION_UMD_DEVICE *Device) {
++  if (Device == NULL || Device->ScreenBuffers == NULL ||
++      Device->ScreenBuffers == Device->ScreenBufferInline)
++    return;
++  (void)VirtualFree(Device->ScreenBuffers, 0, MEM_RELEASE);
++  Device->ScreenBuffers = Device->ScreenBufferInline;
++  Device->ScreenBufferCapacity = ADMISSION_UMD_SCREEN_BUFFER_LIMIT;
++  Device->ScreenBufferReserved = 0u;
++  Device->ScreenBufferFreeHint = 0u;
++  Device->ScreenBufferHighWater = 0u;
++}
++
++/* P50: the OpenGL ICD replaces the inline slot table (4096 slots, every D3D
++ * device) by a reserved one of Slots entries before anything is allocated:
++ * Blender and other GL programs keep tens of thousands of buffers and
++ * textures, one slot each (P48-HW-RESULTS P1b: made=4088). */
++HRESULT AdmissionUmdScreenBuffersReserve(ADMISSION_UMD_DEVICE *Device, UINT Slots) {
++  ADMISSION_UMD_SCREEN_BUFFER *table;
++  if (Device == NULL || Device->Magic != ADMISSION_UMD_DEVICE_MAGIC ||
++      Slots <= ADMISSION_UMD_SCREEN_BUFFER_LIMIT ||
++      (SIZE_T)Slots > ((SIZE_T)-1) / 2u / sizeof(*table))
++    return E_INVALIDARG;
++  table = (ADMISSION_UMD_SCREEN_BUFFER *)VirtualAlloc(
++      NULL, (SIZE_T)Slots * sizeof(*table), MEM_RESERVE, PAGE_NOACCESS);
++  if (table == NULL)
++    return E_OUTOFMEMORY;
++  AcquireSRWLockExclusive(&Device->ScreenBufferLock);
++  /* Right after AdmissionUmdRuntimeDeviceInitialize: no slot used yet. */
++  if (Device->ScreenBuffers != Device->ScreenBufferInline ||
++      Device->ScreenBufferHighWater != 0u) {
++    ReleaseSRWLockExclusive(&Device->ScreenBufferLock);
++    (void)VirtualFree(table, 0, MEM_RELEASE);
++    return HRESULT_FROM_WIN32(ERROR_BUSY);
++  }
++  Device->ScreenBuffers = table;
++  Device->ScreenBufferCapacity = 0u;
++  Device->ScreenBufferReserved = Slots;
++  Device->ScreenBufferFreeHint = 0u;
++  if (!AdmissionUmdScreenGrowSlots(Device)) {
++    Device->ScreenBuffers = Device->ScreenBufferInline;
++    Device->ScreenBufferCapacity = ADMISSION_UMD_SCREEN_BUFFER_LIMIT;
++    Device->ScreenBufferReserved = 0u;
++    ReleaseSRWLockExclusive(&Device->ScreenBufferLock);
++    (void)VirtualFree(table, 0, MEM_RELEASE);
++    return E_OUTOFMEMORY;
++  }
++  ReleaseSRWLockExclusive(&Device->ScreenBufferLock);
++  return S_OK;
++}
++
++/* P50: a slot was zeroed (freed); keep the lower bound of free slots. */
++#define ADMISSION_UMD_SCREEN_SLOT_FREED(Device, Slot)                          \
++  do {                                                                         \
++    UINT freed_ = (UINT)((Slot) - (Device)->ScreenBuffers);                    \
++    if (freed_ < (Device)->ScreenBufferFreeHint)                               \
++      (Device)->ScreenBufferFreeHint = freed_;                                 \
++  } while (0)
++
+ static ADMISSION_UMD_SCREEN_BUFFER *AdmissionUmdScreenFreeSlot(
+     ADMISSION_UMD_DEVICE *Device) {
+   UINT index;
+   if (Device == NULL)
+     return NULL;
+-  for (index = 0u; index < ADMISSION_UMD_SCREEN_BUFFER_LIMIT; ++index)
+-    if (!Device->ScreenBuffers[index].Active) {
+-      if (Device->ScreenBufferHighWater <= index)
+-        Device->ScreenBufferHighWater = index + 1u;
+-      return &Device->ScreenBuffers[index];
+-    }
+-  return NULL;
++  /* P50: the inline table (D3D) is searched from 0 as in 2782; a reserved
++   * one (ICD) from the free hint, growing when every committed slot is live.
++   * Either way the lowest free slot is returned (EXP1061 high water). */
++  index = Device->ScreenBuffers == Device->ScreenBufferInline ? 0u :
++      Device->ScreenBufferFreeHint;
++  for (;;) {
++    for (; index < Device->ScreenBufferCapacity; ++index)
++      if (!Device->ScreenBuffers[index].Active) {
++        if (Device->ScreenBufferHighWater <= index)
++          Device->ScreenBufferHighWater = index + 1u;
++        /* the caller may not activate it: the hint stays at this slot */
++        Device->ScreenBufferFreeHint = index;
++        return &Device->ScreenBuffers[index];
++      }
++    if (AdmissionUmdScreenGrowSlots(Device))
++      continue;
++    /* Table full at its reserve: a slot freed below the hint without a
++     * hint update (none known) would still be found from 0. */
++    if (Device->ScreenBufferFreeHint == 0u)
++      return NULL;
++    Device->ScreenBufferFreeHint = 0u;
++    index = 0u;
++  }
+ }
+ 
+ static ADMISSION_UMD_SOURCE_HOLD_RECORD *AdmissionUmdScreenFreeHold(
+@@ -1161,6 +1258,7 @@ static int AdmissionUmdScreenCreateClassBufferImpl(
+       }
+ #endif
+       ZeroMemory(slot, sizeof(*slot));
++      ADMISSION_UMD_SCREEN_SLOT_FREED(device, slot);
+     }
+     else {
+       slot->KernelAllocation = owned[0];
+@@ -1823,11 +1921,13 @@ static int AdmissionUmdScreenDestroyBuffer(void *Context,
+   if (buffer->PrivateStaging)
+     (void)VirtualFree(buffer->PrivateStaging, 0, MEM_RELEASE);
+   ZeroMemory(buffer,sizeof(*buffer));
++  ADMISSION_UMD_SCREEN_SLOT_FREED(device, buffer);
+   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
+   device->LastScreenError=S_OK; return 1;
+ #else
+   if(buffer->Borrowed) {
+     ZeroMemory(buffer,sizeof(*buffer));
++    ADMISSION_UMD_SCREEN_SLOT_FREED(device, buffer);
+     ReleaseSRWLockExclusive(&device->ScreenBufferLock);
+     device->LastScreenError=S_OK;
+     return 1;
+@@ -1861,6 +1961,7 @@ static int AdmissionUmdScreenDestroyBuffer(void *Context,
+     return 0;
+   }
+   ZeroMemory(buffer, sizeof(*buffer));
++  ADMISSION_UMD_SCREEN_SLOT_FREED(device, buffer);
+   ReleaseSRWLockExclusive(&device->ScreenBufferLock);
+   device->LastScreenError = S_OK;
+   return 1;
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c b/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c
+index 867b79e..ca415c8 100644
+--- a/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c
++++ b/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c
+@@ -19,6 +19,7 @@
+ #include "pipe/p_state.h"
+ #include "indices/u_primconvert.h"
+ #include "util/u_inlines.h"
++#include "util/u_framebuffer.h"
+ #include "util/os_time.h"
+ #include "agx_wgl_draw_merge.h"
+ #include "agx_wgl_draw_hook.h"
+@@ -44,6 +45,11 @@ typedef struct {
+                          enum mesa_prim);
+   void (*destroy)(struct pipe_context *);
+   void (*flush)(struct pipe_context *, struct pipe_fence_handle **, unsigned);
++  /* P50: layered framebuffers (see hook_clear) */
++  void (*set_framebuffer_state)(struct pipe_context *, const struct pipe_framebuffer_state *);
++  void (*clear)(struct pipe_context *, unsigned, uint32_t, uint8_t, const struct pipe_scissor_state *,
++                const union pipe_color_union *, double, unsigned);
++  struct pipe_framebuffer_state fb; /* the frontend's last framebuffer, with references */
+   const struct pipe_rasterizer_state *rast;
+   unsigned so_targets;
+   struct primconvert_context *pc;
+@@ -144,6 +150,107 @@ static void hook_draw_vbo_body(AGX_WGL_HOOK *h, struct pipe_context *pipe,
+   h->draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
+ }
+ 
++/* NWOAS-J274 PATCH P50: layered framebuffers.
++ *
++ * Asahi records a framebuffer with several layers (glFramebufferTexture of a cube map, an array or a 3D
++ * texture without a layer) as one render of that many layers (agx_pipe.c: c->layers =
++ * util_framebuffer_get_num_layers). The KMD builds one-layer renders only: the private scene request
++ * refuses Layers != 1 (render-admission/src/gpuva_g3_windows.c, AdmissionGpuvaG3PrivateEscape, the
++ * "q.Layers!=1u" check, PRIVATE_CAPTURE 5), and the G4 builder refuses it as well
++ * (shared/src/apple_agx_g4_builder.c AppleAgxG4BindProcessObjects and G4_REFUSE(5u, ...)). 2782 traced it as
++ * reject-private-escape {op 1, hr, width, height, utile 0x2020 (32x32), layers 6, samples 1}
++ * (P48-HW-RESULTS P1a, Blender B13): Blender's start-up check clears level 1 of a cube map attached layered.
++ *
++ * A clear of a layered framebuffer needs no layered render: it is the same clear of every layer. Like the
++ * D3D owners (agx_wddm2_ddi.cpp ClearView, agx_d3d12_windows.cpp clear_view), the hook clears one layer at
++ * a time on a one-layer framebuffer and then sets the frontend's framebuffer again. A draw on a layered
++ * framebuffer (a shader writing gl_Layer, Mesa's own scissored or masked layered clear, which is an
++ * instanced gl_Layer draw) still becomes a layered render and is refused by the KMD; that refusal fails
++ * the draw's batch only (P50 B, GlRecover) and the hook notes the first such draws (reject-wgl-layered-draw). */
++static unsigned fb_layers_of(const struct pipe_surface *surf) {
++  return surf->texture ? (unsigned)surf->last_layer - surf->first_layer + 1u : 0u;
++}
++
++/* The layer `layer` of the frontend's framebuffer as a one-layer framebuffer; buffers it cannot clear (an
++ * attachment with fewer layers) are removed from *buffers. */
++static void fb_slice(const struct pipe_framebuffer_state *fb, unsigned layer,
++                     struct pipe_framebuffer_state *slice, unsigned *buffers) {
++  *slice = *fb; /* no references: h->fb holds them for the time of the clear */
++  slice->layers = 1;
++  for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
++    if (!fb->cbufs[i].texture) continue;
++    if (layer < fb_layers_of(&fb->cbufs[i])) {
++      slice->cbufs[i].first_layer = slice->cbufs[i].last_layer = fb->cbufs[i].first_layer + layer;
++    } else {
++      memset(&slice->cbufs[i], 0, sizeof(slice->cbufs[i]));
++      *buffers &= ~(PIPE_CLEAR_COLOR0 << i);
++    }
++  }
++  if (fb->zsbuf.texture) {
++    if (layer < fb_layers_of(&fb->zsbuf)) {
++      slice->zsbuf.first_layer = slice->zsbuf.last_layer = fb->zsbuf.first_layer + layer;
++    } else {
++      memset(&slice->zsbuf, 0, sizeof(slice->zsbuf));
++      *buffers &= ~PIPE_CLEAR_DEPTHSTENCIL;
++    }
++  }
++}
++
++static void hook_set_framebuffer_state(struct pipe_context *pipe, const struct pipe_framebuffer_state *state) {
++  AGX_WGL_HOOK *h = hook_of(pipe);
++  if (!h) return;
++  util_copy_framebuffer_state(&h->fb, state);
++  h->set_framebuffer_state(pipe, state);
++}
++
++static void hook_clear(struct pipe_context *pipe, unsigned buffers, uint32_t color_clear_mask,
++                       uint8_t stencil_clear_mask, const struct pipe_scissor_state *scissor,
++                       const union pipe_color_union *color, double depth, unsigned stencil) {
++  AGX_WGL_HOOK *h = hook_of(pipe);
++  unsigned layers;
++  if (!h) return;
++  layers = (h->fb.nr_cbufs || h->fb.zsbuf.texture) ? util_framebuffer_get_num_layers(&h->fb) : 1u;
++  if (layers <= 1u) {
++    h->clear(pipe, buffers, color_clear_mask, stencil_clear_mask, scissor, color, depth, stencil);
++    return;
++  }
++  {
++    /* Driver code may set framebuffers through the hooked table while it clears (u_blitter saves and
++     * restores), so slice and restore from a copy taken here. */
++    struct pipe_framebuffer_state full;
++    memset(&full, 0, sizeof(full));
++    util_copy_framebuffer_state(&full, &h->fb);
++    for (unsigned layer = 0; layer < layers; ++layer) {
++      struct pipe_framebuffer_state slice;
++      unsigned slice_buffers = buffers;
++      fb_slice(&full, layer, &slice, &slice_buffers);
++      if (!slice_buffers) continue;
++      h->set_framebuffer_state(pipe, &slice);
++      h->clear(pipe, slice_buffers, color_clear_mask, stencil_clear_mask, scissor, color, depth, stencil);
++    }
++    h->set_framebuffer_state(pipe, &full);
++    util_copy_framebuffer_state(&h->fb, &full);
++    util_unreference_framebuffer_state(&full);
++  }
++}
++
++static void note_layered_draw(AGX_WGL_HOOK *h, const struct pipe_draw_info *info, unsigned num_draws) {
++  static volatile long noted;
++  unsigned layers;
++  if (noted >= 16 || !AgxWglSerialNote) return; /* per draw: nothing more after the first 16 */
++  layers = (h->fb.nr_cbufs || h->fb.zsbuf.texture) ? util_framebuffer_get_num_layers(&h->fb) : h->fb.layers;
++  if (layers <= 1u) return;
++  ++noted;
++  {
++    const struct pipe_resource *t = h->fb.nr_cbufs && h->fb.cbufs[0].texture ? h->fb.cbufs[0].texture
++                                                                             : h->fb.zsbuf.texture;
++    unsigned values[6] = {layers, (unsigned)h->fb.nr_cbufs | ((unsigned)(h->fb.zsbuf.texture != NULL) << 8),
++                          t ? (unsigned)t->target : 0xffu, t ? (unsigned)t->format : 0u,
++                          (unsigned)info->mode | ((unsigned)info->instance_count << 8), num_draws};
++    AgxWglSerialNote("reject-wgl-layered-draw", 0x80070057L, values, 6u);
++  }
++}
++
+ static void hook_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+                           unsigned drawid_offset,
+                           const struct pipe_draw_indirect_info *indirect,
+@@ -151,6 +258,7 @@ static void hook_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info
+                           unsigned num_draws) {
+   AGX_WGL_HOOK *h = hook_of(pipe);
+   if (!h) return;
++  note_layered_draw(h, info, num_draws);
+   if (!AgxWglDrawTiming) {
+     hook_draw_vbo_body(h, pipe, info, drawid_offset, indirect, draws, num_draws);
+     return;
+@@ -198,6 +306,7 @@ static void hook_destroy(struct pipe_context *pipe) {
+   if (!h) return;
+   if (h->pc) util_primconvert_destroy(h->pc);
+   free(h->scratch);
++  util_unreference_framebuffer_state(&h->fb);
+   memset(h, 0, sizeof(*h));
+   destroy(pipe);
+ }
+@@ -209,7 +318,8 @@ static struct pipe_context *hook_context_create(struct pipe_screen *screen,
+   if (!pipe) return NULL;
+   h = hook_of(NULL);
+   if (!h || !pipe->draw_vbo || !pipe->bind_rasterizer_state || !pipe->destroy ||
+-      !pipe->set_stream_output_targets || !pipe->flush) {
++      !pipe->set_stream_output_targets || !pipe->flush || !pipe->set_framebuffer_state ||
++      !pipe->clear) {
+     /* No free slot: this context would see POLYGON/QUADS it cannot draw. */
+     pipe->destroy(pipe);
+     return NULL;
+@@ -219,8 +329,13 @@ static struct pipe_context *hook_context_create(struct pipe_screen *screen,
+   h->set_so_targets = pipe->set_stream_output_targets;
+   h->destroy = pipe->destroy;
+   h->flush = pipe->flush;
++  h->set_framebuffer_state = pipe->set_framebuffer_state;
++  h->clear = pipe->clear;
++  memset(&h->fb, 0, sizeof(h->fb));
+   h->pipe = pipe;
+   pipe->draw_vbo = hook_draw_vbo;
++  pipe->set_framebuffer_state = hook_set_framebuffer_state;
++  pipe->clear = hook_clear;
+   pipe->bind_rasterizer_state = hook_bind_rasterizer;
+   pipe->set_stream_output_targets = hook_set_so_targets;
+   pipe->destroy = hook_destroy;
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp b/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp
+index ee6d5e8..f018c71 100644
+--- a/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp
++++ b/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp
+@@ -229,6 +229,37 @@ static BOOL wgl_gl_caps(void) {
+            value[0] == '0');
+ }
+ 
++/* NWOAS-J274 PATCH P50: APPLE_AGX_ICD_RECOVER=0 keeps 2782's sticky failure (one refused submission or
++ * batch start faults the context for good; see agx_win32_asahi_bo.h GlRecover), APPLE_AGX_ICD_LIVE=0 the
++ * 4096 live native buffers of 2782 (umd_* slot table and construction table). */
++static BOOL wgl_env_off(const char *name) {
++  char value[4];
++  return GetEnvironmentVariableA(name, value, sizeof(value)) == 1u && value[0] == '0';
++}
++/* P50: live native buffers (GL buffers, textures, driver pools) a process may hold: 2^18 slots
++ * (address space reserved, pages committed 4096 slots at a time as they are used). The memory they
++ * name is the real limit: every native buffer is at least 64 KiB. */
++#define AGX_WGL_LIVE_SLOTS (1u << 18)
++
++extern "C" int AgxWin32AsahiRecoverContext(struct pipe_context *, unsigned out[4]);
++
++/* P50: return a GL context the outermost driver call faulted to service (agx_wgl_serialize.c). Lines only
++ * after a failure: measure-wgl-recover {dropped batches, kept, backend state, recoveries} (first 32),
++ * reject-wgl-recover the same when the context stays faulted (first 8). */
++static void wgl_recover(struct pipe_context *ctx) {
++  static volatile LONG recovered_lines, refused_lines;
++  unsigned out[4];
++  int result = AgxWin32AsahiRecoverContext(ctx, out);
++  if (!result) return;
++  UINT values[5] = {out[0], out[1], out[2], out[3], AgxWgl ? AgxWgl->Backend.RecoveredRefusals : 0u};
++  if (result > 0) {
++    if (InterlockedIncrement(&recovered_lines) <= 32)
++      AdmissionUmdDiagnostic("measure-wgl-recover", S_OK, values, 5u);
++  } else if (InterlockedIncrement(&refused_lines) <= 8) {
++    AdmissionUmdDiagnostic("reject-wgl-recover", E_FAIL, values, 5u);
++  }
++}
++
+ /* EXP1206: the per-draw and per-note diagnostics (draw phase and
+  * draw/flush timers, fence-wait stack scans, perf-note formatting and
+  * counts) run only with the UMD trace and APPLE_AGX_ICD_PHASES=1; the UMD
+@@ -329,6 +360,14 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
+      * GL_MAX_SAMPLES is 0, which alone keeps the context at 2.1). */
+     a->Backend.GlCaps = wgl_gl_caps() ? 1 : 0;
+     a->Backend.Multisample = a->Backend.GlCaps;
++    /* P50: one refused submission fails that batch only; more than 4096 live buffers. */
++    a->Backend.GlRecover = wgl_env_off("APPLE_AGX_ICD_RECOVER") ? 0 : 1;
++    HRESULT live = S_FALSE;
++    if (!wgl_env_off("APPLE_AGX_ICD_LIVE")) {
++      live = AdmissionUmdScreenBuffersReserve(&a->Device, AGX_WGL_LIVE_SLOTS);
++      if (SUCCEEDED(live)) a->Backend.LiveCapacity = AGX_WGL_LIVE_SLOTS;
++      else wgl_note("reject-wgl-live-slots", live);
++    }
+     AdmissionUmdAsahiOwnerOperations(&a->OwnerOperations);
+     a->Screen = AgxWin32AsahiScreenCreateForWindows(&a->Backend, &a->Device.Screen,
+         &a->OwnerOperations, &a->Owner, AdmissionUmdAsahiBatchOperations());
+@@ -348,11 +387,19 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
+       }
+       /* P48: last, so the lock wraps the hooks above too. */
+       AgxWglSerialNote = wgl_serial_note;
++      /* P50: recovery runs from the lock's outermost exit (without the lock, APPLE_AGX_ICD_SERIALIZE=0,
++       * a faulted context stays faulted as in 2782). */
++      AgxWglSerialRecover = a->Backend.GlRecover ? wgl_recover : NULL;
+       {
+         UINT values[3] = {agx_wgl_serialize_install(a->Screen) ? 1u : 0u,
+                           (UINT)a->Backend.GlCaps, (UINT)a->Backend.Multisample};
+         AdmissionUmdDiagnostic("measure-wgl-p48", S_OK, values, 3u);
+       }
++      {
++        UINT values[4] = {(UINT)a->Backend.GlRecover, a->Backend.LiveCapacity, (UINT)live,
++                          a->Device.ScreenBufferReserved};
++        AdmissionUmdDiagnostic("measure-wgl-p50", S_OK, values, 4u);
++      }
+     }
+   }
+   a->Failure = result;
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_serialize.c b/drivers/apple-agx/windows/icd/agx_wgl_serialize.c
+index e19fd9f..2e482a4 100644
+--- a/drivers/apple-agx/windows/icd/agx_wgl_serialize.c
++++ b/drivers/apple-agx/windows/icd/agx_wgl_serialize.c
+@@ -38,8 +38,12 @@ typedef struct {
+ 
+ void (*AgxWglSerialNote)(const char *stage, long status, const unsigned *values, unsigned count);
+ 
++void (*AgxWglSerialRecover)(struct pipe_context *ctx);
++
+ static CRITICAL_SECTION AgxWglSerialLock;
+ static volatile LONG AgxWglSerialOn;
++/* P50: lock depth of the owning thread (only that thread reads or writes it). */
++static unsigned AgxWglSerialDepth;
+ static struct pipe_screen AgxWglSerialScreen; /* the screen's table before wrapping */
+ static AGX_WGL_SERIAL_CONTEXT AgxWglSerialContexts[AGX_WGL_SERIAL_CONTEXTS];
+ static unsigned AgxWglSerialLast, AgxWglSerialLive, AgxWglSerialPeak, AgxWglSerialCreated,
+@@ -52,10 +56,22 @@ void agx_wgl_serial_enter(void) {
+     InterlockedIncrement(&AgxWglSerialContended);
+     EnterCriticalSection(&AgxWglSerialLock);
+   }
++  ++AgxWglSerialDepth;
+ }
+ 
+ void agx_wgl_serial_leave(void) {
+-  if (AgxWglSerialOn) LeaveCriticalSection(&AgxWglSerialLock);
++  if (!AgxWglSerialOn) return;
++  --AgxWglSerialDepth;
++  LeaveCriticalSection(&AgxWglSerialLock);
++}
++
++/* NWOAS-J274 PATCH P50: when the outermost call into a context returns (no driver code of this thread is
++ * below it), let the ICD return that context to service if the call faulted it (AgxWglSerialRecover,
++ * agx_wgl_icd.cpp -> AgxWin32AsahiRecoverContext). Still under the lock. */
++static void serial_leave_context(struct pipe_context *ctx) {
++  if (!AgxWglSerialOn) return;
++  if (AgxWglSerialDepth == 1u && AgxWglSerialRecover && ctx) AgxWglSerialRecover(ctx);
++  agx_wgl_serial_leave();
+ }
+ 
+ /* Called with the lock held. Every wrapped context has a record until its destroy returned. */
+@@ -102,14 +118,14 @@ AGX_WGL_SERIAL_S_LIST
+   static void serial_c_##name params {                                                                     \
+     agx_wgl_serial_enter();                                                                                \
+     serial_saved(first)->name args;                                                                        \
+-    agx_wgl_serial_leave();                                                                                \
++    serial_leave_context(first);                                                                           \
+   }
+ #define AGX_WGL_SERIAL_C_RET(name, ret, params, args, first)                                               \
+   static ret serial_c_##name params {                                                                      \
+     ret agx_serial_result;                                                                                 \
+     agx_wgl_serial_enter();                                                                                \
+     agx_serial_result = serial_saved(first)->name args;                                                    \
+-    agx_wgl_serial_leave();                                                                                \
++    serial_leave_context(first);                                                                           \
+     return agx_serial_result;                                                                              \
+   }
+ AGX_WGL_SERIAL_C_LIST
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_serialize.h b/drivers/apple-agx/windows/icd/agx_wgl_serialize.h
+index 8632fb4..87fbb2d 100644
+--- a/drivers/apple-agx/windows/icd/agx_wgl_serialize.h
++++ b/drivers/apple-agx/windows/icd/agx_wgl_serialize.h
+@@ -25,6 +25,10 @@ void agx_wgl_serial_leave(void);
+ /* Receipt values: live contexts, peak live contexts, contexts created, contended lock entries, refused
+  * contexts (table full), 1 when installed. */
+ void agx_wgl_serialize_counters(unsigned out[6]);
++/* NWOAS-J274 PATCH P50: set by agx_wgl_icd.cpp; called with the lock held when the outermost wrapped call
++ * on a context returns (AgxWin32AsahiRecoverContext). */
++struct pipe_context;
++extern void (*AgxWglSerialRecover)(struct pipe_context *ctx);
+ /* Set by agx_wgl_icd.cpp: writes one UMD trace line (AdmissionUmdDiagnostic). */
+ extern void (*AgxWglSerialNote)(const char *stage, long status, const unsigned *values, unsigned count);
+ 

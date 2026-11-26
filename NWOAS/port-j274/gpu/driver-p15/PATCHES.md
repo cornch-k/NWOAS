@@ -945,3 +945,154 @@ NWGL summary info=PASS buffers=PASS cubemap=PASS shared=PASS xfb=PASS msaa=PASS 
 - 켠 기능이 GL 경로에서 실제로 맞게 도는지: compute(`compute`), 변환 피드백과 SO 넘침 질의(`xfb`), 4x MSAA와 resolve(`msaa`). D3D가 같은 pipe 함수를 쓰지만 GL에서 처음 쓰는 조합이 있습니다(예: GL 변환 피드백, `glBlitFramebuffer` resolve).
 - Blender의 `GL_OUT_OF_MEMORY`가 위 B의 어느 후보였는지, 그리고 잠금·64칸으로 사라지는지. `Win32 Error 1400`의 출처.
 - 잠금의 비용(한 스레드만 쓰는 게임 등에서는 경합이 없어 진입·해제 비용만 듦)과, 펜스 대기 중 다른 스레드가 기다리는 것이 Blender 반응성에 주는 영향.
+
+## P50 (NWOAS-J274, 2026-11-27) — OpenGL ICD: 층 여러 개 프레임버퍼 지우기를 층마다, 한 번의 거절이 백엔드를 막지 않게, 살아 있는 할당 4096개 한도 풀기 (판 2783)
+
+결론: **2782의 `reject-private-escape ... 00002020 00000006 00000001`은 텍스처 읽기의 거절이 아니었습니다. `0x2020`은 32x32 타일 크기, `6`은 층 수이고, 거절된 것은 큐브맵 밉 1을 층으로 붙인(`glFramebufferTexture`) 프레임버퍼의 `glClear`가 만든 층 6개짜리 렌더입니다. KMD는 층 1개짜리 렌더만 만듭니다(코드로 확정). `glGetTexImage`는 그 렌더를 내보내게 했을 뿐입니다. 이제 ICD가 층 여러 개 프레임버퍼의 지우기를 층마다 하나씩 합니다(D3D 소유자가 이미 하던 방식). 한 번의 거절이 백엔드를 영구히 Failed로 만들던 번짐은 ICD에서만 그 배치 하나를 버리는 것으로 바꿨고, 고장 난 GL 컨텍스트는 그 호출이 끝나면 되살립니다. 살아 있는 할당 한도는 두 곳(umd_* 칸 표 4096, 구성 표 4096)이었고 ICD에서만 262144로 늘렸습니다. KMD 소스는 바꾸지 않았습니다** [빌드만, 실기 전].
+
+남은 것(알려진 막힘): 셰이더가 `gl_Layer`를 쓰는 그리기(층 렌더링)와 Mesa 자신의 가위·마스크 층 지우기(인스턴스 `gl_Layer` 그리기)는 여전히 층 여러 개 렌더가 되어 KMD가 거절합니다. 이제는 그 배치만 사라지고 컨텍스트는 살아 있습니다(`reject-wgl-layered-draw`로 보임). 이것을 풀려면 KMD·G4 빌더가 층 렌더(펌웨어의 층 칸)를 만들어야 하며, 실기 없이 펌웨어 명령을 추측으로 짜지 않았습니다.
+
+### A. `0x2020` escape 거절의 원인 (코드로 확정)
+
+거절 줄의 값은 `umd_gpuva_windows.c` 2992줄(`private_escape`)이 `{operation, hr, width, height, utile, layers, samples}` 순서로 적은 것입니다. `utile`은 `(UtileWidth<<8)|UtileHeight`(같은 함수 2969줄 근처의 계산)라 `0x2020` = 32x32 타일입니다. 그러므로 2782 줄 `00000001 80070057 00000001 00000001 00002020 00000006 00000001`은 "ACQUIRE(1), E_INVALIDARG, 1x1, 32x32 타일, **층 6**, 표본 1"입니다. D3D에서 통과한 줄(`measure-scene-escape ... 00000500 000002d0 00002020 00000101 ...`)은 같은 함수의 측정 줄로, 여섯째 값이 `layers | samples<<8` = 층 1·표본 1입니다. 다른 것은 층 수 하나입니다.
+
+| 단계 | 파일:줄 (이번 작업 트리) | 내용 |
+|---|---|---|
+| 층 수가 정해지는 곳 | 고정 Mesa `src/gallium/drivers/asahi/agx_pipe.c` 1382 (VM의 `AD04-d3d10-frontend-build\mesa`) | `c->layers = MAX2(util_framebuffer_get_num_layers(framebuffer), 1)`. `util_framebuffer_get_num_layers`(`u_framebuffer.c` 193)는 붙은 표면의 `last_layer - first_layer + 1` 중 최대 |
+| 층 프레임버퍼 | Blender `gl_backend.cc` 347 `detect_mip_render_workaround`(아래 E), 시험 `nwgl_probe cubemap` | 2x2 큐브맵 밉 1(1x1)을 `glFramebufferTexture(..., tex, 1)`로 붙임 → 표면 층 0~5 → 렌더 층 6, 크기 1x1 |
+| 배치 → 요청 | `mesa/winsys/agx_win32_gpuva_batch.c` 1005 `memcpy(&native_render,render,...)`, 843 `request.Layers=render->Layers` | Asahi의 렌더 명령을 그대로 KMD 장면 요청에 넣음 |
+| KMD 거절 | `render-admission/src/gpuva_g3_windows.c` 2930 `q.Layers!=1u` → `PRIVATE_CAPTURE(5u)`, `STATUS_INVALID_PARAMETER`(UMD에 E_INVALIDARG) | 2969 `render.Layers=1;render.Samples=1;` — KMD의 장면 저장소는 층 1개 크기로만 만들어짐 |
+| G4 빌더도 거절 | `shared/src/apple_agx_g4_builder.c` 33, 181 `G4_REFUSE(5u, render.Layers != 1u)`, 285 | 펌웨어 렌더 명령을 층 1개로만 채움(`apple_agx_g4_submit.h` 333~340의 층 크기 계산은 있으나 빌더가 쓰지 않음) |
+| 번짐 | 2782 `agx_win32_gpuva_batch.c` 1013(`prepare_process_buffers` 실패 → 추적 `reject-batch 3 000003f5`), 1188 `AGX_WIN32_ASAHI_FAIL(b,4u)`(추적 `reject-batch 4 000404a4`), `agx_win32_asahi_bo.c` 415 `b->Failed`면 `agx_bo_create`가 NULL | 이후 모든 자원 만들기가 `reject-wgl-resource ... 00000003`(Failed|GpuvaReady) |
+
+읽기 자체(`glGetTexImage`, `glReadPixels`, `glGetTextureSubImage`)는 층 렌더를 만들지 않습니다. 고정 Mesa의 `u_blitter.c` `do_blits`(1865)는 층 여러 개 복사를 `psurf->last_layer = psurf->first_layer`로 층마다 그리고, Asahi `agx_blit`(`agx_blit.c` 521)은 되는 경우 compute 복사를 씁니다. 큐브맵 6면·배열 층·밉·3D·정수/깊이 형식의 읽기가 따로 거절되는 코드 경로는 찾지 못했습니다. 그래서 과제의 "읽기가 왜 거절되는가"는 "읽기 앞의 층 지우기가 거절됐다"가 답이고, `readback` 시험(D)은 이 결론을 실기에서 확인하는 것입니다.
+
+고친 것(ICD만): `agx_wgl_draw_hook.c`가 컨텍스트의 `set_framebuffer_state`·`clear`를 감쌉니다. 앞단이 마지막으로 준 프레임버퍼를 참조와 함께 보관하고(`util_copy_framebuffer_state`), 그 층 수가 2 이상이면 `clear`를 층마다 "그 층 하나만 붙인 프레임버퍼 + 같은 지우기"로 부른 뒤 원래 프레임버퍼를 다시 줍니다. 붙은 것 중 층이 모자란 것은 그 층의 지우기 비트에서 뺍니다. 드라이버가 지우는 동안 감싼 표를 거쳐 프레임버퍼를 바꿔도(u_blitter의 저장·복원) 되도록, 나누기와 복원은 그 순간에 뜬 복사본으로 합니다. D3D 소유자가 같은 이유로 이미 하는 방식입니다(`mesa/d3d11/agx_wddm2_ddi.cpp` 750 ClearView, `mesa/winsys/agx_d3d12_windows.cpp` 2309). 층 렌더가 아니라 층 1개 렌더 N개가 되므로 KMD·빌더를 바꿀 필요가 없습니다. 비용은 층 수만큼의 빠른 지우기 배치입니다(큐브맵 6개).
+
+KMD를 바꾸지 않은 이유: 층 렌더를 받으려면 KMD 장면 저장소 크기(2969), 빌더가 펌웨어 명령에 쓰는 층 칸(33·181·285, 템플릿 객체 18·19의 위치), 타일맵·TPC 크기(`apple_agx_g4_submit.h` 333~340은 층을 곱하지만 그 결과를 쓰는 곳이 층 1에 묶여 있음)를 함께 바꿔야 하고, 그 펌웨어 칸의 위치는 이 저장소에서 확인되지 않았습니다. 실기 없이 펌웨어 명령을 바꾸면 GPU 펌웨어가 멈출 수 있어 넣지 않았습니다.
+
+### B. 실패 상태 고정 없애기
+
+2782에서 한 번의 실패가 끝까지 가는 길은 둘이었습니다.
+
+1. 백엔드 `Failed`: 렌더·compute 제출이 거절되면 `AGX_WIN32_ASAHI_FAIL(b,4u)`(2782 `agx_win32_gpuva_batch.c` 1188·1313), 배치 시작이 거절되면 `native-asahi-batch-lifecycle.py` 146(2782)이 `Failed = 1`. 그 뒤 `agx_bo_create`(`agx_win32_asahi_bo.c` 415)·`AgxWin32AsahiBatchBegin`(`agx_win32_gpuva_batch.c` 564)·제출(959) 등이 모두 거절.
+2. 컨텍스트 `any_faults`: 같은 거절에서 `agx_batch_submit`(lifecycle 2782 197 `if (!entered) ctx->any_faults = true;`)과 수십 곳의 encoder·descriptor 실패가 켬. 켜지면 그 컨텍스트의 모든 그리기(`AgxWin32AsahiBatchDrawAllowed`), 배치 flush(lifecycle 의 `agx_flush_batch` 본문: `any_faults`면 Abort+reset), compute 배치(`agx_get_compute_batch`)가 거절되고, `agx_flush`는 펜스를 NULL로 돌려줌.
+
+고친 것(백엔드 칸 `GlRecover`, ICD만 1; D3D 소유자는 0 = 2782와 같은 줄):
+
+| 파일 | 바꾼 것 |
+|---|---|
+| `mesa/winsys/agx_win32_asahi_bo.h` | 칸 `GlRecover`, `LiveCapacity`, `RecoveredRefusals`(설명 주석) |
+| `mesa/winsys/agx_win32_gpuva_batch.c` 1191·1318 | 제출 거절에서 `!b->GlRecover || b->Gpuva.Terminal`일 때만 `AGX_WIN32_ASAHI_FAIL`. `Terminal`은 `agx_win32_gpuva.c` `AgxWin32GpuvaSubmit`이 상주·페이징·제출 결과가 불확실할 때(MakeResident 3, 페이징 대기 실패, Submit 2, Evict 실패) 켜는 칸이라, 꺼져 있으면 되돌리기가 확실히 끝난 거절입니다 |
+| 같은 파일 끝 `AgxWin32AsahiRefusalRecoverable`, `AgxWin32AsahiRecoverContext` (새 함수) | 앞의 것: GlRecover이고 백엔드가 Failed·Terminal·Closing이 아니면 1. 뒤의 것: 고장 난 컨텍스트의 활성 배치를 모두 버리고(Abort + `agx_batch_reset`, 고장 난 컨텍스트의 flush가 하던 것과 같음), 거절된 제출 배치를 정리하고(`agx_cleanup_batches`), 하나라도 남으면 고장 그대로(-1), 아니면 `any_faults`를 끄고 `ctx->batch = NULL`, `agx_dirty_all` |
+| `mesa/scripts/native-asahi-batch-lifecycle.py` | `agx_batch_init`: GlRecover면 `Failed = 1`을 하지 않음(`any_faults`는 켬 → 호출 뒤 되살림). `agx_batch_submit`: 거절이 `AgxWin32AsahiRefusalRecoverable`이면 `any_faults`를 켜지 않음 — 그 배치 하나만 사라지고 같은 호출의 다른 배치는 그대로 나감 |
+| `windows/icd/agx_wgl_serialize.c/.h` | 잠금 깊이를 세고, 컨텍스트 함수의 가장 바깥 호출이 끝날 때(아직 잠금 안) `AgxWglSerialRecover(ctx)`를 부름 |
+| `windows/icd/agx_wgl_icd.cpp` | `GlRecover = 1`(`APPLE_AGX_ICD_RECOVER=0`이면 0 = 2782), `wgl_recover` → `AgxWin32AsahiRecoverContext`, 실패 뒤에만 `measure-wgl-recover`(32줄까지)·`reject-wgl-recover`(8줄까지) |
+
+정말 회복할 수 없는 실패는 그대로 고정됩니다: `Gpuva.Terminal`(불확실한 상주), `agx_win32_asahi_bo.c`·`capture.c`·`pipeline.c`의 `AGX_WIN32_ASAHI_FAIL` 자리(17+1+1곳: 되돌리지 못한 Windows 자원을 쥔 `UnpublishedBo`, 참조 수 깨짐, 매핑 실패, 캡처 표 깨짐 — 한 곳씩 읽고 모두 고정으로 둠), 배치 Abort·Release가 실패해 배치가 남는 경우. 장치 제거(D3DKMT가 돌려주는 장치 제거 상태)는 umd_* 쪽 `DrawTerminal` 자리(`umd_gpuva_windows.c` 591·892·899 등, 상주·잠금 결과가 불확실한 경우)나 GPUVA `Terminal`로 이어져 고정될 것으로 봅니다. 장치 제거의 모든 경로를 끝까지 따라가 확인하지는 않았습니다 [미확인].
+
+GL 오류로 보이는지: 할당 실패(`agx_bo_create` NULL)는 Mesa가 원래 그 호출의 `GL_OUT_OF_MEMORY`로 알립니다(P48 실기 P1b에서 한도 거절도 고정되지 않았음: 상태 값 2). 거절된 제출(flush)은 Mesa에 오류를 돌려줄 길이 없어 GL 오류가 나지 않습니다. 그 배치의 그림이 빠질 뿐입니다(추적 `reject-batch 3`). 이 부분을 GL 오류로 만들지는 않았습니다.
+
+호스트 시험: 이 경로는 투영된 Asahi(`agx_state.h`)와 Windows 콜백 위에서만 컴파일되고, 기존 시험(`agx_win32_asahi_pool_test.c` 181, `agx_win32_asahi_pipeline_test.c` 212의 고정 Failed 확인)은 클로저 빌드에서 제외된 고정물 단위라(`build-asahi-runtime-closure.py` 690 `excluded_fixture_units`) 이 맥에서 돌릴 수 있는 시험이 없습니다. 실기 `recover`·`layered` 시험과 P2a 비교(`APPLE_AGX_ICD_RECOVER=0`)가 가릅니다.
+
+### C. 살아 있는 할당 4096개 한도
+
+한도는 두 곳이었습니다(둘 다 `AGX_WIN32_CONSTRUCTION_MAX_OBJECTS` 4096).
+
+| 곳 | 2782 | P50 |
+|---|---|---|
+| umd_* 장치의 칸 표 `ScreenBuffers` (`umd_internal.h`, `umd_win32_screen.c` 2782 124 `AdmissionUmdScreenFreeSlot`) | 장치 구조체 안의 배열 4096칸. 실기 P1b `reject-screen-create ... 00001000`(첫 값 = 살아 있던 칸 4096) | D3D 장치: 같은 4096칸 배열(`ScreenBufferInline`)을 포인터 `ScreenBuffers`가 가리킴(두 초기화 자리 `umd_runtime_device.c`). ICD: `AdmissionUmdScreenBuffersReserve`로 262144칸 주소 공간을 예약하고 4096칸씩 필요할 때 커밋(칸은 움직이지 않음 — 칸 포인터를 넘겨주는 코드가 그대로 맞음). `FreeSlot`은 ICD 표에서만 "빈 칸 하한" 힌트에서 찾기 시작(칸을 비우는 네 곳에서 하한을 내림), 결과는 2782와 같이 가장 낮은 빈 칸 |
+| winsys 구성 표 `AGX_WIN32_CONSTRUCTION_SPACE` (`agx_win32_construction_address.[ch]`, 모든 native BO가 한 칸) | `Objects[4096]`, 찾기마다 4096칸 전부 훑음 | 첫 4096칸은 그대로, `AgxWin32ConstructionSetCapacity`(ICD: 백엔드 `LiveCapacity` → `AgxWin32AsahiAttach`가 부름)면 힙 블록 `Extra`로 이어짐. 찾기는 `HighWater` 아래만, 토큰 힌트 표(검증 후 사용, 용량을 넓힌 표만), 빈 칸 하한. 기본 용량에서 결과가 2782와 같은지는 무작위 조작 비교로 확인(아래 호스트 시험) |
+
+한도에 닿으면: 칸 표·구성 표가 거절하면 `agx_bo_create`가 그 할당만 NULL(`agx_win32_asahi_bo.c` 482~496의 "clean refusal" 경로, 백엔드는 Failed가 아님) → 그 GL 호출의 `GL_OUT_OF_MEMORY`.
+
+다른 한도(찾아본 것): 백엔드 핸들 표(`handle_map_put`, 두 배씩 늘어남), BO 캐시 128(재사용 캐시일 뿐), 지연 VA 해제 64(넘으면 기다림), KMD: 할당 개수 표는 찾지 못했습니다(할당은 dxgkrnl 객체, KMD는 할당마다 private data를 받음; `render-admission/src`에서 4096·65536 개수 상수를 grep). 실제 한계는 메모리입니다. native BO는 최소 64 KiB(`agx_bo_create`의 64 KiB 올림)라 20000개 = 1.25 GiB, 65536개 = 4 GiB이고, 이것이 들어가는지는 그때의 GPU 풀(구역 3) 크기가 정합니다 [미측정]. 성능 주의: umd_* 쪽 토큰 힌트 캐시는 8192칸(`ADMISSION_UMD_SLOT_CACHE_SIZE`, D3D와 공유라 그대로)이라 살아 있는 칸이 그보다 많으면 찾기가 칸 높이만큼 훑는 경우가 늘어납니다(`buffers`의 `live_ms`로 봄).
+
+`agx_d3d10_windows.cpp` 316의 `static_assert(ADMISSION_UMD_SCREEN_BUFFER_LIMIT<=0xffff)`는 그대로 맞습니다(상수 4096은 바꾸지 않음).
+
+### D. 시험 프로그램 `nwoas-tests/p50-gl-probe/` (P48 것을 복사해 늘림, P48 폴더는 그대로)
+
+| 시험 | 내용 |
+|---|---|
+| `readback` (새) | 층 하나만 붙인 프레임버퍼로 쓰고(지우기, 삼각형 하나) `glReadPixels`·`glGetTexImage`·`glGetTextureSubImage`(4.5, 없으면 `skipped=1`)로 읽어 값 비교: 2D, 큐브 6면, 2D 배열 3층, 3D 4장, 밉 1·2; RGBA8, RGBA16F, R32F, DEPTH24_STENCIL8(깊이/스텐실), RGBA32UI, R32I. 쓰기 경로와 떼어 보는 `3d-upload`(업로드한 3D를 읽기) |
+| `layered` (새) | 큐브맵을 층으로 붙여 `glClear` → 6면 모두 확인(이번 고침). 이어 `gl_Layer` 그리기(판정 안 함, 알려진 막힘), 그 뒤 보통 그리기 |
+| `recover` (새) | 3.5 GiB 버퍼, 16384² RGBA32F 텍스처, 층 그리기(거절)를 일부러 낸 뒤 매번 새 할당·그리기·`glReadPixels`·펜스, 마지막에 버퍼 100개. 판정은 뒤 단계만 |
+| `blenderinit` (새, E) | 아래 E의 순서 |
+| `buffers` | 동시 20000개, `live_ms`, 그 뒤 새 버퍼와 그리기(`after ... ok=1`) |
+| `--isolate` | 시험마다 자기 자신을 새 프로세스로(같은 `--timeout`, stdout 상속, 띄우기 전 `fflush`), 자식 종료 코드를 `NWGL isolate test=... exit=`로, 시간 넘으면 `hung=1` |
+
+그 밖의 새 파일: `nwoas-tests/p50-construction-diff/`(C의 비교 시험), `build-p50.sh`(build-p48.sh 바탕, PACKAGE_BUILD 2783, 실행 이름 `j274p50-<시각>`, 14단계를 `agx-build/scripts-p50`에서), `agx-build-p50/14-probe-p50.ps1`(14-probe-p48의 사본, `nwoas-tests/p50-gl-probe`를 빌드해 결과물 폴더 맨 위에 둠). P47 단계 스크립트는 그대로 씁니다.
+
+### E. Blender 4.5가 밟는 순서 (소스에서 확인)
+
+VM에서 `curl`로 공식 저장소 `projects.blender.org/blender/blender`의 `blender-v4.5-release` 가지 원문을 받아 읽었습니다(2026-11-27, 읽은 뒤 사본은 지움). 줄 번호는 그 파일 기준입니다.
+
+1. `intern/ghost/intern/GHOST_ContextWGL.cc`: 더미 창·컨텍스트로 WGL 확장 목록(392~423), `wglChoosePixelFormatARB`(449; 속성은 `makeAttribList` 275~309: OpenGL, 창, 이중 버퍼, 전체 가속, RGBA, 색 24비트, `needAlpha`면 알파 8비트, 입체면 stereo; 돌아온 첫 형식을 씀 452), `SetPixelFormat`(536), `wglCreateContextAttribsARB(m_hDC, s_sharedHGLRC, ...)`(601, 첫 컨텍스트가 공유 대상 `s_sharedHGLRC`가 됨 617), `wglMakeCurrent`(620).
+2. `GHOST_WindowWin32.cc` 636~650·`GHOST_SystemWin32.cc` 341~355: 코어 4.6부터 4.3까지 내려가며 시도. 창 컨텍스트는 알파 없이, 오프스크린 컨텍스트는 알파를 요청(생성자 둘째 인자). 컨텍스트 플래그는 디버그 컨텍스트일 때만, 재설정 알림 방식은 `GHOST_ContextWGL.hh` 15~16에서 0(속성을 넣지 않음).
+3. `source/blender/gpu/opengl/gl_context.cc` 37~: `GLContext` 생성자가 16바이트 기본 속성 VBO를 만듦.
+4. `gl_backend.cc` 650~ `capabilities_init`: `glGetIntegerv` 질의들, `GL_NUM_EXTENSIONS`와 `glGetStringi`, compute 작업 그룹, SSBO 크기. 층 렌더링 지원(`GLContext::layered_rendering_support`)은 `GL_ARB_shader_viewport_layer_array` 하나로 정함(716~717) — 2782 ICD는 이것을 알리므로(P48 실기 확장 목록) Blender는 `gl_Layer` 그리기를 쓸 수 있고, 그것이 위 "남은 것"에 걸립니다 [코드상: Blender가 어느 화면에서 쓰는지는 확인 안 함].
+5. `gl_backend.cc` 584 → 347 `detect_mip_render_workaround`: 2x2 RGBA16F 큐브맵 밉 2개, 밉 1을 층으로 붙여 지우고 `glGetTexImage`(= 2782의 첫 거절).
+6. `source/blender/gpu/intern/gpu_context.cc` 554 `GPUSecondaryContext`: 메인 스레드에서 `GHOST_CreateGPUContext` → `GHOST_SystemWin32.cc` 325 `CreateWindowA("STATIC", "BlenderGLEW", ...)` 64x64 창에 같은 방식으로 컨텍스트(공유), `GPU_context_create`, 풀어 두고 메인 컨텍스트 복원, 나중에 작업 스레드에서 활성화.
+
+`blenderinit`은 1~6을 이 순서로 하고 마지막에 메인 창에서 지우기·그리기·`SwapBuffers`를 합니다. Blender 4.5의 `gl_compilation_subprocess.cc`(셰이더를 하위 프로세스에서 컴파일하는 방식)는 받았지만 시험에 넣지 않았습니다.
+
+### D3D 경로에 주는 영향 (바꾸지 않았다는 근거)
+
+| 바꾼 공유 코드 | D3D 소유자에서 |
+|---|---|
+| 백엔드 칸 `GlRecover`·`LiveCapacity`·`RecoveredRefusals` | 0으로 할당되는 구조체(P48 절의 `HEAP_ZERO_MEMORY` 확인)라 0. `GlRecover`=0이면 제출 거절 두 곳은 2782와 같은 `AGX_WIN32_ASAHI_FAIL`, lifecycle의 배치 시작 거절은 같은 `Failed = 1`, `AgxWin32AsahiRefusalRecoverable`은 0이라 `any_faults`도 2782처럼 켬. `AgxWin32AsahiRecoverContext`는 ICD만 부름 |
+| `AgxWin32AsahiAttach`의 용량 설정 | `LiveCapacity`=0이면 부르지 않음 |
+| 구성 표 찾기 | 용량을 넓히지 않으면 힌트 표가 없고, 찾기 범위만 `HighWater`(활성 칸은 그 아래에만 있음)로, 빈 칸 찾기는 하한(`FreeHint`, 그 아래 빈 칸 없음)에서 시작. 두 불변식으로 결과(가장 낮은 빈 칸, 토큰의 그 칸)가 2782와 같음. 2782의 시험 문장(4096칸 한도·한 칸 비운 뒤 그 칸 재사용 등)이 그대로 통과 |
+| umd_* 칸 표 | `ScreenBuffers`가 장치 안의 4096칸 배열을 가리키고(초기화 두 곳), `FreeSlot`은 그 표에서는 0부터 찾음(2782와 같음), 넓히기 함수는 그 표에서 FALSE. 칸 비움 네 곳의 하한 갱신은 그 표에서 읽히지 않음. 포인터가 자기 구조체 안을 가리키므로 장치가 옮겨지거나 값으로 복사되면 안 됩니다: `ADMISSION_UMD_DEVICE`를 품은 구조체는 셋(`agx_d3d10_windows.cpp` 329 D3D10 장치, `agx_d3d12_windows.cpp` 63 D3D12 소유자, `agx_wgl_icd.cpp` 57 ICD 어댑터)이고 모두 `HeapAlloc(HEAP_ZERO_MEMORY)` 한 번으로 만들어지며, 그 구조체를 `memcpy`·대입·`HeapReAlloc`하는 곳은 grep으로 찾지 못했습니다(D3D12의 `HeapReAlloc`은 `UploadTargets` 배열만). 장치 초기화가 실패해 `ZeroMemory`되면 포인터와 `HighWater`가 함께 0이라 훑기는 0번 돕니다 |
+
+KMD 소스는 바뀌지 않았습니다(`P50-driver.diff`에 `render-admission/src`가 없음). D3D UMD 네 개와 `.sys`는 다시 빌드되어 바이트가 다릅니다.
+
+### 빌드 기록
+
+`build-p50.sh`를 처음부터 한 번(실행 이름 `j274p50-11270444`, 2026-11-27 04:44~04:53): 14단계 모두 rc=0, prlctl 재시도 없음. DriverVer 30.0.2783.0, KMD 빌드 경고 46 · 오류 0(2782와 같음), STAMPINF/INF2CAT/SIGN 0, `Package versions coherent: 30.0.2783.0`. INFVERIF_RC 1627, 내용은 2782와 같은 ERROR(1322) 넷(System32의 UMD 셋, SysWOW64의 UMD32). D3D UMD(x64·x86, `/W4 /WX`)는 바뀐 umd_* 소스로 경고 없이 컴파일. ICD 단계: 생성기 `screen=78 context=148`, `COMPILE_PASS 25 warnings=63`(2782와 같음: 새 코드의 경고 없음), `LINK_PASS`, `PE AA64 machine (ARM64)`, `EXPORTS_DRV 19/19`, 내보내기 51개(2782와 같은 이름). 결과물 `vm-share/media/nwoas/out/j274-full-20261127-0444-p50`(맨 위에 `nwgl_probe.exe`), 단계 기록 `build-logs/p50-20261127-0444-p50-step*.log`, 전체 출력 `build-logs/p50-full-run.txt`. `AppleAgxOpenGL64.dll` 안에 P50의 추적 이름 다섯(`measure-wgl-p50`, `measure-wgl-recover`, `reject-wgl-recover`, `reject-wgl-layered-draw`, `reject-wgl-live-slots`)이 있음을 `strings`로 확인.
+
+- 앞선 시도 하나(`j274p50-11270427`, 결과물 `out/j274-full-20261127-0427-p50`, 기록 `build-logs/p50-full-run-attempt1.txt`)도 14단계 모두 rc=0이었습니다. 그 뒤 고친 것: 시험 프로그램 `blenderinit`의 픽셀 형식 속성을 Blender `makeAttribList` 원문대로(색 24비트, 오프스크린만 알파 8, 교환 방식·stereo 칸 없음), ICD 칸 표 `FreeSlot`이 끝까지 찼을 때 0부터 한 번 더 찾기, `reject-wgl-layered-draw`의 16줄 한도를 층 수 계산보다 먼저 보기. 그 결과물 폴더는 기록으로 남겼고 실기에는 쓰지 않습니다.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18392064 | `595a7b7a70f97be087c552c6da2e6578976e426a0aedea765dc900c4a49ffdb4` |
+| AppleAgxRenderAdmission.sys | 654096 | `8cfce4c27968c02bbc376d680438b2bd7e4c6514d035cffcb986ae6674160e43` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `7d8b310d0f405033e2fb06f4e742d201906c4c13d64234daca537ded923d4633` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13526016 | `b31adc1f3a753fd001e96c99370bb1a0c2c960c89cdd6fd3cc1cba392d65f464` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14095360 | `77071b471a89a0f495eb21a8bf13912ddc6fc8cfde51366f445627601c01b911` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13742080 | `cfdbd01ac31075a80aad5aa8bb43f805597d4c5d87d11fd7a717445a45be10bf` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `4bc352fa01794e66b4f83476d0b19bddab5b7017c83dfeb134f4e000cf926f1b` |
+| appleagxrenderadmission.cat | 5101 | `e06217bc365ffba26bcf92248593d4d20b0c4ea3ebf2d3a360222584ac9404dc` |
+| nwgl_probe.exe (결과물 폴더 맨 위, 패키지 밖) | 254464 | `cd92ca0c15401fafa9fd6fbf28d6c05d6486ff4bbe674377a1a0e73e8d3ff04f` |
+
+호스트 시험(이 맥의 clang). ① 비교: 같은 무작위 조작 20만 번(예약 — 새 토큰, 살아 있는 토큰 다시, 다른 serial / 주소 찾기 — 살아 있는·없는 토큰 / 해제 — 맞는·틀린 serial)을 기본 용량에서 바탕 커밋 `772a2e1`의 `agx_win32_construction_address.c`와 이번 것에 각각 돌려 결과 줄(결과 코드·주소)을 비교: 씨앗 1~5 모두 `SAME`(씨앗마다 4096칸이 차서 Capacity로 거절된 예약 약 5만 6천 번 포함). 시험은 `nwoas-tests/p50-construction-diff/run.sh`(새 폴더; `cdiff.c`, 바탕 파일은 `git show`로 임시 폴더에 꺼냄). ② `-std=c11 -Wall -Wextra -Werror -Wno-unused-value`: `agx_win32_construction_address.c` + `agx_win32_construction_address_test.c` → `CTEST_PASS`(2782의 문장 + P50의 용량 넓힘: 12293칸까지 만들기·주소, 용량에서 거절, 같은 토큰의 State/Stale, 4096 너머 두 칸과 그 아래 한 칸을 비운 뒤 가장 낮은 칸부터 재사용, 비운 토큰의 힌트가 무시됨, 힌트 표 크기만큼 떨어진 두 토큰, 전부 비운 뒤 0번 칸, Finalize).
+
+### 시험 프로그램(VM에서 돈 것만 확인)
+
+패키지의 `nwgl_probe.exe`를 VM의 로그인 사용자 세션에서 `--isolate --timeout 240`으로 돌렸습니다. VM의 OpenGL은 Parallels 것(4.3)이고 우리 ICD가 아닙니다. 11개 시험이 각자 새 프로세스로 돌고 `exit=` 줄과 요약이 나오는지를 본 것입니다(전문 `build-logs/p50-probe-vm-run.txt`; 앞선 시도의 것 `p50-probe-vm-run-attempt1.txt`, 개발 중 실행 `p50-probe-vm-dev-run1.txt`·`-run2.txt`):
+
+```
+NWGL buffers live_ms=938
+NWGL buffers live wanted=20000 made=20000 first_failure=-1 error=0x0
+NWGL buffers failed_checks=0 gl_errors=0 result=PASS
+NWGL readback checks=90 failed=12 gl_errors=0 result=FAIL
+NWGL layered clear status=0x8cd5 layers=6 faces_ok=1/6 faces=255.0.0/0.0.0/0.0.0/0.0.0/0.0.0/0.0.0 gl_error=0x0
+NWGL recover step=huge-buffer bytes=3758096384 gl_error=0x501
+NWGL recover step=huge-texture size=16384x16384 format=RGBA32F gl_error=0x505
+NWGL recover provoked=2 result=PASS
+NWGL blenderinit step=secondary-worker done=1 current=1 error=0 compiled=1 fence=0x911a gl_error=0x0 ok=1
+NWGL blenderinit step=frame centre=0,255,0 swap=1 error=0 ok=1
+NWGL blenderinit main=4.3 secondary=4.3 failed_checks=0 gl_errors=0 result=PASS
+NWGL summary isolate=1 info=PASS buffers=PASS cubemap=PASS readback=FAIL layered=FAIL recover=PASS blenderinit=PASS shared=PASS xfb=PASS msaa=PASS compute=PASS passed=9 failed=2
+```
+
+- VM의 `readback` 실패 12줄은 모두 3D 텍스처의 1~3번째 장(`glFramebufferTextureLayer`로 붙여 지운 것)이 0으로 읽힌 것이고, 같은 3D를 업로드로 채운 `case=3d-upload`는 `same=1 ok=1`이라 읽기가 아니라 Parallels의 3D 장 쓰기에서 빠진 것으로 봅니다 [VM에서만 본 것]. `layered`의 `faces_ok=1/6`도 Parallels가 층 프레임버퍼 지우기를 0번 층에만 한 것입니다(같은 VM에서 `cubemap`은 PASS: 밉 1 큐브맵의 +X면만 읽음). 우리 ICD는 이 둘을 층마다 나눠 지우므로 실기에서는 다른 값이 나와야 하며, 그것을 요청서가 봅니다. `layered_draw`는 VM에 `GL_ARB_shader_viewport_layer_array`가 없어 `ran=0`.
+- 개발 중 첫 실행에서 `readback`의 `2d-draw`가 틀렸던 것은 시험 프로그램의 잘못이었습니다(앞 경우의 깊이·스텐실 첨부가 같은 프레임버퍼에 남아 크기를 16x16으로 줄임). 경우마다 새 프레임버퍼를 쓰게 고친 뒤 `ok=1`.
+
+### 아직 모르는 것 (실기에서 가를 것, `P50-HW-REQUEST.md`)
+
+- 층마다 나눈 지우기가 실기에서 6면 모두에 닿는지(`layered`), 그리고 Blender 시작 검사(`cubemap`, `blenderinit`, B14)가 더 이상 거절을 만들지 않는지.
+- 거절된 제출 뒤 컨텍스트가 실제로 계속 그리는지(`recover`의 `after-*`), P2a(`APPLE_AGX_ICD_RECOVER=0`)와의 차이.
+- 20000개 동시 할당이 실기의 풀에 들어가는지와 걸리는 시간(`live_ms`). 65536개 이상은 시험하지 않았습니다(64 KiB 최소 단위로 4 GiB).
+- Blender가 시작 뒤 `gl_Layer` 그리기를 쓰는지, 쓴다면 어느 때인지(`reject-wgl-layered-draw`). 쓴다면 다음 과제는 KMD·G4 빌더의 층 렌더입니다.
+- `readback`이 실기에서 모두 맞는지(이번 코드 분석으로는 읽기 경로에 거절이 없었음).
