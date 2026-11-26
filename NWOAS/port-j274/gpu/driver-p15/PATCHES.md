@@ -1228,3 +1228,133 @@ KMD 소스는 바뀌지 않았습니다(`P49-driver.diff`에 `render-admission/`
 - GravityMark D3D11이 같은 그림으로 그려지는지, 점수·초당 프레임과 프레임당 제출 수가 얼마가 되는지. 스위치를 하나씩 끈 실행으로 두 고침의 몫을 가릅니다.
 - 남는 제출·기다림 중 무엇이 큰지(40자 사유 기록). 후보는 A-2 표의 "후보" 줄: 스테이징 Map의 GPU 전체 기다림(`flush_retire`), 텍스처 복사 뒤 `pipe->flush`, 이벤트 쿼리 End의 `pipe->flush`, 프레젠트 자원 교체의 전체 기다림.
 - 바탕화면(DWM)·Edge가 2783처럼 그려지는지(같은 UMD를 씀).
+
+## P51 (NWOAS-J274, 2026-11-27) — OpenGL ICD: 층 여러 개 프레임버퍼 그리기를 층마다 되풀이, 색 버퍼 0이 빈 그리기, 살아 있는 버퍼 4096개 넘은 뒤의 제출 (판 2785)
+
+결론: **층 여러 개 프레임버퍼에 그리기(`gl_Layer`)를 ICD에서 층마다 한 번씩 되풀이하게 했습니다(길 가). 층을 쓰는 셰이더는 그 층의 프리미티브만 남기는 변형으로, `gl_Layer`를 읽는 조각 셰이더는 상수를 읽는 변형으로 바꿔 끼우고, 프레임버퍼는 그 층 하나만 붙인 것으로 줍니다. KMD·G4 빌더는 바꾸지 않았습니다.** 그 밖의 거절 줄 중 둘은 코드로 원인을 확정해 고쳤습니다: B15·B18의 `reject-batch 6 0x10`은 "색 버퍼 0이 비어 있고 뒤의 색 버퍼가 붙은" 그리기를 winsys가 버린 것이고(GL에서는 맞는 그리기), `buffers`의 `reject-batch 3 0x494 0x146 0x100`은 살아 있는 칸이 4096개를 넘으면 UMD가 이후 모든 제출을 거절한 것입니다(칸 표 높이를 KMD의 질의 한도와 비교). **Blender 4.5 EEVEE의 그림자는 OpenGL에서 `gl_Layer`를 쓰지 않는다는 것을 공식 소스로 확인했습니다. B16 추적의 `reject-wgl-resource ... 00000d07 00000400`은 값으로 풀면 "R32UI 2D 배열, 너비 1024"의 텍스처 할당 실패이고, 이것은 EEVEE 그림자 아틀라스(기본 512 MiB)의 매개변수와 맞습니다 [추정: 매개변수 일치; 층 수는 잘린 값이라 확인 못 함].** 그래서 B16의 "태양 그림자·직사광 없음"은 층 그리기가 아니라 이 할당 실패일 가능성이 높습니다 [가설; 할당이 왜 거절됐는지는 잘린 추적 값 때문에 확정하지 못함 — `P51-HW-REQUEST.md` 5장]. [빌드만, 실기 전]
+
+### A. 층에 한 번에 그리기 — 길 가(ICD에서 층마다 되풀이)를 고른 까닭
+
+| 근거 | 내용 |
+|---|---|
+| 길 나(KMD·빌더)는 펌웨어 칸 위치가 확정되지 않음 | KMD 장면 저장소가 층 1개로만 만들어짐(`render-admission/src/gpuva_g3_windows.c` 2930 `q.Layers!=1u`, 2969 `render.Layers=1`), 빌더가 층 1을 강제(`shared/src/apple_agx_g4_builder.c` 33·181·285). `shared/include/apple_agx_g4_submit.h` 333~340은 타일맵·TPC 크기에 층을 곱하고 `raw[5]`에 층 여러 개 표시(0x100)를 넣지만, 그 결과가 들어갈 펌웨어 렌더 명령의 층 칸(템플릿 객체 18·19 안의 위치)은 이 저장소 어디에도 적혀 있지 않습니다. 과제 지시대로 추측으로 넣지 않았습니다 |
+| 길 가는 KMD를 건드리지 않음 | 층 1개 렌더 N개가 되므로 KMD·빌더·D3D 경로가 그대로입니다. P50의 층마다 지우기와 같은 생각이고, D3D 소유자가 지우기에 이미 쓰는 방식입니다 |
+| Asahi의 층 처리 | 고정 Mesa `src/asahi/lib/agx_nir_lower_uvs.c` 82~129: 층·뷰포트는 정점 단계의 `layer_viewport` 시스템 값으로 하드웨어에 넘어가고, 타일 버퍼·끝 프로그램은 `tib.layered`일 때만 층 좌표를 씁니다(`agx_bg_eot.c` 75~94·166~173, `agx_tilebuffer.c` 45~49). 층 1개 렌더에서 하드웨어가 0이 아닌 층 값을 어떻게 다루는지는 공개 코드에 없어서, 변형은 층 값으로 0을 씁니다(아래) |
+
+구현(ICD만, `windows/icd/`):
+
+| 파일:줄 | 하는 일 |
+|---|---|
+| `agx_wgl_draw_hook.c` 570~628 (`hook_context_create`) | 컨텍스트의 `create/bind/delete_{vs,tes,gs,fs}_state`를 감쌈(`APPLE_AGX_ICD_LAYERED=0`이면 감싸지 않음 = 2784). 드라이버 함수는 정적 표에도 둠(303~307: `hook_destroy`가 칸을 지운 뒤 드라이버가 u_blitter 셰이더를 지울 때) |
+| 같은 파일 309~321 `AgxWglLayerShaders` | 층을 쓰는 셰이더의 표는 **화면에 하나**: Asahi 화면은 Gallium 기본값 `pipe_caps.shareable_shaders = true`를 그대로 둠(`gallium/auxiliary/util/u_screen.c` 108, `agx_pipe.c`는 2438에서 `u_init_pipe_screen_caps`를 부르고 이 캡을 바꾸지 않음), 그래서 st는 한 컨텍스트에서 만든 셰이더를 다른 컨텍스트에서 묶고 지움(`st_program.c` 241·1434, `st_context.c` 659~684 `shader_has_one_variant`; Blender는 작업 컨텍스트에서 컴파일하고 메인에서 그림). 표는 ICD의 드라이버 한 잠금(P48 `agx_wgl_serialize.c`) 아래에서만 바뀜 — `APPLE_AGX_ICD_SERIALIZE=0`으로 잠금을 끄면 이 표도 보호받지 못함. 어느 컨텍스트에서 지워도(`layer_delete` 409~427, 컨텍스트를 없애는 중의 지우기 포함) 항목과 변형이 함께 사라짐 |
+| 같은 파일 357~397 `layer_create` | 셰이더를 드라이버에 넘기기 전에 층 사용을 봄(`agx_wgl_layer_usage`). 층을 쓰는 정점·테셀레이션 평가·지오메트리 셰이더와 층을 읽는 조각 셰이더만 NIR 사본과 stream output을 드라이버 CSO 주소를 열쇠로 위 표에 둠. TGSI(u_blitter, st 내부)는 Asahi가 스스로 하는 것과 같은 `tgsi_to_nir(tokens, screen, false)`로 바꿔서 넘김. 그리기 안에서 드라이버가 만드는 셰이더(통과 지오메트리 셰이더, `agx_state.c` `agx_get_passthrough_gs`)는 드라이버가 `agx_delete_uncompiled_shader`로 직접 지우므로 표에 넣지 않음(`draw_depth`) — 지워진 주소가 표에 남지 않게 |
+| 같은 파일 442~498 `hook_layered_draw` | 프레임버퍼 층 수가 2 이상이면: 마지막 래스터 앞 단계(GS > TES > VS 중 묶인 것)가 층을 쓰면 층 수만큼, 안 쓰면 한 번(GL 4.6 9.8: 층을 쓰지 않으면 층 0). 층마다 그 층 하나만 붙인 프레임버퍼(P50 `fb_slice`), 층을 쓰는 단계의 변형, 층을 읽는 조각 셰이더의 변형을 드라이버에 직접 묶고 같은 그리기(병합·primconvert 포함, `hook_draw_vbo_body`). 끝나면 원래 셰이더와 프레임버퍼로 되돌리고, 그리는 동안 드라이버가 감싼 표로 바꾼 프레임버퍼(u_blitter)가 있어도 `h->fb`를 원래 것으로(P50 `hook_clear`와 같음). 처음 16번 `measure-wgl-layered-draw` |
+| 같은 파일 259~275 `note_layered_draw` | 되풀이하지 못한 그리기(2784처럼 층 렌더로 감)만 `reject-wgl-layered-draw`에 일곱째 값으로 까닭: 0 스위치 꺼짐, 1 변환 피드백 묶임(되풀이하면 층 수만큼 잡힘), 2 층 2048개 초과, 3·4 셰이더를 바꾸지 못함 |
+| 같은 파일 332~355 `layer_variant` | (셰이더, 층)마다 변형을 처음 쓸 때 한 번 만들고 셰이더가 지워질 때 함께 지움 |
+| `agx_wgl_layered_nir.c` 62~139 `rewrite_writer` | 변수 단계 NIR(Asahi가 입출력을 스스로 낮추므로 `agx_state.c` `agx_shader_initialize`, 변수로 들어옴): `gl_Layer` 저장마다 그 값을 지역 변수에 두고 출력에는 0을 저장. 정점·테셀레이션 평가 셰이더는 끝에서, 지오메트리 셰이더는 `EmitVertex`마다 그 값이 이번 층이 아니면 위치를 클립 공간 밖 한 점(4,4,0,1)으로 — 그 층이 아닌 프리미티브는 넓이 0이고 화면 밖. 창 공간 위치 셰이더(`window_space_position`)는 (-1e6,-1e6,0,1). 자기 `gl_Layer`를 다시 읽는 셰이더는 바꾸지 않음(→ 까닭 3) |
+| 같은 파일 141~171 `rewrite_reader`, 23~48 `agx_wgl_layer_usage` | 조각 셰이더의 `gl_Layer` 읽기(입력 변수, 시스템 값 변수, `load_layer_id`)를 상수로. 층 사용은 변수와 함께 수집된 정보(`outputs_written`·`inputs_read`·`system_values_read`)로도 봄: 변수 없이 정보에만 있으면 변형이 거절되어 까닭 3·4로 기록됨(층 0에만 그려지고 말없이 지나가지 않게). TGSI를 바꾼 NIR도 층 출력을 int 변수로 만듦(`tgsi_to_nir.c` 423~424, 2200~2202) |
+| `agx_wgl_icd.cpp` 365~370·408~412 | 스위치 `APPLE_AGX_ICD_LAYERED`, `APPLE_AGX_ICD_SPARSE_COLOR`, 시작 때 `measure-wgl-p51` |
+| `build-icd-arm64.ps1` 60 | 새 파일 `agx_wgl_layered_nir.c` |
+
+**이 변형 코드는 VM에서 컴파일만 됐고 실행된 적이 없습니다**(VM의 OpenGL은 Parallels 것이라 우리 ICD가 돌지 않음). 실기에서 `layered`·`shadowatlas`(empty-layered)가 처음 실행합니다.
+
+알려진 한계: 한 프리미티브의 정점들이 서로 다른 층을 쓰면(GL은 기준 정점의 층) 그 층이 아닌 정점만 옮겨지므로 그 프리미티브는 틀린 모양이 됩니다(헤더 주석). 변환 피드백이 묶인 층 그리기, 기본 도형 수 질의(`GL_PRIMITIVES_GENERATED`는 층 수만큼 셈)는 맞추지 않았습니다. 비용: 층을 쓰는 그리기 하나가 층 수만큼의 그리기와 프레임버퍼 교체가 됩니다. 프레임버퍼 교체는 제출하지 않습니다: `agx_set_framebuffer_state`는 `ctx->batch = NULL`과 `agx_dirty_all`만 하고(투영 Asahi `agx_state.c` 1115~1136), 다음 그리기의 `agx_get_batch_for_framebuffer`가 같은 키의 활성 배치를 다시 씁니다(`agx_batch.c` 334~349). 그래서 층마다 배치 하나가 열린 채로 그리기가 쌓이고, 활성 배치가 `AGX_MAX_BATCHES`(128, `agx_state.h` 561)를 넘을 때만 가장 오래된 것을 내보냅니다("Too many batches", `agx_batch.c` 385~407). 새 배치마다 Windows 쪽 `AgxWin32AsahiBatchBegin`이 한 번(`agx_batch.c` 185). 대신 층을 바꿀 때마다 상태 전체를 다시 냅니다(`agx_dirty_all`). [줄 번호는 P50 빌드의 투영 소스 `C:\agx\AD04-fullcompiler-001\asahi-native-arm64wgl-j274p50-11270444\src\gallium\drivers\asahi`; 실기 비용은 미측정] 층 프레임버퍼를 쓰지 않는 그리기에는 층 수 계산 한 번만 더해집니다.
+
+#### Blender 4.5 EEVEE의 그림자 (공식 소스, VM에서 `curl`로 `projects.blender.org/blender/blender`의 `blender-v4.5-release` 가지 원문을 받아 읽음(2026-11-27), 읽은 뒤 사본은 지움)
+
+| 파일:줄 | 내용 |
+|---|---|
+| `source/blender/draw/engines/eevee/eevee_shadow.cc` 24, 569~584 | `shadow_technique = ATOMIC_RASTER`. Metal 타일 GPU용 `TILE_COPY`는 `#if 0`으로 꺼져 있음 → OpenGL은 항상 ATOMIC_RASTER |
+| 같은 파일 1293~1300 | ATOMIC_RASTER는 첨부 없는 프레임버퍼 `render_fb_.ensure(fb_size)`, `fb_size = SHADOW_TILEMAP_RES(32) * shadow_page_size_(256)` = 8192 |
+| 같은 파일 660~670, 1373 | 뷰포트 16개: i번째는 `min(1<<i, 32)` 페이지 크기, `GPU_framebuffer_multi_viewports_set` |
+| `shaders/infos/eevee_material_info.hh` 270~289 | `eevee_surf_shadow`: `BUILTINS(VIEWPORT_INDEX)`; `_atomic`: `IMAGE(..., GPU_R32UI, read_write, uimage2DArrayAtomic, shadow_atlas_img)`. `LAYER`는 `_tbdr`(Metal)에만 |
+| `shaders/eevee_surf_lib.glsl` 133~144 | ATOMIC_RASTER면 뷰 번호는 flat 변수로, `gpu_ViewportIndex = lod`만 씀 |
+| `shaders/eevee_surf_shadow_frag.glsl` 79~103 | 페이지를 찾아 `imageAtomicMin(shadow_atlas_img, out_texel, u_depth)`. 페이지가 없으면 층을 -1(범위 밖)로 |
+| `eevee_shadow.cc` 613~630 | 아틀라스 `ensure_2d_array(R32UI, page*4, ceil(pages/16))`, 실패하면 1x1x1로 바꾸고 "Could not allocate shadow atlas" |
+| `source/blender/gpu/opengl/gl_framebuffer.cc` 216~218 | 첨부 없는 프레임버퍼는 `GL_FRAMEBUFFER_DEFAULT_WIDTH/HEIGHT`만(층 수 설정 없음) |
+| `gl_shader.cc` 742~757, 1060~1063, 1090 | `GL_ARB_shader_viewport_layer_array`가 있으면 정점 셰이더에서 `gl_Layer`/`gl_ViewportIndex`를 직접, 없으면 지오메트리 셰이더로 |
+
+그래서 EEVEE 그림자 경로는 층 렌더가 아니라 "큰 첨부 없는 프레임버퍼 + 뷰포트 번호 + 이미지 원자 연산 + 범위 밖 층 쓰기"이고, 시험 `shadowatlas`가 이것을 그대로 재현합니다(D).
+
+### B. 거절 줄마다 원인
+
+| 줄 | 값 풀이 | 원인 | 이번 판 |
+|---|---|---|---|
+| `reject-batch hr=0x80004005 00000006 00000010`(B15 8줄, B18 8줄) | 종류 6 = 그리기를 버림(`mesa/winsys/agx_win32_gpuva_batch.c` 697~721 `AgxWin32AsahiBatchDrawRefused`, 이번 작업 트리 줄), 까닭 0x10 = "색 버퍼 수가 0이 아닌데 색 버퍼 0이 비어 있음" | **확정(코드)**: GL은 `glDrawBuffers({GL_NONE, GL_COLOR_ATTACHMENT1, ...})`나 1번 이후에만 붙은 FBO를 허용하는데, winsys가 그 그리기를 버리고(`AgxWin32AsahiBatchDrawAllowed`) 제출도 거절했음(`AgxWin32AsahiBatchFinish`의 `!batch->key.cbufs[0].texture`). 까닭은 KMD가 첨부 0의 색 클래스를 `cbufs[0]` 형식으로 받기 때문(`gpuva_color_class(cbufs[0].format)`). 첨부 목록(`append_attachments`)은 이미 빈 칸을 건너뛰어 첫 번째 붙은 색 버퍼가 첨부 0이므로, 클래스만 그것으로 주면 KMD 검사(`apple_agx_g4_builder.c` 172~183: 첨부 0 크기 ≥ 너비×높이×바이트×표본)와 맞음 | 백엔드 칸 `GlSparseColor`(ICD만 1, `APPLE_AGX_ICD_SPARSE_COLOR=0`이면 0): `agx_win32_gpuva_batch.c` 636~648 `first_color`·`sparse_color`, 671~681(`AgxWin32AsahiBatchDrawAllowed` 663~688 안) 그리기 허용, 1009 제출 조건, 914~929 `gpuva_render_color_class`(첫 번째 붙은 색 버퍼의 클래스, 없으면 NONE = 깊이만/아무것도 없는 렌더와 같은 길). 시험 `drawbuf0none` |
+| `reject-batch hr=0x80004005 00000003 00000494 00000146 00000100`(`buffers`, 2만 개 뒤 2줄) | 종류 3 = 제출 실패, 0x494 = `agx_win32_gpuva_batch.c` 1172(2783 줄: `AgxWin32GpuvaSubmit`), 0x146 = `agx_win32_gpuva.c` 326 `!submitted`, 0x100 = `Ops.Submit`이 0을 돌려줌 | **확정(코드)**: UMD `submit`(`umd_gpuva_windows.c` 2751~)이 부르는 `native_held_ready`가 칸 표의 높이(`ScreenBufferHighWater`)가 `APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX`(4096)보다 크면 곧바로 0. P50이 ICD 칸 표를 2^18로 넓혔으므로 살아 있는 버퍼가 4096개를 한 번 넘으면(높이는 내려가지 않음) 그 뒤 모든 제출이 거절됨. KMD의 실제 한도는 질의 개수(`gpuva_g3_windows.c` 1997 `batch.Count > MAX`)이고 질의는 붙들린 칸 하나에 하나 | `umd_gpuva_windows.c` 2531~2568: 높이가 아니라 질의 수로 판정, 질의 배열은 min(높이, 4096)칸. D3D 장치는 칸 표가 4096칸 고정(`ScreenBufferReserved` 0)이라 앞의 검사가 걸린 적이 없고 배열 크기도 같음. 시험 `buffers`(after 줄) |
+| `reject-wgl-layered-draw ... 00000006 ...` → `reject-private-escape ... 00000006 00000001` → `reject-batch 3 0x3f5` | 층 6개 렌더를 KMD가 거절(P50 A) | 확정(P50) | A의 되풀이. 시험 `layered` |
+| `reject-wgl-resource hr=0x8007000e 00000d07 00000400 …`(B16 1줄) | 첫 값 = 대상 \| 형식<<8: 대상 7 = `PIPE_TEXTURE_2D_ARRAY`, 형식 13 = `PIPE_FORMAT_R32_UINT`(빌드의 `u_format_gen.h` 열거 순서: NONE 0, R64_UINT 1 … R64G64B64A64_FLOAT 12, R32_UINT 13), 너비 0x400 = 1024 | 값 풀이는 확정(`p_defines.h` 열거: PIPE_BUFFER 0 … PIPE_TEXTURE_1D_ARRAY 6, PIPE_TEXTURE_2D_ARRAY 7). 그것이 EEVEE 그림자 아틀라스라는 것은 **추정(매개변수 일치)**: R32UI 2D 배열, 너비 = `shadow_page_size_`(`eevee_shadow.hh` 334 `= SHADOW_PAGE_RES` = 256, `eevee_defines.hh` 104) × `SHADOW_PAGE_PER_ROW` 4. 기본 풀 512 MB면 128층 = 512 MiB(층 수는 잘린 넷째 값) | 원인(왜 거절)은 미확정. 시험 `shadowatlas`의 `alloc`(32·64·128층 따로)과 `alloc-pressure`(64 MiB 텍스처 32개 = 2 GiB를 붙든 뒤 512 MiB)가 크기 한도인지 메모리 부족인지 가르고, 원문 값(아래 두 줄)이 이유를 줍니다 |
+| `reject-screen-create hr=0x80004005 00000fc5 00000001`, `… 00000fef 00000001`(B16) | `umd_win32_screen.c` 1387~1406: 첫 값 = 살아 있던 칸(4037, 4079), 둘째 = 클래스 1(일반). 잘린 값: 바이트, `LastScreenError`, 장치 상태, 플래그 | 위 아틀라스 할당의 두 번 시도(처음 + `agx_win32_asahi_bo.c` 483 캐시 비운 뒤 재시도)로 보임 [추정: 바로 뒤 `reject-batch 5 5`·`reject-wgl-resource`와 한 묶음] | 다섯째 값(`LastScreenError`) 원문 요청 |
+| `reject-batch hr=0x80004005 00000005 00000005 …`(B16) | 종류 5 = BO 만들기 실패(`agx_win32_asahi_bo.c` 488~493), 둘째 값 5 = `AgxWin32NativeDeviceCallback`(`agx_win32_native_device.h` 17~24: 화면 버퍼 만들기 콜백이 거절) | 위와 같은 할당 | 같음 |
+| `reject-private-escape hr=0xd000009a 00000001 d000009a …`(B18, 16줄) + `reject-batch 3 0x3f5`(16줄) | 0xd000009a = `STATUS_INSUFFICIENT_RESOURCES`, 작업 1 = 장면 확보(ACQUIRE). KMD `gpuva_g3_windows.c` 2988~3045: 장면 표(9), 장면 객체(10), 장면 저장소 준비(11), 범위 매핑(12·13) 중 하나가 모자람(각 자리에서 이 상태를 돌려줌, 압박 시 캐시 장면 내보내기 후 재시도) | 미확정: 잘린 값(너비·높이·타일·층·표본)이 어떤 크기의 렌더였는지 알려 줌. Blender 5.0.1만의 렌더 모양일 수 있음 | 가르는 시험: `shadowatlas`의 첨부 없는 프레임버퍼 1024·8192·16384(EEVEE 그림자 렌더 = 8192). 원문 요청 |
+
+### C. 시험 프로그램 `nwoas-tests/p51-gl-probe/` (P50 것을 복사해 늘림, P50 폴더는 그대로)
+
+| 시험 | 바뀐 것 |
+|---|---|
+| `layered` | 층 그리기를 판정: vs-layer(큐브 6면, `gl_Layer = gl_InstanceID`, 층마다 다른 색), gs-layer(지오메트리 셰이더), fs-layer(조각 셰이더가 `gl_Layer`로 색), no-layer(보통 그리기 → 층 0만), array-layer(2D 배열 4층), viewport(`gl_ViewportIndex`, 층 없음), scissor-clear(층 큐브에 가위 영역 `glClear`: Asahi가 `clear_scissored`를 알리지 않으므로(`agx_pipe.c` 1333) st가 TGSI 층 정점 셰이더의 인스턴스 사각형으로 그림 = P50이 남긴 "Mesa 자신의 가위 층 지우기", 가위 안은 초록, 밖은 빨강), shared-context(vs-layer 프로그램을 공유하는 둘째 컨텍스트에서 링크하고 먼저 그린 뒤 메인 컨텍스트에서 그림 — 공유 셰이더 표를 봄). 면마다 기대 색과 비교 |
+| `shadowatlas` (새) | A의 EEVEE 방식 그대로: 첨부 없는 프레임버퍼 1024·8192·16384(16384는 판정 안 함), 16개 뷰포트(1·2·4…32 페이지), 정점 셰이더 `gl_ViewportIndex`+flat 뷰 번호, 조각 셰이더 `imageAtomicMin`(R32UI 2D 배열 128x128x4), 범위 밖 층(-1, 4) 쓰기 둘. 덮인/안 덮인 모서리 값과 0이 된 텍셀 수 확인. `empty-layered`: 같은 것을 `GL_FRAMEBUFFER_DEFAULT_LAYERS=4` + 정점 셰이더 `gl_Layer` + 조각 셰이더 `gl_Layer`로(되풀이와 조각 셰이더 변형). `alloc`: 1024x1024 R32UI 2D 배열 32·64·128층을 만들고 마지막 층의 끝 텍셀을 쓰고 읽음. `alloc-pressure`(판정 안 함: 64 MiB 텍스처 32개를 붙든 채 128층), `alloc-slots`(판정 안 함: 64 KiB 버퍼 4000개를 붙든 채 128층 — B16의 두 줄이 살아 있는 칸 4037·4079를 적었으므로) |
+| `layercopy` (새) | `glBlitFramebuffer`(2D 배열 층→층, 큐브 면→면, `glFramebufferTextureLayer`; 그리고 두 프레임버퍼 모두 `glFramebufferTexture`로 층째 붙인 blit-layered: GL 4.6 18.3.2대로 층 0만 읽고 씀), `glCopyImageSubData`(큐브 6면 통째, 배열 층 1~2 → 0~1), `glGenerateMipmap`(큐브·배열, 밉 3 = 1x1) |
+| `drawbuf0none` (새) | B의 첫 줄: 첨부 0·1 둘 다 붙이고 `glDrawBuffers({GL_NONE, ATTACHMENT1})`, 첨부 1만 붙인 것. 삼각형이 첨부 1에만 그려지는지 |
+| `buffers` | 그대로(2만 개 뒤 `after` 줄이 이번 고침을 봄) |
+
+새 파일: `build-p51.sh`(build-p49.sh 바탕, PACKAGE_BUILD 2785, 실행 이름 `j274p51-<시각>`, 14단계를 `agx-build/scripts-p51`에서, 15단계(P49 D3D11 시험)는 그대로), `agx-build-p51/14-probe-p51.ps1`(14-probe-p50의 사본, `nwoas-tests/p51-gl-probe`).
+
+### D3D 경로에 주는 영향 (바꾸지 않았다는 근거)
+
+KMD 소스는 바꾸지 않았습니다(`P51-driver.diff`에 `render-admission/src`·`shared/`가 없음).
+
+| 바꾼 공유 코드 | D3D 소유자에서 |
+|---|---|
+| 백엔드 칸 `GlSparseColor` (`agx_win32_asahi_bo.h`) | D3D 소유자는 0으로 할당되는 구조체(P48·P50 절의 `HEAP_ZERO_MEMORY`)라 0. `AgxWin32AsahiBatchDrawAllowed`는 0이면 새 갈래에 들어가지 않고 2784 식 그대로, `AgxWin32AsahiBatchFinish`의 조건은 `(!cbufs[0].texture && !GlSparseColor)` = 2784의 `!cbufs[0].texture`, `gpuva_render_color_class`는 0이면 2784 식(`nr_cbufs ? class(cbufs[0]) : NONE`) |
+| `umd_gpuva_windows.c` `native_held_ready` | D3D 장치의 칸 표는 장치 안 4096칸(`ScreenBufferReserved` 0)이라 높이 ≤ 4096: 앞의 거절 검사는 2784처럼 남아 있으나 걸린 적이 없고, 배열 칸 수 `room` = min(높이, 4096) = 높이(2784와 같은 크기), 새 검사 `Count >= room`은 모든 칸을 다 담은 뒤에만 참이 될 수 있어 걸리지 않음 |
+| ICD 파일들(`windows/icd/`) | D3D UMD 빌드에 들어가지 않음 |
+
+### 빌드 기록
+
+`build-p51.sh`를 처음부터 한 번(실행 이름 `j274p51-11270731`, 2026-11-27 07:31~07:40): 15단계 모두 rc=0, prlctl 재시도 없음. DriverVer 30.0.2785.0, KMD 빌드 `warning C` 줄 92 · `error C` 0(2784 `driver-build-20261127-0550-p49.log`와 같은 92·0), STAMPINF/INF2CAT/SIGN 0, `Package versions coherent: 30.0.2785.0`. INFVERIF_RC 1627, `ERROR(1322)` 넷(2784와 같음). D3D UMD(x64·x86, `/W4 /WX`)는 바뀐 `umd_gpuva_windows.c`로 경고 없이 컴파일. ICD 단계: 생성기 `screen=78 context=148`, `COMPILE_PASS 26 warnings=69`(2783·2784: 25개 63; 늘어난 6개는 새 단위 `agx_wgl_layered_nir.c` 하나에서 나온 것 — Mesa 헤더 `nir_builder.h`의 경고 4와 clang-cl의 쓰지 않는 인자 `/Zc:` 2, 개발 중 단독 컴파일로 확인), `LINK_PASS`, `PE AA64 machine (ARM64)`, `EXPORTS_DRV 19/19`, 내보내기 51개(2784와 같은 수). `AppleAgxOpenGL64.dll` 안에 `measure-wgl-p51`, `measure-wgl-layered-draw`, `reject-wgl-layered-draw`, `APPLE_AGX_ICD_LAYERED`, `APPLE_AGX_ICD_SPARSE_COLOR`, `agx_wgl_written_layer`(변형의 지역 변수 이름)가 있음을 `strings`로 확인. 결과물 `vm-share/media/nwoas/out/j274-full-20261127-0731-p51`(맨 위에 `nwgl_probe.exe`, `nwd3d11_copy-arm64/x64.exe`), 단계 기록 `build-logs/p51-20261127-0731-p51-step*.log`, 전체 출력 `build-logs/p51-full-run.txt`.
+
+- 앞선 시도 셋(`j274-full-20261127-0659-p51` 기록 `p51-full-run-attempt1.txt`, `j274-full-20261127-0708-p51` 기록 `p51-full-run-attempt2.txt`, `j274-full-20261127-0717-p51` 기록 `p51-full-run-attempt3.txt`·VM 실행 `p51-probe-vm-run-attempt3.txt`)도 모든 단계 rc=0이었지만 그 뒤 소스를 고쳤으므로 **실기에 쓰지 마십시오**: 시험 프로그램에 `alloc-pressure`·`alloc-slots`·`scissor-clear`·`shared-context`·`blit-layered`를 더했고, ICD에서 되풀이 뒤 `h->fb`를 되돌리기, 층 사용을 수집된 정보로도 보기, 셰이더 표를 컨텍스트마다가 아니라 화면에 하나로(공유 셰이더) 바꿨습니다. 결과물 폴더는 기록으로 남겼습니다.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18402304 | `189db4132dfe6df05cfb8be2dab34256ad1584bd2dea343bbfe318f450742599` |
+| AppleAgxRenderAdmission.sys | 654096 | `50535a737f587ab38c466b72c18c7f1b3f8825a47acdb3a6cdf116f000e7cc08` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `9c538962799479c9ddd829f7726aaedc69656949e8dd0623ac5af8d7910379a6` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13529088 | `649517f7f054d63851bbbba1fe80fcadae7d7c7655df579042294c0fdf648e10` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14099456 | `5ef2f4fee0db419fb3484e47e680584e3a7d45aa4d20d1d5f7486ccbbce1a62a` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13744128 | `86578f717ed12eb49183b3342e663981822f1484584de49e8765ec5b4e909239` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `261d43dfd857034ad62ae9d786a747d16a35a67aad54b79c5f4475fd3550bbcf` |
+| appleagxrenderadmission.cat | 5101 | `be4bb92389e857fd8e4b47d19555175b0f63315daddb1707b764ee2bbc81d230` |
+| nwgl_probe.exe (P51 시험 프로그램, 결과물 폴더 맨 위, 패키지 밖) | 285184 | `452b9ce5184c1bc511cb2a06343bf0e2578aa9f1922b1f0437cd4bbebf953731` |
+| nwd3d11_copy-arm64.exe (P49 시험 프로그램, 소스 그대로 다시 빌드) | 165376 | `e31d15a6b40ce07eef1714429729b23d3d0605c761c9ba3f656ae237e3c41ac6` |
+| nwd3d11_copy-x64.exe (같음) | 179712 | `fdb9ef971b040aaea8c7636637b18db4d22ae55d60cbc4568e9a7ebe8000d017` |
+
+패키지는 2784와 같은 8개 파일입니다. KMD 소스는 바뀌지 않았고 `.sys`는 판 번호 때문에 바이트가 다릅니다.
+
+### 시험 프로그램(VM에서 돈 것만 확인)
+
+패키지의 `nwgl_probe.exe`를 VM의 로그인 사용자 세션에서 `--isolate --timeout 240`으로 돌렸습니다(전문 `build-logs/p51-probe-vm-run.txt`). VM의 OpenGL은 Parallels 것(4.3, `GL_ARB_shader_viewport_layer_array` 없음)이고 우리 ICD가 아니므로, 14개 시험이 각자 새 프로세스로 돌고 `exit=`·요약 줄이 나오는지와 시험 프로그램의 기대값이 다른 드라이버에서 맞는지만 본 것입니다. **확장이 없어 건너뛴 경우(vs-layer, fs-layer, array-layer, viewport, shared-context, shadowatlas의 atomic·empty-layered)는 아무것도 증명하지 않습니다.**
+
+```
+NWGL buffers after alloc=0x0 draw=0x0 centre=0,255,0,255 ok=1
+NWGL layered case=gs-layer layers=6 faces_ok=0/6 faces=255.255.255/0.0.0/0.0.0/0.0.0/0.0.0/0.0.0 status=0x8cd5 gl_error=0x0 ok=0
+NWGL layered case=no-layer layers=6 faces_ok=6/6 faces=0.255.0/0.0.0/0.0.0/0.0.0/0.0.0/0.0.0 status=0x8cd5 gl_error=0x0 ok=1
+NWGL layered case=scissor-clear layers=6 inside_ok=1/6 outside_ok=1/6 faces=0.255.0|255.0.0/0.0.0|0.0.0/... ok=0
+NWGL layered cases=8 skipped=5 failed_checks=3 gl_errors=0 result=FAIL
+NWGL layercopy case=blit-layered layers_ok=3/3 layers=0.255.0/0.0.0/0.0.0 gl_error=0x0 ok=1
+NWGL shadowatlas case=alloc size=1024x1024x128 bytes=536870912 alloc=0x0 readback=0x0/0x0 ok=1
+NWGL layercopy failed_checks=0 gl_errors=0 result=PASS
+NWGL drawbuf0none failed_checks=0 gl_errors=0 result=PASS
+NWGL summary isolate=1 info=PASS buffers=PASS cubemap=PASS readback=FAIL layered=FAIL recover=PASS blenderinit=PASS shared=PASS xfb=PASS msaa=PASS compute=PASS shadowatlas=FAIL layercopy=PASS drawbuf0none=PASS passed=11 failed=3
+```
+
+- `readback` FAIL은 P50 VM 실행과 같은 Parallels의 3D 장 쓰기 빠짐입니다. `layered`의 gs-layer·scissor-clear가 층 0에만 그려진 것도 P50 VM에서 본 "Parallels가 층 프레임버퍼에 층 0만 그림"과 같습니다(gs-layer에서 층 0이 흰색 = 마지막으로 내보낸 층 5의 색). `shadowatlas` FAIL은 확장이 없어 판정 부분을 건너뛴 것이고, 할당 줄(128 MiB·256 MiB·512 MiB, 4000개 버퍼를 붙든 채 512 MiB)은 Parallels에서 모두 `alloc=0x0`이었습니다(`readback=0x0`은 4.5 함수 `glGetTextureSubImage`가 없어 읽지 않은 것). `alloc-pressure`는 확장이 없는 갈래에서는 돌지 않습니다.
+- 개발 중 단독 빌드 `C:\agx\p51-gl-probe-dev`·`-dev2`(지움)에서 처음 빌드는 `far`(Windows 헤더의 빈 매크로)를 변수 이름으로 써서 실패했고 이름을 바꿨습니다.
+
+### 아직 모르는 것 (실기에서 가를 것, `P51-HW-REQUEST.md`)
+
+- 층 변형이 실기에서 맞게 도는지(`layered`의 여덟 경우, `shadowatlas` empty-layered). 이 코드는 실행된 적이 없습니다.
+- EEVEE 그림자 경로(`shadowatlas` atomic, 8192 첨부 없는 프레임버퍼 + 뷰포트 번호 + 이미지 원자 연산 + 범위 밖 층)가 맞는지. 맞다면 B16의 그림자 문제는 512 MiB 아틀라스 할당(`alloc`, `alloc-pressure`, `alloc-slots`와 B16 원문 값)으로 좁혀집니다.
+- B18 `0xd000009a`가 어떤 크기의 렌더였는지(원문 값).
+- 층 되풀이의 프레임당 비용(Blender가 층 그리기를 쓰는 경우가 있다면 `measure-wgl-layered-draw`로 보임).

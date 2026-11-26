@@ -1,0 +1,823 @@
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h
+index 193f431..3862be5 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h
+@@ -87,6 +87,13 @@ typedef struct {
+   int GlRecover;
+   APPLE_AGX_U32 LiveCapacity;
+   APPLE_AGX_U32 RecoveredRefusals; /* P50 receipt: refusals that failed one batch only */
++  /* NWOAS-J274 PATCH P51 (OpenGL ICD only; the D3D owners leave it 0): a
++   * framebuffer whose colour buffer 0 is unbound while a later one is bound
++   * (glDrawBuffers({GL_NONE, GL_COLOR_ATTACHMENT1, ...})) is drawn: the first
++   * bound colour buffer is the KMD's attachment 0 and names the colour class
++   * (agx_win32_gpuva_batch.c). 0 = 2784: such a draw is refused
++   * (reject-batch 6, reason 0x10). */
++  int GlSparseColor;
+   int Failed;
+   struct pipe_context *(*ContextCreate)(struct pipe_screen *, void *, unsigned);
+   void (*ContextDestroy)(struct pipe_context *);
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c b/drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c
+index 1b0488a..b6ba6ca 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c
+@@ -633,6 +633,19 @@ int AgxWin32AsahiBatchLeave(struct agx_batch *batch) {
+   --g->Entered;
+   return 1;
+ }
++/* NWOAS-J274 PATCH P51: the first bound colour buffer (-1: none), and
++ * whether this backend draws with colour buffer 0 unbound (GlSparseColor,
++ * the OpenGL ICD; agx_win32_asahi_bo.h). */
++static int first_color(const struct pipe_framebuffer_state *fb) {
++  for(unsigned i=0;i<fb->nr_cbufs && i<PIPE_MAX_COLOR_BUFS;++i)
++    if(fb->cbufs[i].texture) return (int)i;
++  return -1;
++}
++static int sparse_color(struct agx_context *ctx) {
++  const AGX_WIN32_ASAHI_BACKEND *b=ctx ?
++      agx_device(ctx->base.screen)->windows_private : NULL;
++  return b && b->GlSparseColor;
++}
+ /* EXP1308: an indirect draw takes its counts from its argument buffer (or a
+  * stream-output count); Asahi's own indirect draws pass no direct draws. */
+ static int indirect_arguments(const struct pipe_draw_indirect_info *indirect) {
+@@ -655,6 +668,17 @@ int AgxWin32AsahiBatchDrawAllowed(struct agx_context *ctx,
+   /* EXP1288: or no colour buffer and a depth buffer -- the depth-only pass
+    * the batch gate and the KMD admit (D3D-G7). D3D-G11: or neither, on a
+    * framebuffer the frontend sized (stream output, UAV-only pixel shaders). */
++  if(ctx && ctx->framebuffer.nr_cbufs && !ctx->framebuffer.cbufs[0].texture &&
++     sparse_color(ctx)) {
++    /* NWOAS-J274 PATCH P51 (GlSparseColor): colour buffer 0 unbound, a later
++     * one bound -- or none bound, which is the no-colour case below. */
++    int any=first_color(&ctx->framebuffer)>=0;
++    return !ctx->any_faults && info &&
++           (indirect ? indirect_arguments(indirect) :
++                       draws && count && info->instance_count) &&
++           (any || ctx->framebuffer.zsbuf.texture != NULL ||
++            (ctx->framebuffer.width && ctx->framebuffer.height));
++  }
+   return ctx && !ctx->any_faults && info &&
+          (indirect ? indirect_arguments(indirect) :
+                      draws && count && info->instance_count) &&
+@@ -888,6 +912,22 @@ static unsigned gpuva_color_class(unsigned format) {
+   }
+ }
+ 
++/* The colour class of the KMD's attachment 0 (append_attachments: the first
++ * bound colour buffer, else depth/stencil or the scratch page). 2784: colour
++ * buffer 0's format whenever the framebuffer has colour buffers (Finish
++ * refused an unbound colour buffer 0). P51 GlSparseColor: the first bound
++ * colour buffer's, or none when no colour buffer is bound. */
++static unsigned gpuva_render_color_class(const struct agx_batch *batch,
++                                         const AGX_WIN32_ASAHI_BACKEND *b) {
++  if(!batch->key.nr_cbufs) return APPLE_AGX_G4_COLOR_NONE;
++  if(b && b->GlSparseColor) {
++    int first=first_color(&batch->key);
++    return first<0 ? APPLE_AGX_G4_COLOR_NONE :
++        gpuva_color_class(batch->key.cbufs[first].format);
++  }
++  return gpuva_color_class(batch->key.cbufs[0].format);
++}
++
+ static int batch_has_render_work(const struct agx_batch *batch) {
+   return batch && (batch->draws || batch->clear);
+ }
+@@ -966,7 +1006,8 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
+       * D3D-G11: or neither (the scratch page is attachment 0). */
+      (batch->key.nr_cbufs!=0 &&
+       (batch->key.nr_cbufs>PIPE_MAX_COLOR_BUFS ||
+-       !batch->key.cbufs[0].texture || !gpuva_color_formats_supported(batch))) ||
++       (!batch->key.cbufs[0].texture && !b->GlSparseColor) ||
++       !gpuva_color_formats_supported(batch))) ||
+      (batch->key.zsbuf.texture && !b->ZlsAttachments) ||
+      /* D3D-G5: the KMD encodes 1, 2 and 4 samples (Asahi render.rs). */
+      (render->samples!=1 && render->samples!=2 && render->samples!=4) ||
+@@ -1065,8 +1106,7 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
+   memcpy(cpu,packet.Native,packet.Header.V2.Base.CommandBytes);
+   if(!AppleAgxG4ComposeHeaderV3(&packet.Header,&native_render,
+       g->Command->va->addr,packet.Header.V2.Base.CommandBytes,
+-      batch->key.nr_cbufs ? gpuva_color_class(batch->key.cbufs[0].format) :
+-          APPLE_AGX_G4_COLOR_NONE,ranges,&g->Lease)) {
++      gpuva_render_color_class(batch,b),ranges,&g->Lease)) {
+     fail_site=__LINE__; goto fail;
+   }
+   private_bytes=packet.Header.V2.Base.HeaderBytes+packet.Header.V2.Base.CommandBytes;
+diff --git a/drivers/apple-agx/render-admission/umd/src/umd_gpuva_windows.c b/drivers/apple-agx/render-admission/umd/src/umd_gpuva_windows.c
+index d80e150..70df0a9 100644
+--- a/drivers/apple-agx/render-admission/umd/src/umd_gpuva_windows.c
++++ b/drivers/apple-agx/render-admission/umd/src/umd_gpuva_windows.c
+@@ -2528,11 +2528,25 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va)
+   AcquireSRWLockShared(&device->ScreenBufferLock);
+   const UINT capacity = ADMISSION_UMD_SCREEN_BUFFER_SCAN(device);
+   ReleaseSRWLockShared(&device->ScreenBufferLock);
+-  if (capacity > APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX) return 0;
++  /* NWOAS-J274 PATCH P51: the KMD takes at most
++   * APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX (4096) queries per escape
++   * (gpuva_g3_windows.c NQB 59), one per held slot below. 2783/2784 refused
++   * the submission when the slot table's high water (not the held count)
++   * was above it, which the OpenGL ICD's 2^18-slot table (P50) reaches with
++   * more than 4096 live buffers: every later submission failed
++   * (P50-HW-RESULTS "buffers": reject-batch 3 0x494 0x146 0x100). Now the
++   * query array has room for min(high water, 4096) entries and only a held
++   * set above that is refused (the loop). A D3D device's table has 4096
++   * inline slots (ScreenBufferReserved 0): its high water never passed the
++   * old check and its room is its high water, as before. */
++  if (capacity > APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX && !device->ScreenBufferReserved) return 0;
++  /* P51: room for at most the KMD's limit (the array is zeroed per submission) */
++  const UINT room = capacity < APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX ? capacity :
++      APPLE_AGX_G3_NATIVE_QUERY_BATCH_MAX;
+   const UINT bytes = (UINT)(sizeof(APPLE_AGX_G3_NATIVE_QUERY_BATCH) +
+-      capacity * sizeof(APPLE_AGX_G3_NATIVE_QUERY));
++      room * sizeof(APPLE_AGX_G3_NATIVE_QUERY));
+   auto *batch = (APPLE_AGX_G3_NATIVE_QUERY_BATCH *)HeapAlloc(
+-      GetProcessHeap(), HEAP_ZERO_MEMORY, bytes + capacity * sizeof(UINT));
++      GetProcessHeap(), HEAP_ZERO_MEMORY, bytes + room * sizeof(UINT));
+   if (!batch) { device->GpuvaFailure = E_OUTOFMEMORY; return 0; }
+   auto *entries = (APPLE_AGX_G3_NATIVE_QUERY *)(batch + 1);
+   auto *indices = (UINT *)((unsigned char *)batch + bytes);
+@@ -2549,7 +2563,8 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va)
+       const auto *slot = &device->ScreenBuffers[i];
+       if (!slot->CopyHeld || slot->CanonicalGpuVa == command_va) continue;
+       if (!slot->Active || slot->Transition || !slot->SubmissionHolds ||
+-          !slot->KernelAllocation || !slot->CanonicalGpuVa || !slot->Bytes) {
++          !slot->KernelAllocation || !slot->CanonicalGpuVa || !slot->Bytes ||
++          batch->Count >= room) { /* P51: more held slots than one escape takes */
+         valid = false;
+         break;
+       }
+@@ -2598,7 +2613,7 @@ static int native_held_ready(ADMISSION_UMD_DEVICE *device, uint64_t command_va)
+       ready = 1; break;
+     }
+     const bool valid_failure = batch->Ready == 0u &&
+-        batch->FailedIndex < batch->Count && batch->FailedIndex < capacity;
++        batch->FailedIndex < batch->Count && batch->FailedIndex < room;
+     const auto *q = &entries[valid_failure ? batch->FailedIndex : 0u];
+     /* EXP2208: the device opened this allocation read-only
+      * (DxgkDdiOpenAllocation Flags.ReadOnly, e.g. DWM's view of a GDI
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c b/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c
+index ca415c8..322501f 100644
+--- a/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c
++++ b/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.c
+@@ -21,8 +21,13 @@
+ #include "util/u_inlines.h"
+ #include "util/u_framebuffer.h"
+ #include "util/os_time.h"
++#include "util/hash_table.h"
++#include "util/ralloc.h"
++#include "nir.h"
++#include "nir/tgsi_to_nir.h"
+ #include "agx_wgl_draw_merge.h"
+ #include "agx_wgl_draw_hook.h"
++#include "agx_wgl_layered_nir.h"
+ #include "agx_wgl_serialize.h"
+ 
+ _Static_assert(offsetof(struct pipe_draw_start_count_bias, start) == 0,
+@@ -50,6 +55,14 @@ typedef struct {
+   void (*clear)(struct pipe_context *, unsigned, uint32_t, uint8_t, const struct pipe_scissor_state *,
+                 const union pipe_color_union *, double, unsigned);
+   struct pipe_framebuffer_state fb; /* the frontend's last framebuffer, with references */
++  /* P51: layered draws (hook_layered_draw). Stages AGX_WGL_STAGE_VS/TES/GS/FS. */
++  void *(*create_shader[4])(struct pipe_context *, const struct pipe_shader_state *);
++  void (*bind_shader[4])(struct pipe_context *, void *);
++  void (*delete_shader[4])(struct pipe_context *, void *);
++  void *bound[4];             /* the driver CSO bound per stage (as given to the driver) */
++  bool layer_hooked;          /* the shader functions of this context are hooked (AgxWglLayerShaders) */
++  bool replaying;
++  unsigned draw_depth;        /* inside hook_draw_vbo (the driver's own nested shaders are not recorded) */
+   const struct pipe_rasterizer_state *rast;
+   unsigned so_targets;
+   struct primconvert_context *pc;
+@@ -163,10 +176,10 @@ static void hook_draw_vbo_body(AGX_WGL_HOOK *h, struct pipe_context *pipe,
+  *
+  * A clear of a layered framebuffer needs no layered render: it is the same clear of every layer. Like the
+  * D3D owners (agx_wddm2_ddi.cpp ClearView, agx_d3d12_windows.cpp clear_view), the hook clears one layer at
+- * a time on a one-layer framebuffer and then sets the frontend's framebuffer again. A draw on a layered
+- * framebuffer (a shader writing gl_Layer, Mesa's own scissored or masked layered clear, which is an
+- * instanced gl_Layer draw) still becomes a layered render and is refused by the KMD; that refusal fails
+- * the draw's batch only (P50 B, GlRecover) and the hook notes the first such draws (reject-wgl-layered-draw). */
++ * a time on a one-layer framebuffer and then sets the frontend's framebuffer again. P51: a draw on a
++ * layered framebuffer is replayed per layer as well (hook_layered_draw below); only the fallbacks listed
++ * at note_layered_draw still become a layered render the KMD refuses (that refusal fails the draw's batch
++ * only, P50 B, GlRecover), noted as reject-wgl-layered-draw. */
+ static unsigned fb_layers_of(const struct pipe_surface *surf) {
+   return surf->texture ? (unsigned)surf->last_layer - surf->first_layer + 1u : 0u;
+ }
+@@ -234,21 +247,254 @@ static void hook_clear(struct pipe_context *pipe, unsigned buffers, uint32_t col
+   }
+ }
+ 
+-static void note_layered_draw(AGX_WGL_HOOK *h, const struct pipe_draw_info *info, unsigned num_draws) {
++static unsigned fb_layers(const struct pipe_framebuffer_state *fb) {
++  return (fb->nr_cbufs || fb->zsbuf.texture) ? util_framebuffer_get_num_layers(fb) : fb->layers;
++}
++
++/* P51: why a layered draw was not replayed (the 7th value of reject-wgl-layered-draw): 0 the replay is
++ * switched off (APPLE_AGX_ICD_LAYERED=0, the 2783/2784 behaviour), 1 transform feedback is bound (a replay
++ * would capture every primitive once per layer), 2 more layers than AGX_WGL_LAYER_MAX, 3 the
++ * layer-writing shader has a form agx_wgl_layer_variant does not rewrite (or its variant failed to
++ * compile), 4 the same for the fragment shader reading gl_Layer. */
++static void note_layered_draw(AGX_WGL_HOOK *h, const struct pipe_draw_info *info, unsigned num_draws,
++                              unsigned reason) {
+   static volatile long noted;
+   unsigned layers;
+   if (noted >= 16 || !AgxWglSerialNote) return; /* per draw: nothing more after the first 16 */
+-  layers = (h->fb.nr_cbufs || h->fb.zsbuf.texture) ? util_framebuffer_get_num_layers(&h->fb) : h->fb.layers;
++  layers = fb_layers(&h->fb);
+   if (layers <= 1u) return;
+   ++noted;
+   {
+     const struct pipe_resource *t = h->fb.nr_cbufs && h->fb.cbufs[0].texture ? h->fb.cbufs[0].texture
+                                                                              : h->fb.zsbuf.texture;
+-    unsigned values[6] = {layers, (unsigned)h->fb.nr_cbufs | ((unsigned)(h->fb.zsbuf.texture != NULL) << 8),
++    unsigned values[7] = {layers, (unsigned)h->fb.nr_cbufs | ((unsigned)(h->fb.zsbuf.texture != NULL) << 8),
+                           t ? (unsigned)t->target : 0xffu, t ? (unsigned)t->format : 0u,
+-                          (unsigned)info->mode | ((unsigned)info->instance_count << 8), num_draws};
+-    AgxWglSerialNote("reject-wgl-layered-draw", 0x80070057L, values, 6u);
++                          (unsigned)info->mode | ((unsigned)info->instance_count << 8), num_draws, reason};
++    AgxWglSerialNote("reject-wgl-layered-draw", 0x80070057L, values, 7u);
++  }
++}
++
++/* NWOAS-J274 PATCH P51: a draw on a layered framebuffer, one layer at a time.
++ *
++ * The KMD and the G4 builder take one-layer renders only (P50 A: gpuva_g3_windows.c "q.Layers!=1u",
++ * apple_agx_g4_builder.c G4_REFUSE(5u, ...)), so a draw on a framebuffer of N layers is drawn N times, each
++ * on a one-layer framebuffer of that layer (fb_slice), with the layer-writing stage (the last of vertex,
++ * tessellation evaluation, geometry that is bound) replaced by a variant that keeps only the primitives of
++ * that layer and writes layer 0 (agx_wgl_layered_nir.c). A fragment shader reading gl_Layer gets a variant
++ * reading the constant. When no bound stage writes gl_Layer every primitive belongs to layer 0 (GL 4.6
++ * 9.8 and 11.3.4.6): one draw on layer 0. Variants are made once per shader and layer and freed with the
++ * shader. AGX_WGL_LAYER_MAX bounds the variants per shader. */
++#define AGX_WGL_STAGE_VS 0u
++#define AGX_WGL_STAGE_TES 1u
++#define AGX_WGL_STAGE_GS 2u
++#define AGX_WGL_STAGE_FS 3u
++#define AGX_WGL_LAYER_MAX 2048u
++static bool AgxWglLayered = true;
++
++void agx_wgl_draw_hook_layered(bool enabled) { AgxWglLayered = enabled; }
++
++typedef struct {
++  nir_shader *nir;                         /* the shader as the frontend gave it (a clone) */
++  struct pipe_stream_output_info so;       /* its stream output (geometry and vertex shaders) */
++  unsigned stage, usage, count;
++  void **variants;                         /* driver CSOs per layer, made on first use */
++} AGX_WGL_LAYER_SHADER;
++
++/* The driver's shader functions (the same for every context of the screen), for calls that arrive after
++ * hook_destroy cleared the context's entry. */
++static void *(*AgxWglDriverCreate[4])(struct pipe_context *, const struct pipe_shader_state *);
++static void (*AgxWglDriverBind[4])(struct pipe_context *, void *);
++static void (*AgxWglDriverDelete[4])(struct pipe_context *, void *);
++
++/* Driver CSO -> AGX_WGL_LAYER_SHADER, only shaders that use the layer; one table for the screen. The
++ * Asahi screen keeps Gallium's default pipe_caps.shareable_shaders = true (u_screen.c
++ * u_init_pipe_screen_caps; agx_pipe.c does not change it), so the state tracker creates a shader
++ * through one context and binds and deletes it through another (st_program.c, st_context.c
++ * shader_has_one_variant: Blender links on worker contexts and draws on the main one). Every context
++ * function runs under the ICD's one driver lock (agx_wgl_serialize.c), which serialises this table. */
++static struct hash_table *AgxWglLayerShaders;
++
++static AGX_WGL_LAYER_SHADER *layer_shader(AGX_WGL_HOOK *h, void *cso) {
++  struct hash_entry *e = cso && AgxWglLayerShaders ? _mesa_hash_table_search(AgxWglLayerShaders, cso) : NULL;
++  (void)h;
++  return e ? (AGX_WGL_LAYER_SHADER *)e->data : NULL;
++}
++
++/* the variants (driver CSOs, shareable like every Asahi CSO) through the given context's delete function */
++static void layer_shader_free(struct pipe_context *pipe, AGX_WGL_LAYER_SHADER *s) {
++  for (unsigned i = 0; i < s->count; ++i)
++    if (s->variants[i] && AgxWglDriverDelete[s->stage]) AgxWglDriverDelete[s->stage](pipe, s->variants[i]);
++  free(s->variants);
++  ralloc_free(s->nir);
++  free(s);
++}
++
++static void *layer_variant(AGX_WGL_HOOK *h, struct pipe_context *pipe, AGX_WGL_LAYER_SHADER *s,
++                           unsigned layer) {
++  if (layer >= AGX_WGL_LAYER_MAX) return NULL;
++  if (layer >= s->count) {
++    unsigned count = s->count ? s->count : 8u;
++    while (count <= layer) count *= 2u;
++    void **grown = (void **)realloc(s->variants, count * sizeof(*grown));
++    if (!grown) return NULL;
++    memset(grown + s->count, 0, (count - s->count) * sizeof(*grown));
++    s->variants = grown;
++    s->count = count;
++  }
++  if (!s->variants[layer]) {
++    struct pipe_shader_state state;
++    nir_shader *nir = agx_wgl_layer_variant(s->nir, layer);
++    if (!nir) return NULL;
++    memset(&state, 0, sizeof(state));
++    state.type = PIPE_SHADER_IR_NIR;
++    state.ir.nir = nir; /* the driver owns it now */
++    state.stream_output = s->so;
++    s->variants[layer] = h->create_shader[s->stage](pipe, &state);
++  }
++  return s->variants[layer];
++}
++
++static void *layer_create(struct pipe_context *pipe, unsigned stage, const struct pipe_shader_state *state) {
++  AGX_WGL_HOOK *h = hook_of(pipe);
++  struct pipe_shader_state local;
++  AGX_WGL_LAYER_SHADER *s = NULL;
++  unsigned usage;
++  void *cso;
++  if (!h) return AgxWglDriverCreate[stage] ? AgxWglDriverCreate[stage](pipe, state) : NULL;
++  if (!state) return h->create_shader[stage](pipe, state);
++  local = *state;
++  /* TGSI (u_blitter, state-tracker internal shaders): converted here exactly as the Asahi driver does
++   * itself (agx_create_shader_state: tgsi_to_nir(tokens, screen, false)), so the layer use is visible. */
++  if (local.type == PIPE_SHADER_IR_TGSI && local.tokens) {
++    nir_shader *converted = tgsi_to_nir(local.tokens, pipe->screen, false);
++    if (converted) {
++      local.type = PIPE_SHADER_IR_NIR;
++      local.ir.nir = converted;
++    }
++  }
++  usage = local.type == PIPE_SHADER_IR_NIR ? agx_wgl_layer_usage(local.ir.nir) : 0u;
++  if (stage == AGX_WGL_STAGE_FS) usage &= AGX_WGL_LAYER_READS;
++  else usage &= AGX_WGL_LAYER_WRITES;
++  /* Shaders the driver makes inside a draw (the passthrough geometry shader, agx_state.c
++   * agx_get_passthrough_gs) are freed by the driver directly (agx_delete_uncompiled_shader), not through
++   * delete_gs_state: they are not recorded, so no stale CSO address stays in the table. */
++  if (usage && AgxWglLayerShaders && !h->draw_depth &&
++      (s = (AGX_WGL_LAYER_SHADER *)calloc(1, sizeof(*s))) != NULL) {
++    s->nir = nir_shader_clone(NULL, local.ir.nir); /* before the driver takes and frees the shader */
++    s->so = local.stream_output;
++    s->stage = stage;
++    s->usage = usage;
++    if (!s->nir) { free(s); s = NULL; }
+   }
++  cso = h->create_shader[stage](pipe, &local);
++  if (state->report_compile_error)
++    ((struct pipe_shader_state *)state)->error_message = local.error_message;
++  if (s) {
++    if (cso && _mesa_hash_table_insert(AgxWglLayerShaders, cso, s)) s = NULL;
++    if (s) { ralloc_free(s->nir); free(s); }
++  }
++  return cso;
++}
++
++static void layer_bind(struct pipe_context *pipe, unsigned stage, void *cso) {
++  AGX_WGL_HOOK *h = hook_of(pipe);
++  if (!h) {
++    if (AgxWglDriverBind[stage]) AgxWglDriverBind[stage](pipe, cso);
++    return;
++  }
++  h->bound[stage] = cso;
++  h->bind_shader[stage](pipe, cso);
++}
++
++static void layer_delete(struct pipe_context *pipe, unsigned stage, void *cso) {
++  AGX_WGL_HOOK *h = hook_of(pipe);
++  struct hash_entry *e;
++  /* any context may delete a shader another one created (shareable shaders, see AgxWglLayerShaders) */
++  e = cso && AgxWglLayerShaders ? _mesa_hash_table_search(AgxWglLayerShaders, cso) : NULL;
++  if (e) {
++    AGX_WGL_LAYER_SHADER *s = (AGX_WGL_LAYER_SHADER *)e->data;
++    _mesa_hash_table_remove(AgxWglLayerShaders, e);
++    layer_shader_free(pipe, s);
++  }
++  if (!h) {
++    /* the context is being destroyed (hook_destroy cleared its entry before the driver's destroy, which
++     * deletes its u_blitter shaders through this table) */
++    if (AgxWglDriverDelete[stage]) AgxWglDriverDelete[stage](pipe, cso);
++    return;
++  }
++  if (h->bound[stage] == cso) h->bound[stage] = NULL;
++  h->delete_shader[stage](pipe, cso);
++}
++
++#define AGX_WGL_LAYER_STAGE(name, stage)                                                                     \
++  static void *hook_create_##name(struct pipe_context *p, const struct pipe_shader_state *s) {              \
++    return layer_create(p, stage, s);                                                                        \
++  }                                                                                                          \
++  static void hook_bind_##name(struct pipe_context *p, void *c) { layer_bind(p, stage, c); }                \
++  static void hook_delete_##name(struct pipe_context *p, void *c) { layer_delete(p, stage, c); }
++AGX_WGL_LAYER_STAGE(vs, AGX_WGL_STAGE_VS)
++AGX_WGL_LAYER_STAGE(tes, AGX_WGL_STAGE_TES)
++AGX_WGL_LAYER_STAGE(gs, AGX_WGL_STAGE_GS)
++AGX_WGL_LAYER_STAGE(fs, AGX_WGL_STAGE_FS)
++#undef AGX_WGL_LAYER_STAGE
++
++/* 1 when the draw was replayed per layer, 0 when it goes on as before (one layer, or a fallback) */
++static int hook_layered_draw(AGX_WGL_HOOK *h, struct pipe_context *pipe, const struct pipe_draw_info *info,
++                             unsigned drawid_offset, const struct pipe_draw_indirect_info *indirect,
++                             const struct pipe_draw_start_count_bias *draws, unsigned num_draws) {
++  static volatile long receipts;
++  unsigned layers = fb_layers(&h->fb), pre, passes;
++  AGX_WGL_LAYER_SHADER *writer, *reader;
++  void *pre_cso, *fs_cso;
++  struct pipe_framebuffer_state full;
++  if (layers <= 1u) return 0;
++  if (!AgxWglLayered || !h->layer_hooked || !AgxWglLayerShaders) {
++    note_layered_draw(h, info, num_draws, 0u);
++    return 0;
++  }
++  if (h->so_targets) { note_layered_draw(h, info, num_draws, 1u); return 0; }
++  if (layers > AGX_WGL_LAYER_MAX) { note_layered_draw(h, info, num_draws, 2u); return 0; }
++  pre = h->bound[AGX_WGL_STAGE_GS] ? AGX_WGL_STAGE_GS
++        : h->bound[AGX_WGL_STAGE_TES] ? AGX_WGL_STAGE_TES : AGX_WGL_STAGE_VS;
++  pre_cso = h->bound[pre];
++  fs_cso = h->bound[AGX_WGL_STAGE_FS];
++  writer = layer_shader(h, pre_cso);
++  reader = layer_shader(h, fs_cso);
++  passes = writer ? layers : 1u;
++  for (unsigned layer = 0; layer < passes; ++layer) {
++    if (writer && !layer_variant(h, pipe, writer, layer)) { note_layered_draw(h, info, num_draws, 3u); return 0; }
++    if (reader && !layer_variant(h, pipe, reader, layer)) { note_layered_draw(h, info, num_draws, 4u); return 0; }
++  }
++  memset(&full, 0, sizeof(full));
++  util_copy_framebuffer_state(&full, &h->fb);
++  h->replaying = true;
++  for (unsigned layer = 0; layer < passes; ++layer) {
++    struct pipe_framebuffer_state slice;
++    unsigned buffers = ~0u;
++    fb_slice(&full, layer, &slice, &buffers);
++    h->set_framebuffer_state(pipe, &slice);
++    if (writer) h->bind_shader[pre](pipe, writer->variants[layer]);
++    if (reader) h->bind_shader[AGX_WGL_STAGE_FS](pipe, reader->variants[layer]);
++    hook_draw_vbo_body(h, pipe, info, drawid_offset, indirect, draws, num_draws);
++  }
++  if (writer) h->bind_shader[pre](pipe, pre_cso);
++  if (reader) h->bind_shader[AGX_WGL_STAGE_FS](pipe, fs_cso);
++  h->bound[pre] = pre_cso;
++  h->bound[AGX_WGL_STAGE_FS] = fs_cso;
++  h->set_framebuffer_state(pipe, &full);
++  /* the driver may have set framebuffers through the hooked table while it drew (u_blitter save/restore,
++   * which updates h->fb): the frontend's is the full one again, as hook_clear does */
++  util_copy_framebuffer_state(&h->fb, &full);
++  util_unreference_framebuffer_state(&full);
++  h->replaying = false;
++  if (receipts < 16 && AgxWglSerialNote) {
++    ++receipts;
++    unsigned values[6] = {layers, pre | ((unsigned)(writer != NULL) << 4) | ((unsigned)(reader != NULL) << 5),
++                          passes, (unsigned)info->mode | ((unsigned)info->instance_count << 8), num_draws,
++                          (unsigned)h->fb.nr_cbufs | ((unsigned)(h->fb.zsbuf.texture != NULL) << 8)};
++    AgxWglSerialNote("measure-wgl-layered-draw", 0L, values, 6u);
++  }
++  return 1;
+ }
+ 
+ static void hook_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+@@ -258,9 +504,16 @@ static void hook_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info
+                           unsigned num_draws) {
+   AGX_WGL_HOOK *h = hook_of(pipe);
+   if (!h) return;
+-  note_layered_draw(h, info, num_draws);
++  /* P51: while a layered draw is replayed, the driver's own nested draws (u_primconvert, tessellation,
++   * passthrough geometry) go straight on; the framebuffer they see is already one layer. */
++  ++h->draw_depth;
++  if (!h->replaying && hook_layered_draw(h, pipe, info, drawid_offset, indirect, draws, num_draws)) {
++    --h->draw_depth;
++    return;
++  }
+   if (!AgxWglDrawTiming) {
+     hook_draw_vbo_body(h, pipe, info, drawid_offset, indirect, draws, num_draws);
++    --h->draw_depth;
+     return;
+   }
+   /* The u_primconvert fallback re-enters this hook: time the outermost. */
+@@ -270,6 +523,7 @@ static void hook_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info
+     ++AgxWglCpuCounters[0];
+     AgxWglCpuCounters[1] += os_time_get_nano() - start;
+   }
++  --h->draw_depth;
+ }
+ 
+ static void hook_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
+@@ -307,6 +561,8 @@ static void hook_destroy(struct pipe_context *pipe) {
+   if (h->pc) util_primconvert_destroy(h->pc);
+   free(h->scratch);
+   util_unreference_framebuffer_state(&h->fb);
++  /* P51: the shader table is the screen's (shareable shaders outlive this context); entries go when their
++   * shader is deleted, through whichever context does it */
+   memset(h, 0, sizeof(*h));
+   destroy(pipe);
+ }
+@@ -340,6 +596,34 @@ static struct pipe_context *hook_context_create(struct pipe_screen *screen,
+   pipe->set_stream_output_targets = hook_set_so_targets;
+   pipe->destroy = hook_destroy;
+   pipe->flush = hook_flush;
++  /* P51: layered draws need to know the bound shaders and keep the ones that use gl_Layer
++   * (APPLE_AGX_ICD_LAYERED=0: not hooked, the 2783/2784 path). */
++  h->layer_hooked = false;
++  memset(h->bound, 0, sizeof(h->bound));
++  h->replaying = false;
++  h->draw_depth = 0;
++  if (AgxWglLayered && pipe->create_vs_state && pipe->bind_vs_state && pipe->delete_vs_state &&
++      pipe->create_tes_state && pipe->bind_tes_state && pipe->delete_tes_state && pipe->create_gs_state &&
++      pipe->bind_gs_state && pipe->delete_gs_state && pipe->create_fs_state && pipe->bind_fs_state &&
++      pipe->delete_fs_state &&
++      (AgxWglLayerShaders || (AgxWglLayerShaders = _mesa_pointer_hash_table_create(NULL)) != NULL)) {
++    h->layer_hooked = true;
++#define AGX_WGL_LAYER_HOOK(name, stage)                                                                     \
++    h->create_shader[stage] = pipe->create_##name##_state;                                                   \
++    h->bind_shader[stage] = pipe->bind_##name##_state;                                                       \
++    h->delete_shader[stage] = pipe->delete_##name##_state;                                                   \
++    AgxWglDriverCreate[stage] = pipe->create_##name##_state;                                                 \
++    AgxWglDriverBind[stage] = pipe->bind_##name##_state;                                                     \
++    AgxWglDriverDelete[stage] = pipe->delete_##name##_state;                                                 \
++    pipe->create_##name##_state = hook_create_##name;                                                        \
++    pipe->bind_##name##_state = hook_bind_##name;                                                            \
++    pipe->delete_##name##_state = hook_delete_##name;
++    AGX_WGL_LAYER_HOOK(vs, AGX_WGL_STAGE_VS)
++    AGX_WGL_LAYER_HOOK(tes, AGX_WGL_STAGE_TES)
++    AGX_WGL_LAYER_HOOK(gs, AGX_WGL_STAGE_GS)
++    AGX_WGL_LAYER_HOOK(fs, AGX_WGL_STAGE_FS)
++#undef AGX_WGL_LAYER_HOOK
++  }
+   return pipe;
+ }
+ 
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.h b/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.h
+index d95ecc4..7284412 100644
+--- a/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.h
++++ b/drivers/apple-agx/windows/icd/agx_wgl_draw_hook.h
+@@ -27,6 +27,10 @@ void agx_wgl_draw_hook_counters(unsigned out[AGX_WGL_MERGE_COUNTERS]);
+ void agx_wgl_draw_hook_cpu(unsigned out[AGX_WGL_CPU_COUNTERS]);
+ /* EXP1206: enable the draw/flush timers (diagnostics only). */
+ void agx_wgl_draw_hook_timing(bool enabled);
++/* NWOAS-J274 PATCH P51: draws on a layered framebuffer are replayed one layer at a time (default on;
++ * off = the 2783/2784 path, where such a draw becomes a layered render the KMD refuses). Call before the
++ * first context. */
++void agx_wgl_draw_hook_layered(bool enabled);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp b/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp
+index f018c71..20bef66 100644
+--- a/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp
++++ b/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp
+@@ -362,6 +362,12 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
+     a->Backend.Multisample = a->Backend.GlCaps;
+     /* P50: one refused submission fails that batch only; more than 4096 live buffers. */
+     a->Backend.GlRecover = wgl_env_off("APPLE_AGX_ICD_RECOVER") ? 0 : 1;
++    /* NWOAS-J274 PATCH P51: APPLE_AGX_ICD_SPARSE_COLOR=0 keeps 2784's refusal of a draw whose colour
++     * buffer 0 is unbound while a later one is bound (reject-batch 6 0x10, agx_win32_asahi_bo.h
++     * GlSparseColor); APPLE_AGX_ICD_LAYERED=0 keeps 2784's layered render for a draw on a layered
++     * framebuffer (refused by the KMD; agx_wgl_draw_hook.c hook_layered_draw). */
++    a->Backend.GlSparseColor = wgl_env_off("APPLE_AGX_ICD_SPARSE_COLOR") ? 0 : 1;
++    agx_wgl_draw_hook_layered(!wgl_env_off("APPLE_AGX_ICD_LAYERED"));
+     HRESULT live = S_FALSE;
+     if (!wgl_env_off("APPLE_AGX_ICD_LIVE")) {
+       live = AdmissionUmdScreenBuffersReserve(&a->Device, AGX_WGL_LIVE_SLOTS);
+@@ -400,6 +406,10 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
+                           a->Device.ScreenBufferReserved};
+         AdmissionUmdDiagnostic("measure-wgl-p50", S_OK, values, 4u);
+       }
++      {
++        UINT values[2] = {(UINT)a->Backend.GlSparseColor, wgl_env_off("APPLE_AGX_ICD_LAYERED") ? 0u : 1u};
++        AdmissionUmdDiagnostic("measure-wgl-p51", S_OK, values, 2u);
++      }
+     }
+   }
+   a->Failure = result;
+diff --git a/drivers/apple-agx/windows/icd/build-icd-arm64.ps1 b/drivers/apple-agx/windows/icd/build-icd-arm64.ps1
+index 03727e2..ec112dc 100644
+--- a/drivers/apple-agx/windows/icd/build-icd-arm64.ps1
++++ b/drivers/apple-agx/windows/icd/build-icd-arm64.ps1
+@@ -57,7 +57,7 @@ $c = @('render-admission\umd\src\umd_resource_lifetime.c', 'render-admission\umd
+   'mesa\winsys\agx_win32_reloc_capture.c', 'windows\icd\agx_wgl_glthread.c',
+   'windows\icd\agx_wgl_glthread_mesa.c', 'windows\icd\agx_wgl_draw_merge.c',
+   'windows\icd\agx_wgl_draw_hook.c', 'windows\icd\agx_wgl_framebuffer.c',
+-  'windows\icd\agx_wgl_serialize.c')
++  'windows\icd\agx_wgl_serialize.c', 'windows\icd\agx_wgl_layered_nir.c')
+ $objects = @()
+ # Windows PowerShell turns native stderr (clang warnings) into terminating
+ # errors under 'Stop'; native failures are judged by exit codes below.
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_layered_nir.c b/drivers/apple-agx/windows/icd/agx_wgl_layered_nir.c
+new file mode 100644
+index 0000000..41205be
+--- /dev/null
++++ b/drivers/apple-agx/windows/icd/agx_wgl_layered_nir.c
+@@ -0,0 +1,187 @@
++/* NWOAS-J274 PATCH P51: shader variants for a layered draw replayed one layer at a time
++ * (see agx_wgl_layered_nir.h and agx_wgl_draw_hook.c).
++ *
++ * The Asahi driver receives the state tracker's NIR with its inputs and outputs as variables (it runs
++ * nir_lower_io itself, agx_state.c agx_shader_initialize), so the rewrite works on variable derefs. */
++#include <stdbool.h>
++#include <stdlib.h>
++#include "nir.h"
++#include "nir_builder.h"
++#include "agx_wgl_layered_nir.h"
++
++static nir_variable *find_var(const nir_shader *s, nir_variable_mode mode, int location) {
++  nir_foreach_variable_with_modes(var, (nir_shader *)s, mode)
++    if (var->data.location == location) return var;
++  return NULL;
++}
++
++static bool pre_raster(const nir_shader *s) {
++  return s->info.stage == MESA_SHADER_VERTEX || s->info.stage == MESA_SHADER_TESS_EVAL ||
++         s->info.stage == MESA_SHADER_GEOMETRY;
++}
++
++unsigned agx_wgl_layer_usage(const nir_shader *s) {
++  if (!s) return 0u;
++  /* The variables, and the gathered info as well: a layer use in a form without the variable is still
++   * reported, so agx_wgl_layer_variant refuses it and the draw is noted (reason 3/4) instead of being drawn
++   * on layer 0 only. */
++  if (pre_raster(s))
++    return find_var(s, nir_var_shader_out, VARYING_SLOT_LAYER) ||
++                   (s->info.outputs_written & VARYING_BIT_LAYER)
++               ? AGX_WGL_LAYER_WRITES : 0u;
++  if (s->info.stage != MESA_SHADER_FRAGMENT) return 0u;
++  if (find_var(s, nir_var_shader_in, VARYING_SLOT_LAYER) ||
++      find_var(s, nir_var_system_value, SYSTEM_VALUE_LAYER_ID) ||
++      (s->info.inputs_read & VARYING_BIT_LAYER) ||
++      BITSET_TEST(s->info.system_values_read, SYSTEM_VALUE_LAYER_ID))
++    return AGX_WGL_LAYER_READS;
++  nir_foreach_function_impl(impl, (nir_shader *)s) {
++    nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++        if (instr->type == nir_instr_type_intrinsic &&
++            nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_layer_id)
++          return AGX_WGL_LAYER_READS;
++      }
++    }
++  }
++  return 0u;
++}
++
++/* `if (written layer != layer) position = outside` at the builder's cursor */
++static void cull_other_layer(nir_builder *b, nir_variable *sel, nir_variable *pos, unsigned layer,
++                             bool window_space) {
++  nir_if *nif = nir_push_if(b, nir_ine_imm(b, nir_load_var(b, sel), layer));
++  /* One point for every vertex: a zero-area primitive. Clip space: x and y = 4w with w = 1, outside the
++   * +x and +y planes (depth clamp does not keep it). Window space: far left of and below the
++   * framebuffer. */
++  nir_store_var(b, pos, window_space ? nir_imm_vec4(b, -1.0e6f, -1.0e6f, 0.0f, 1.0f)
++                                     : nir_imm_vec4(b, 4.0f, 4.0f, 0.0f, 1.0f), 0xfu);
++  nir_pop_if(b, nif);
++}
++
++static bool rewrite_writer(nir_shader *s, unsigned layer) {
++  nir_variable *lvar = find_var(s, nir_var_shader_out, VARYING_SLOT_LAYER);
++  nir_variable *pos = find_var(s, nir_var_shader_out, VARYING_SLOT_POS);
++  nir_function_impl *impl = nir_shader_get_entrypoint(s);
++  nir_intrinsic_instr **list = NULL;
++  unsigned count = 0u, capacity = 0u;
++  bool ok = true;
++  if (!lvar || !pos || !impl || !glsl_type_is_vector_or_scalar(lvar->type) ||
++      glsl_get_vector_elements(lvar->type) != 1u || !glsl_type_is_vector(pos->type) ||
++      glsl_get_vector_elements(pos->type) != 4u || glsl_get_base_type(pos->type) != GLSL_TYPE_FLOAT)
++    return false;
++  /* the instructions to rewrite first: the rewrite adds control flow (blocks split) */
++  nir_foreach_block(block, impl) {
++    nir_foreach_instr(instr, block) {
++      if (instr->type != nir_instr_type_intrinsic) continue;
++      nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++      bool take = false;
++      switch (in->intrinsic) {
++      case nir_intrinsic_store_deref:
++        take = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0])) == lvar;
++        break;
++      case nir_intrinsic_copy_deref:
++        take = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0])) == lvar;
++        break;
++      case nir_intrinsic_load_deref:
++        /* a shader reading its own gl_Layer back: not rewritten */
++        if (nir_deref_instr_get_variable(nir_src_as_deref(in->src[0])) == lvar) ok = false;
++        break;
++      case nir_intrinsic_emit_vertex:
++      case nir_intrinsic_emit_vertex_with_counter:
++        take = s->info.stage == MESA_SHADER_GEOMETRY;
++        break;
++      default:
++        break;
++      }
++      if (!take) continue;
++      if (count == capacity) {
++        unsigned grown = capacity ? capacity * 2u : 16u;
++        nir_intrinsic_instr **next = (nir_intrinsic_instr **)realloc(list, grown * sizeof(*list));
++        if (!next) { free(list); return false; }
++        list = next;
++        capacity = grown;
++      }
++      list[count++] = in;
++    }
++  }
++  if (!ok) { free(list); return false; }
++  nir_variable *sel = nir_local_variable_create(impl, glsl_int_type(), "agx_wgl_written_layer");
++  nir_builder b = nir_builder_at(nir_before_impl(impl));
++  nir_store_var(&b, sel, nir_imm_int(&b, 0), 1u);
++  bool window_space = s->info.stage == MESA_SHADER_VERTEX && s->info.vs.window_space_position;
++  for (unsigned i = 0; i < count; ++i) {
++    nir_intrinsic_instr *in = list[i];
++    b.cursor = nir_before_instr(&in->instr);
++    if (in->intrinsic == nir_intrinsic_store_deref) {
++      nir_def *value = in->src[1].ssa;
++      nir_def *v = value->num_components == 1u ? value : nir_channel(&b, value, 0);
++      nir_store_var(&b, sel, v->bit_size == 32u ? v : nir_i2i32(&b, v), 1u);
++      nir_src_rewrite(&in->src[1], nir_imm_zero(&b, value->num_components, value->bit_size));
++    } else if (in->intrinsic == nir_intrinsic_copy_deref) {
++      nir_def *v = nir_load_deref(&b, nir_src_as_deref(in->src[1]));
++      if (v->num_components != 1u) v = nir_channel(&b, v, 0);
++      nir_store_var(&b, sel, v->bit_size == 32u ? v : nir_i2i32(&b, v), 1u);
++      nir_store_deref(&b, nir_src_as_deref(in->src[0]), nir_imm_zero(&b, 1u, v->bit_size), 1u);
++      nir_instr_remove(&in->instr);
++    } else {
++      cull_other_layer(&b, sel, pos, layer, false);
++    }
++  }
++  free(list);
++  if (s->info.stage != MESA_SHADER_GEOMETRY) {
++    b.cursor = nir_after_impl(impl);
++    cull_other_layer(&b, sel, pos, layer, window_space);
++  }
++  nir_progress(true, impl, nir_metadata_none);
++  nir_lower_vars_to_ssa(s);
++  return true;
++}
++
++static bool rewrite_reader(nir_shader *s, unsigned layer) {
++  nir_variable *in_var = find_var(s, nir_var_shader_in, VARYING_SLOT_LAYER);
++  nir_variable *sv_var = find_var(s, nir_var_system_value, SYSTEM_VALUE_LAYER_ID);
++  bool progress = false;
++  nir_foreach_function_impl(impl, s) {
++    nir_builder b = nir_builder_create(impl);
++    nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++        if (instr->type != nir_instr_type_intrinsic) continue;
++        nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++        bool take = in->intrinsic == nir_intrinsic_load_layer_id;
++        if (in->intrinsic == nir_intrinsic_load_deref) {
++          nir_variable *v = nir_deref_instr_get_variable(nir_src_as_deref(in->src[0]));
++          take = v && (v == in_var || v == sv_var);
++        }
++        if (!take) continue;
++        b.cursor = nir_before_instr(instr);
++        nir_def *value = nir_imm_intN_t(&b, layer, in->def.bit_size);
++        if (in->def.num_components > 1u) {
++          nir_def *comps[NIR_MAX_VEC_COMPONENTS];
++          for (unsigned c = 0; c < in->def.num_components; ++c) comps[c] = value;
++          value = nir_vec(&b, comps, in->def.num_components);
++        }
++        nir_def_replace(&in->def, value);
++        progress = true;
++      }
++    }
++    nir_progress(progress, impl, nir_metadata_control_flow);
++  }
++  return progress;
++}
++
++nir_shader *agx_wgl_layer_variant(const nir_shader *shader, unsigned layer) {
++  unsigned usage = agx_wgl_layer_usage(shader);
++  nir_shader *s;
++  bool ok;
++  if (!usage) return NULL;
++  s = nir_shader_clone(NULL, shader);
++  if (!s) return NULL;
++  /* a reader whose layer read was not found (info bit only) is refused like an unknown writer */
++  ok = (usage & AGX_WGL_LAYER_WRITES) ? rewrite_writer(s, layer) : rewrite_reader(s, layer);
++  if (!ok) {
++    ralloc_free(s);
++    return NULL;
++  }
++  return s;
++}
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_layered_nir.h b/drivers/apple-agx/windows/icd/agx_wgl_layered_nir.h
+new file mode 100644
+index 0000000..c5a323d
+--- /dev/null
++++ b/drivers/apple-agx/windows/icd/agx_wgl_layered_nir.h
+@@ -0,0 +1,35 @@
++/* NWOAS-J274 PATCH P51: the shader side of a layered draw replayed one layer at a time
++ * (agx_wgl_draw_hook.c, hook_layered_draw). */
++#ifndef AGX_WGL_LAYERED_NIR_H
++#define AGX_WGL_LAYERED_NIR_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct nir_shader;
++
++/* What a shader does with the layer: a vertex, tessellation evaluation or geometry shader writes
++ * gl_Layer (an output variable at VARYING_SLOT_LAYER), a fragment shader reads it (an input at
++ * VARYING_SLOT_LAYER, the system value SYSTEM_VALUE_LAYER_ID or nir_intrinsic_load_layer_id). */
++#define AGX_WGL_LAYER_WRITES 1u
++#define AGX_WGL_LAYER_READS 2u
++unsigned agx_wgl_layer_usage(const struct nir_shader *shader);
++
++/* A new shader (owned by the caller, ralloc'd without a parent) for drawing only layer `layer` on a
++ * one-layer framebuffer, or NULL when the shader has a form this does not rewrite:
++ *  - a writer stores 0 into gl_Layer (the one-layer render has layer 0 only) and keeps the value it
++ *    wrote; at the end of the shader (vertex, tessellation evaluation) or before every EmitVertex
++ *    (geometry) a vertex whose layer is not `layer` gets one fixed position outside the clip volume
++ *    (window-space position shaders: far outside the framebuffer), so every primitive of another layer
++ *    is a zero-area primitive outside the viewport and nothing of it is rasterized;
++ *  - a reader of the layer in the fragment shader reads the constant `layer`.
++ * Primitives whose vertices write different layers are undefined in this scheme (GL takes the
++ * provoking vertex's layer); every vertex of such a primitive that is not on `layer` moves. */
++struct nir_shader *agx_wgl_layer_variant(const struct nir_shader *shader, unsigned layer);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
