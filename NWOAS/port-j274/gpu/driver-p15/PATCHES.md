@@ -761,3 +761,74 @@ UMD 기록 풀이 (2758, Cinebench 프로세스, 시각 순서) [사실, 소스 
 | AppleAgxRenderAdmissionUmd32.dll (x86) | 13740032 | `806eb20c4cee8eced9cabf754c7d50b7a79c999fd07ab3019f03d73c1b217f08` |
 | AppleAgxRenderAdmission.arm64xwow.inf | 5248 | `81f461edbeeadfc3a516f03ba6ebf3769a33afdfd5ff73edc09ca0664c3fd772` |
 | appleagxrenderadmission.cat | 4637 | `4b2b607d0240e12a129cc3a4bf7b92614bf868651e8d026540a9fee9add33cbd` |
+
+## P47 (NWOAS-J274, 2026-11-27) — ARM64 OpenGL 드라이버(ICD) `AppleAgxOpenGL64.dll`을 패키지에 넣음 (판 2781)
+
+결론: **판 2781 = 2780(P45) + ARM64 OpenGL ICD. 패키지에 `AppleAgxOpenGL64.dll`(ARM64 PE, OpenGL ICD 진입점 19개)이 들어가고, INF가 그 파일을 드라이버 저장소(DIRID 13)에 복사해 이미 있던 `OpenGLDriverName=%13%\AppleAgxOpenGL64.dll` 등록과 맞습니다. KMD 소스와 D3D UMD 동작은 그대로입니다** [빌드만, 실기 전].
+이 ICD가 M1에서 실제로 컨텍스트를 만들고 그리는지는 모릅니다. VM에는 AGX가 없어 ICD 자체는 시험하지 못했고, 시험 프로그램은 VM의 Parallels OpenGL로 "프로그램이 도는지"만 확인했습니다.
+
+| 바뀐 것 | 내용 |
+|---|---|
+| `drivers/apple-agx/windows/icd/build-icd-arm64.ps1` (새 파일) | `build-icd-x86.ps1`의 ARM64판. 같은 소스 24개·같은 `agx_wgl_icd.def`. `/machine:arm64`, ARM64 라이브러리 경로, NIR/util/vtn/dxil-spirv 묶음은 클로저 `result.json`이 적은 것을 그대로 씀(한 벌). GL 묶음은 `nir-arm64-wgl`의 `libgallium_wgl.dll` 링크 규칙에서 softpipe·wsgdi를 뺀 것(x86 전용 `libmesa_sse41`·`clflush*` 없음, ARM64에서는 `libmesa_util_simd`가 필요 — 처음 링크에서 `util_streaming_load_memcpy` 미정의로 확인). 정의값은 x86 ICD의 두 개 + `APPLE_AGX_BOARD_J274=1`(D3D UMD의 `-Board J274`와 같게) |
+| `drivers/apple-agx/mesa/scripts/configure-arm64-nir.ps1` | 인자 `-Platforms`(기본 `'[]'`)와 `-CppForceInclude`(기본 없음) 추가. 기본값이면 2780과 같은 구성이라 D3D UMD용 `nir-arm64`는 그대로 |
+| `drivers/apple-agx/mesa/windows-overlay/arm64_glsl_float16_compat.h` (새 파일) | `nir-arm64-wgl`의 C++에만 강제 포함. ARM64에서 UCRT `<wchar.h>`가 `<arm_neon.h>`를 끌어와 전역 `float16_t`(`__fp16`)를 정의하고, 고정 Mesa의 `glsl/ir.h`도 전역 `using float16_t = mesa::float16_t;`를 둬서 `lower_precision.cpp`가 "type alias redefinition with different types ('__fp16' vs 'mesa::float16_t')"로 실패했음. `<arm_neon.h>`를 먼저 넣고 그 뒤의 `float16_t`를 `mesa_float16_t`로 바꿔 씀. Mesa 원본은 고치지 않음 |
+| `drivers/apple-agx/render-admission/AppleAgxRenderAdmission.arm64xwow.inf` | `[DestinationDirs] Admission.IcdCopyFiles=13`, `CopyFiles`에 추가, `[Admission.IcdCopyFiles] AppleAgxOpenGL64.dll`, `[SourceDisksFiles] AppleAgxOpenGL64.dll=1`, 주석 고침. `OpenGLDriverName`·`OpenGLVersion=1`·`OpenGLFlags=3`은 그대로. `OpenGLDriverNameWow` 등 32비트 등록은 넣지 않음(x86·x64 ICD는 다음 과제) |
+| `agx-build-p47/` (새 폴더) | `03-sources-p47`·`07-manifest-p47`·`05y-nir-x86-p47`: 옛 스크립트의 공유 경로를 지금 열리는 `\\Mac\Home\Desktop\DEV\NWOAS\vm-share\media\nwoas`로 바꾼 사본(03은 `/XD .baton` 추가). `05w-nir-arm64-wgl`: ARM64 Mesa를 `-Platforms windows`로 한 번 더 구성·빌드(`nir-arm64-wgl`, 폴더가 있으면 구성 건너뜀). `08b-runtime-p47`: 08b와 같되 컴파일러 증거를 "`nir-arm64` 라이브러리를 고정한 것 중 최신"으로 고름(08w가 같은 이름 꼴 `asahi-arm64-*` 증거를 만들어, 08b의 "가장 새 것" 고르기를 그대로 두면 D3D UMD 클로저가 엉뚱한 증거를 잡음). `08w-runtime-arm64-wgl`: `nir-arm64-wgl`로 증거·투영·클로저(`asahi-runtime-arm64wgl-<RUN>`). `13-icd-arm64`: ICD 링크 + dumpbin + 진입점 19개 확인. `12w-package-p47`: 12y + ICD 복사·PDB·로그·dumpbin·arm64wgl 클로저 수집 |
+| `build-p47.sh` (새 파일) | build-p45.sh 바탕. PACKAGE_BUILD 2781, RUN 기본값은 시각을 붙인 새 이름, rsync는 `.git`·`.baton` 제외, 새 스크립트는 공유 폴더 `agx-build/scripts-p47`에 복사(기존 `agx-build/scripts` 파일은 덮어쓰지 않음), 단계마다 `perl alarm` 시간 제한 |
+| `nwoas-tests/p47-gl-smoke/` (새 폴더) | `nwgl_smoke.c`(ARM64 exe) + `build.ps1`. 숨긴 창 WGL 컨텍스트 → 문자열 출력 → `WGL_ARB_create_context`로 4.3 코어 → GLSL 4.30 프로그램으로 64x64 FBO에 삼각형 → `glReadPixels`(가운데 초록, 구석 파랑) → `NWGL ... result=PASS|FAIL` |
+
+- 기준: 이 저장소의 바탕 커밋은 "2780 + P46 휴대 코어"입니다(`driver-p15-base2780` 대비 drivers/ 차이 60줄, 이번에 전부 읽음). 내용: ① 새 함수 `AppleAgxPhysicalTopologySplitPool`·`AppleAgxGpuvaG3ResolvePoolSegmentPage` — `drivers/`에서 부르는 곳은 시험 파일(`shared/tests/apple_agx_pool_split_test.c`)뿐입니다(grep). ② KMD 안 구조체 `APPLE_AGX_PHYSICAL_TOPOLOGY`에 칸 `PoolCpu`가 늘었습니다. 이 구조체를 쓰는 곳은 KMD의 `render_memory.h`(`ADMISSION_MEMORY_CONTRACT`)뿐이고, `AppleAgxPhysicalTopologyDescribe`가 구조체 전체를 0으로 채우므로 새 칸은 0(분할 없음)입니다. UMD·ICD는 이 구조체를 쓰지 않습니다. 따라서 이번 `.sys`에는 P46 휴대 코어가 들어 있습니다. 크기는 2780과 같은 654096바이트였지만 내용이 판 번호만 다른지는 비교하지 않았습니다. `P47-driver.diff`는 바탕 커밋 대비이며, 이 차이에 든 파일 넷 가운데 원래 있던 둘은 바탕 커밋과 `driver-p15-base2780`이 같은 파일입니다(cmp 0, 나머지 둘은 새 파일). 즉 소스 차이는 2780 대비 P47 차이와 같습니다.
+- 아직 확인 안 된 것(가설·주의):
+  - `agx_wgl_icd.cpp` 917줄의 `PRESENTTOREDIRECTIONSURFACECB` 배치 검사(static_assert)는 x86 전용이라, ARM64 opengl32가 읽는 구조체 배치와 맞는지는 컴파일로 확인되지 않았습니다 [미확인].
+  - `umd_*` 공유 소스는 x86 ICD처럼 `APPLE_AGX_EXP907_FRAME_RECEIPT`·`APPLE_AGX_UMD_ADMISSION_TRACE` 없이 컴파일됩니다(D3D UMD는 둘 다 켬). ICD 안에서는 모든 단위가 같은 정의로 컴파일되어 구조체 배치는 한 가지입니다. `umd_gpuva_windows.c`의 FRAME_RECEIPT 부분은 시간 측정(`measure_g4_phase`, `exp1016_note`)과 `AdmissionUmdGpuvaFrameArm`(KMD에 "이 할당이 DWM 화면" 이스케이프, 주석상 "KMD CPU bookkeeping만 갱신")이며, 모두 `frame_process_is_dwm()`이 참일 때만 움직입니다. ICD를 부르는 프로그램(Blender 등)은 DWM이 아니므로, 이 정의가 빠져도 KMD로 가는 자료는 D3D UMD를 쓰는 같은 프로그램과 다르지 않다고 봅니다 [코드상, 실기 확인 전]. J274 풀·주소(P15~P45)는 `umd_gpuva_windows.c` 등 `APPLE_AGX_GPUVA_WINSYS` 경로로 들어가며(클로저 c_flags에 있음) 처음으로 ICD 경로에서 컴파일됐습니다. 컴파일·링크만 됐고 동작은 모릅니다.
+  - ICD는 Mesa 빌드 플래그(`/MD`)대로 `MSVCP140.dll`·`VCRUNTIME140.dll`에 기댑니다. ARM64 D3D UMD도 같은 둘에 기대므로(`-KeepUmdDynamicCrt`) 새 요구는 아닙니다. ICD에는 판 번호 리소스(VERSIONINFO)가 없습니다(`verify-package-version.ps1`은 ICD를 검사하지 않음, x86 UMD와 같음).
+- 빌드(`build-p47.sh`를 처음부터 한 번, 실행 이름 j274p47-11270156, 2026-11-27 01:56~02:07): 13단계 모두 rc=0. DriverVer 30.0.2781.0, KMD 빌드 경고 46 · 오류 0(2780과 같음), STAMPINF/INF2CAT/SIGN 0, `Package versions coherent: 30.0.2781.0`. INFVERIF_RC 1627, 내용은 2780과 같은 ERROR(1322) 넷(System32의 UMD 셋, SysWOW64의 UMD32)뿐이고 ICD(DIRID 13)는 새 오류를 내지 않았습니다. 카탈로그에 `appleagxopengl64.dll`이 들어 있습니다(4637 → 5101바이트). ICD 단계: `COMPILE_PASS 24 warnings=61`, `LINK_PASS`, `PE AA64 machine (ARM64)`, `EXPORTS_DRV 19/19`.
+  - 경고 61개 내역: clang-cl이 쓰지 않는 MSVC 인자(`/Zc:enumTypes`·`/Zc:preprocessor`) 48개, 나머지는 쓰이지 않는 typedef·변수·함수(`agx_kmt_gpuva_bridge.c` 423·525줄, Mesa `u_inlines.h` 82·113줄, `agx_wgl_icd.cpp` 550줄 등)와 다음 하나입니다. J274 풀 코드에 있으나 ARM64에서는 늘 거짓인 크기 넘침 검사라 동작에 영향이 없습니다(x86에서는 의미 있는 검사):
+    `umd_gpuva_windows.c(659,18): warning: result of comparison of constant 230584300921369395 with expression of type 'unsigned int' is always false [-Wtautological-constant-out-of-range-compare]` (`capacity > (((SIZE_T)-1) / sizeof(*device->VaAliases)) / 2u`)
+  - 05w(`nir-arm64-wgl`)는 이 실행 전에 만들어 두어 이번에는 건너뛰었습니다(구성 기록 `arm64-config-72e9656f…`, 구성 15분 + ninja 2분). 처음 구성할 때 meson 안의 MSVC 검사가 띄운 `VCTIP.EXE`가 끝날 때까지 `Start-Process -Wait`가 약 15분 기다립니다(두 번 모두 같았음, 멈춘 것이 아님).
+  - 결과물 `vm-share/media/nwoas/out/j274-full-20261127-0156-p47`. 단계 기록 `vm-share/media/nwoas/build-logs/p47-20261127-0156-p47-step*.log`, 전체 출력 `build-logs/p47-full-run.txt`.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD, 새 파일) | 18305536 | `8c087a52d6ebc9be97445a854fafe0fc862848d6f66fb979c241efb5609f1573` |
+| AppleAgxRenderAdmission.sys | 654096 | `861b78f0c48f8ad677bb38b582eb579b42f5dec2f870a89847c115635911815e` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `6edfe696ec44801f7085d85a23e048b1191492d605dce043bef3a2192d3ae2b4` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13524480 | `e43c984646e3c914baeb633706a7d434d4ccedbc4426f423cfacf0f3a2907769` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14093824 | `7b9f0a4c5a7cd985006fdfd040c7c0fae9e3eaaa67c889f07273bb6a1a95c80d` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13740032 | `3c70eabbd6299b4bbd9c89b74f74d9ad55db870665a21b9fbfe014a9e0927b37` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `289d0b45775972bba9a3a33bff6a1cb4e38cfce816bba8bbcb1f366357fd6e1f` |
+| appleagxrenderadmission.cat | 5101 | `55344c1ab4d4ff9763b3ff142ae96d3a573f83cf9f92d25f694696365b0bc976` |
+
+`dumpbin /headers /dependents /exports AppleAgxOpenGL64.dll` 요약(원문을 줄여 옮긴 것, 전문은 결과물 `logs/dumpbin-AppleAgxOpenGL64.dll.txt`):
+
+```
+File Type: DLL
+            AA64 machine (ARM64)
+            2022 characteristics  (Executable, large address aware)
+               2 subsystem (Windows GUI)
+  dependencies: KERNEL32 USER32 GDI32 ADVAPI32 api-ms-win-core-synch-l1-2-0 MSVCP140 VCRUNTIME140 api-ms-win-crt-*
+  exports: 51 functions, 51 names
+    DrvCopyContext = AgxWglDrvCopyContext          DrvCreateContext = AgxWglDrvCreateContext
+    DrvCreateLayerContext = AgxWglDrvCreateLayerContext   DrvDeleteContext = AgxWglDrvDeleteContext
+    DrvDescribeLayerPlane  DrvDescribePixelFormat  DrvGetLayerPaletteEntries  DrvGetProcAddress
+    DrvPresentBuffers = AgxWglDrvPresentBuffers   DrvRealizeLayerPalette
+    DrvReleaseContext = AgxWglDrvReleaseContext   DrvSetCallbackProcs
+    DrvSetContext = AgxWglDrvSetContext           DrvSetLayerPaletteEntries  DrvSetPixelFormat
+    DrvShareLists = AgxWglDrvShareLists           DrvSwapBuffers = AgxWglDrvSwapBuffers
+    DrvSwapLayerBuffers = AgxWglDrvSwapLayerBuffers   DrvValidateVersion
+    _mesa_glapi_get_dispatch  _mesa_glapi_get_proc_address  st_context_flush  st_context_teximage
+    st_screen_destroy  stw_* 27개 (agx_wgl_icd.def 그대로)
+```
+
+시험 프로그램(`nwoas-tests/p47-gl-smoke`, VM에서 빌드, `MACHINE=0xaa64`)을 VM에서 실행한 결과입니다. VM에 있는 것은 Parallels의 OpenGL이고 우리 ICD가 아닙니다. 프로그램 자체가 도는지만 본 것입니다:
+
+```
+NWGL stage=core-context version="4.3 - Build 27.1.0" glsl="4.30" GL_MAJOR=4 GL_MINOR=3 profile_mask=0x1
+NWGL stage=readpixels centre=0,255,0,255 corner=0,0,255,255 gl_error=0x0
+NWGL vendor="Parallels and Apple" renderer="Parallels using Metal (Apple M1 Max)" version="4.3 - Build 27.1.0" glsl="4.30" core43=1 centre=0,255,0,255 corner=0,0,255,255 gl_error=0x0 result=PASS
+```
+
+- `prlctl exec`의 기본 세션(SYSTEM, 세션 0)에서는 `ChoosePixelFormat` 안(ntdll)에서 접근 위반이 나 `result=FAIL`(stage=exception during=pixelformat)로 끝났습니다. 로그인한 사용자 세션(`prlctl exec --current-user`)에서는 위처럼 돕니다. `build.ps1` 머리 주석에 실행 방법을 적었습니다.
+- 이 VM의 다른 ARM64 빌드에 주는 영향: 08w는 실행마다 `nir-arm64-wgl`에 고정된 `asahi-arm64-*` 증거 폴더를 새로 남깁니다. 옛 `08b-runtime.ps1`(build-p45.sh 등)은 가장 새 `asahi-arm64-*`를 고르므로 이제 그 폴더를 잡고, 클로저가 "No pinned library hash"로 멈춥니다(`build-asahi-runtime-closure.py`의 라이브러리 해시 찾기를 읽고 판단, 실행해 보지는 않음). 이 VM에서 앞으로 ARM64 D3D UMD를 빌드할 때는(P46 포함) `agx-build-p47/08b-runtime-p47.ps1`을 쓰십시오.
+- 시험 프로그램 실행 파일은 VM의 `C:\agx\p47-gl-smoke\nwgl_smoke.exe`(출력 `nwgl_smoke.txt`), 맥 쪽 기록은 `vm-share/media/nwoas/build-logs/p47-gl-smoke-run.txt`입니다.
+- 맥미니 실기에서 볼 것(지휘 세션 몫): 설치 뒤 `nwgl_smoke.exe`를 사용자 세션에서 실행해 `renderer`가 AGX(Mesa asahi)인지와 `result=`, 그리고 `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-…}\<번호>\OpenGLDriverName`이 드라이버 저장소의 파일을 가리키는지.

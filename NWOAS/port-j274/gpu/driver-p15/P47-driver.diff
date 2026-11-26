@@ -1,0 +1,198 @@
+--- a/drivers/apple-agx/mesa/scripts/configure-arm64-nir.ps1
++++ drivers/apple-agx/mesa/scripts/configure-arm64-nir.ps1
+@@ -1,6 +1,10 @@
+ # EXP1298: select a named ARM64 Mesa build with -NDebug to remove UCRT
+ # assertion records while retaining debugoptimized /O2 and debug information.
+-param([string]$Name='nir-arm64',[switch]$NDebug)
++# NWOAS-J274 P47: -Platforms (default '[]', the D3D UMD closure options, unchanged) so a second ARM64
++# build with -Platforms windows provides the WGL frontend libraries the ARM64 OpenGL ICD links.
++# -CppForceInclude (default none): a second C++ /FI header, after the uatomic one (P47: arm64_glsl_float16_compat.h);
++# the two then go as a Meson array literal with forward slashes (backslashes are escapes there).
++param([string]$Name='nir-arm64',[switch]$NDebug,[string]$Platforms='[]',[string]$CppForceInclude='')
+ $builderRoot = if ($env:APPLE_AGX_BUILDER_ROOT) { $env:APPLE_AGX_BUILDER_ROOT } else { 'C:\Users\pauls\APB12E~1\active' }  # builder root: APPLE AGX\active (8.3 alias, no space)
+ $ErrorActionPreference='Stop'
+ $root="$builderRoot\AD04-fullcompiler-001"
+@@ -15,11 +19,11 @@
+ New-Item -ItemType Directory $out | Out-Null
+ $args=@('setup',"$root\$Name","$builderRoot\AD04-d3d10-frontend-build\mesa",
+  '--cross-file',"$root\compiler-arm64.ini",'--buildtype=debugoptimized','--wrap-mode=nofallback',
+- '-Dplatforms=[]','-Dgallium-drivers=softpipe','-Dvulkan-drivers=[]','-Dopengl=true',
++ "-Dplatforms=$Platforms",'-Dgallium-drivers=softpipe','-Dvulkan-drivers=[]','-Dopengl=true',
+  '-Dgles1=disabled','-Dgles2=disabled','-Dglx=disabled','-Degl=disabled',
+  '-Dgbm=disabled','-Dllvm=disabled','-Dshared-glapi=disabled','-Dxmlconfig=disabled',
+  '-Dexpat=disabled','-Dzlib=disabled','-Dzstd=disabled','-Dbuild-tests=false',
+- "-Dc_args=/FI$root\uatomic_clang_compat.h","-Dcpp_args=/FI$root\uatomic_clang_compat.h")
++ "-Dc_args=/FI$root\uatomic_clang_compat.h",$(if($CppForceInclude){("-Dcpp_args=['/FI$root\uatomic_clang_compat.h','/FI$CppForceInclude']").Replace('\','/')}else{"-Dcpp_args=/FI$root\uatomic_clang_compat.h"}))
+ if($NDebug){ $args += '-Db_ndebug=true' }
+ $p=Start-Process "$root\venv\Scripts\meson.exe" -ArgumentList $args -Wait -PassThru -NoNewWindow -RedirectStandardOutput "$out\stdout.log" -RedirectStandardError "$out\stderr.log"
+ @{exit=$p.ExitCode;arguments=$args;scope='ARM64 compile/link only; executable wrapper absent'}|ConvertTo-Json|Set-Content "$out\result.json"
+--- /dev/null
++++ drivers/apple-agx/mesa/windows-overlay/arm64_glsl_float16_compat.h
+@@ -0,0 +1,17 @@
++/* NWOAS-J274 PATCH P47: C++ force-include for the ARM64 Mesa build with the WGL/GL stack (nir-arm64-wgl,
++ * configure-arm64-nir.ps1 -CppForceInclude). Only that build uses it; nir-arm64 (D3D UMD) does not.
++ *
++ * On ARM64 the UCRT's <wchar.h> includes <arm_neon.h> under clang, whose arm_vector_types.h declares a
++ * global `typedef __fp16 float16_t;`. The pinned Mesa glsl/ir.h declares a global
++ * `using float16_t = mesa::float16_t;`, so a C++ unit that includes both (lower_precision.cpp: ir.h then
++ * <vector>) fails: "type alias redefinition with different types ('__fp16' vs 'mesa::float16_t')".
++ * x86/x64 never include <arm_neon.h>, which is why the x86 ICD build did not meet it.
++ *
++ * Fix without touching the pinned Mesa source: include <arm_neon.h> first (its include guard keeps later
++ * includes empty), then spell Mesa's C++ half type under another name in every later token of the unit.
++ * Mesa's own uses stay consistent (mesa::float16_t -> mesa::mesa_float16_t in every C++ unit of the
++ * build); nothing in the build uses the NEON scalar float16_t by name after this point. */
++#if defined(__cplusplus) && (defined(_M_ARM64) || defined(__aarch64__))
++#include <arm_neon.h>
++#define float16_t mesa_float16_t
++#endif
+--- a/drivers/apple-agx/render-admission/AppleAgxRenderAdmission.arm64xwow.inf
++++ drivers/apple-agx/render-admission/AppleAgxRenderAdmission.arm64xwow.inf
+@@ -3,6 +3,9 @@
+ ; %systemroot%\SysWOW64 and named by UserModeDriverNameWow, as the upstream INF (EXP1222/EXP1223:
+ ; the 32-bit runtime did not load a driver-store path). The KMD then reports SupportsOnly64Bit=0
+ ; (lifecycle.c EXP1225 reads UserModeDriverNameWow). Still no OpenGL ICD.
++; NWOAS-J274 PATCH P47 (2781): the ARM64 OpenGL ICD AppleAgxOpenGL64.dll (windows/icd/build-icd-arm64.ps1)
++; is now in the package, copied to the driver store (DIRID 13) where OpenGLDriverName already points.
++; No 32-bit OpenGLDriverNameWow yet (x86/x64 ICDs are a later step).
+ ; P37 header follows.
+ ; NWOAS-J274 PATCH P37: ARM64 + x64 variant of the P9 ARM64-only INF (2773).
+ ; Same device, KMD, registry values and UserModeDriverName as P9; the file the
+@@ -30,6 +33,8 @@
+ Admission.UmdCopyFiles=11
+ ; P42: WOW64 UMD (EXP1223: SysWOW64 and a file name)
+ Admission.WowUmdCopyFiles=10,SysWOW64
++; P47: ARM64 OpenGL ICD in the driver store, the %13% path OpenGLDriverName names
++Admission.IcdCopyFiles=13
+ 
+ [Manufacturer]
+ %ManufacturerName%=Models,NTarm64.10.0...22000
+@@ -38,7 +43,7 @@
+ %DeviceName%=Admission_Install,ACPI\APPL0002
+ 
+ [Admission_Install]
+-CopyFiles=Admission.KmdCopyFiles,Admission.UmdCopyFiles,Admission.WowUmdCopyFiles
++CopyFiles=Admission.KmdCopyFiles,Admission.UmdCopyFiles,Admission.WowUmdCopyFiles,Admission.IcdCopyFiles
+ AddReg=Admission.SoftwareSettings
+ FeatureScore=F9
+ 
+@@ -63,6 +68,9 @@
+ [Admission.WowUmdCopyFiles]
+ AppleAgxRenderAdmissionUmd32.dll,,,0x4000
+ 
++[Admission.IcdCopyFiles]
++AppleAgxOpenGL64.dll
++
+ [Admission.SoftwareSettings]
+ ; The four names are the D3D9, D3D10, D3D11 and D3D12 UMDs. The UMD has no
+ ; D3D9 DDI (no OpenAdapter export), and d3d9.dll then failed every device
+@@ -80,8 +88,9 @@
+ ; serialized CPU and GPU every frame (EXP1192/1193).
+ ; EXP1160: dxgkrnl reads OpenGLVersion/Flags and their Wow values only when
+ ; the native OpenGLDriverName exists, and opengl32.dll declines an ICD
+-; reported as version 0. No ARM64 ICD is built yet: native callers fail to
+-; load the named file and keep Microsoft's GDI Generic implementation.
++; reported as version 0. P47: the package now carries the ARM64 ICD this name
++; points at (Admission.IcdCopyFiles, DIRID 13); before P47 native callers failed
++; to load the named file and kept Microsoft's GDI Generic implementation.
+ HKR,,OpenGLDriverName,%REG_SZ%,%13%\AppleAgxOpenGL64.dll
+ HKR,,OpenGLVersion,%REG_DWORD%,1
+ HKR,,OpenGLFlags,%REG_DWORD%,3
+@@ -101,6 +110,7 @@
+ AppleAgxRenderAdmissionUmdArm64.dll=1
+ AppleAgxRenderAdmissionUmdX64.dll=1
+ AppleAgxRenderAdmissionUmd32.dll=1
++AppleAgxOpenGL64.dll=1
+ 
+ [Strings]
+ ProviderName="Windows on Apple Silicon Project"
+--- /dev/null
++++ drivers/apple-agx/windows/icd/build-icd-arm64.ps1
+@@ -0,0 +1,87 @@
++# NWOAS-J274 PATCH P47: the ARM64 counterpart of build-icd-x86.ps1. Links the native (ARM64) AGX OpenGL
++# ICD from the ARM64 Mesa build configured with platforms=windows (nir-arm64-wgl: libwgl, libmesa, libglsl,
++# glapi), the ARM64 Asahi runtime closure built on that same Mesa build (build-asahi-runtime-closure.py
++# --architecture arm64 --mesa-build nir-arm64-wgl), the umd_* device/screen code, the GPUVA D3DKMT bridge and
++# the AGX WGL target. Compiler flags and include directories are the closure's (its result.json), so one ABI
++# and one copy of NIR/util result; the NIR/util/vtn/dxil-spirv archives are the ones the closure names.
++# Same units and exports (agx_wgl_icd.def) as the x86 ICD; differences: /machine:arm64, ARM64 libraries,
++# no libmesa_sse41/clflush archives (x86 only), APPLE_AGX_BOARD_J274=1 as the J274 D3D UMD (-Board J274).
++# The GL archive list is the libgallium_wgl.dll link rule of nir-arm64-wgl's build.ninja minus libsoftpipe and
++# libwsgdi (the Asahi closure takes their place) and minus the archives the closure already names.
++param(
++  [Parameter(Mandatory = $true)][string]$Repository,
++  [Parameter(Mandatory = $true)][string]$Closure,
++  [Parameter(Mandatory = $true)][string]$Out,
++  [string]$MesaBuild = '',
++  [string]$DllName = 'AppleAgxOpenGL64.dll'
++)
++$builderRoot = if ($env:APPLE_AGX_BUILDER_ROOT) { $env:APPLE_AGX_BUILDER_ROOT } else { 'C:\Users\pauls\APB12E~1\active' }
++if (!$MesaBuild) { $MesaBuild = "$builderRoot\AD04-fullcompiler-001\nir-arm64-wgl" }
++$ErrorActionPreference = 'Stop'
++$mesa = "$builderRoot\AD04-d3d10-frontend-build\mesa"
++$build = $MesaBuild
++$tool = 'C:\VS2022Community\VC\Tools\MSVC\14.44.35207'
++$kit = 'C:\Program Files (x86)\Windows Kits\10'
++$clang = "$builderRoot\AD04-asahi-windows-compiler\llvm20\bin"
++$env:PATH = "$clang;$tool\bin\HostX64\x64;" + $env:PATH
++$env:INCLUDE = "$tool\include;$kit\Include\10.0.26100.0\ucrt;$kit\Include\10.0.26100.0\shared;$kit\Include\10.0.26100.0\um"
++$env:LIB = "$tool\lib\arm64;$kit\Lib\10.0.26100.0\ucrt\arm64;$kit\Lib\10.0.26100.0\um\arm64"
++New-Item -ItemType Directory -Force $Out | Out-Null
++$result = Get-Content (Join-Path $Closure 'result.json') -Raw | ConvertFrom-Json
++if ($result.exit -ne 0 -or $result.architecture -ne 'arm64') { throw 'closure is not a passing arm64 build' }
++$closureLibs = @($result.libraries | ForEach-Object { $_.path })
++if (!@($closureLibs | Where-Object { $_ -like "$build\*" }).Count) { throw "closure was not built on $build" }
++$icdDefs = @('/DAPPLE_AGX_UMD_NATIVE_FRONTEND=1', '/DADMISSION_UMD_PIPE_FACTORY_TEST=1', '/DAPPLE_AGX_BOARD_J274=1')
++$cflags = @($result.compiler.c_flags) + $icdDefs
++$cppflags = @($result.compiler.cpp_flags) + $icdDefs
++$agx = Join-Path $Repository 'drivers\apple-agx'
++$includes = @($result.compiler.includes) + @(
++  "$mesa\src\mesa", "$build\src\mesa", "$mesa\src\gallium\frontends\wgl",
++  "$agx\render-admission\umd\src", "$agx\render-admission\umd\include",
++  "$agx\render-admission\include", "$agx\shared\include", "$agx\mesa\winsys",
++  "$agx\windows\icd") | ForEach-Object { "/I$_" }
++$cpp = @('render-admission\umd\src\umd_runtime_device.c', 'render-admission\umd\src\umd_win32_screen.c',
++  'render-admission\umd\src\umd_draw_composer.c', 'render-admission\umd\src\umd_asahi_batch_adapter.c',
++  'render-admission\umd\src\umd_asahi_owner.c', 'render-admission\umd\src\umd_gpuva_windows.c',
++  'windows\icd\agx_kmt_gpuva_bridge.c', 'windows\icd\agx_wgl_icd.cpp')
++$c = @('render-admission\umd\src\umd_resource_lifetime.c', 'render-admission\umd\src\direct_flip_contract.c',
++  'render-admission\src\render_win32_transport.c', 'render-admission\src\render_allocation.c',
++  'shared\src\apple_agx_win32_abi.c', 'mesa\winsys\agx_win32_transport.c',
++  'mesa\winsys\agx_win32_screen.c', 'mesa\winsys\agx_win32_native_bo.c',
++  'mesa\winsys\agx_win32_construction_address.c', 'mesa\winsys\agx_win32_native_device.c',
++  'mesa\winsys\agx_win32_reloc_capture.c', 'windows\icd\agx_wgl_glthread.c',
++  'windows\icd\agx_wgl_glthread_mesa.c', 'windows\icd\agx_wgl_draw_merge.c',
++  'windows\icd\agx_wgl_draw_hook.c', 'windows\icd\agx_wgl_framebuffer.c')
++$objects = @()
++# Windows PowerShell turns native stderr (clang warnings) into terminating
++# errors under 'Stop'; native failures are judged by exit codes below.
++$ErrorActionPreference = 'Continue'
++$warnings = 0
++foreach ($unit in @($cpp | ForEach-Object { @{ Path = $_; Cpp = $true } }) + @($c | ForEach-Object { @{ Path = $_; Cpp = $false } })) {
++  $src = Join-Path $agx $unit.Path
++  $obj = Join-Path $Out (([IO.Path]::GetFileNameWithoutExtension($src)) + '.obj')
++  $flags = if ($unit.Cpp) { $cppflags + '/TP' } else { $cflags + '/TC' }
++  & "$clang\clang-cl.exe" @flags @includes /c $src "/Fo$obj" *> "$obj.log"
++  if ($LASTEXITCODE) { Get-Content "$obj.log" | Select-String 'error' | Select -First 12 | ForEach-Object { $_.Line.Substring(0, [Math]::Min(400, $_.Line.Length)) }; throw "compile failed: $($unit.Path)" }
++  $warnings += @(Select-String -Path "$obj.log" -Pattern 'warning:').Count
++  $objects += $obj
++}
++'COMPILE_PASS ' + $objects.Count + ' warnings=' + $warnings
++$glLibs = @('src\gallium\auxiliary\libgallium.a', 'src\compiler\glsl\libglsl.a', 'src\compiler\glsl\glcpp\libglcpp.a',
++  'src\mesa\libmesa.a', 'src\mesa\glapi\glapi\libglapi_bridge.a', 'src\mesa\glapi\shared-glapi\libglapi.a',
++  'src\gallium\auxiliary\libgalliumvl_stub.a', 'src\gallium\frontends\wgl\libwgl.a',
++  'src\util\libxmlconfig.a', 'src\util\libmesa_util_simd.a') | ForEach-Object { Join-Path $build $_ }
++foreach ($l in $glLibs + $closureLibs) { if (!(Test-Path $l)) { throw "missing library $l" } }
++$dll = Join-Path $Out $DllName
++$base = [IO.Path]::GetFileNameWithoutExtension($DllName)
++$link = @('/nologo', '/DLL', '/machine:arm64', '/DEBUG', "/PDB:$Out\$base.pdb",
++  "/DEF:$agx\windows\icd\agx_wgl_icd.def", "/IMPLIB:$Out\$base.lib",
++  "/WHOLEARCHIVE:$build\src\gallium\frontends\wgl\libwgl.a", "/OUT:$dll") + $objects +
++  @((Join-Path $Closure 'native_runtime.lib')) + $glLibs + $closureLibs +
++  @('ws2_32.lib', 'synchronization.lib', 'kernel32.lib', 'user32.lib', 'gdi32.lib', 'advapi32.lib',
++    'shell32.lib', 'ole32.lib', 'oleaut32.lib', 'uuid.lib')
++& "$clang\lld-link.exe" @link *> "$Out\link.log"
++$code = $LASTEXITCODE
++Get-Content "$Out\link.log" | Select-String 'undefined symbol|duplicate symbol|error' | Select -First 40 | ForEach-Object { $_.Line.Substring(0, [Math]::Min(260, $_.Line.Length)) }
++if ($code) { throw "link failed $code" }
++'LINK_PASS ' + (Get-FileHash $dll).Hash

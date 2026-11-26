@@ -1,0 +1,14 @@
+out/
+*.sys
+*.dll
+*.cat
+*.exe
+*.pdb
+*.lib
+*.obj
+*.o
+*.bin
+*.zip
+*.log
+.DS_Store
+__pycache__/

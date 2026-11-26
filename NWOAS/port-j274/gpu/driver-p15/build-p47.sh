@@ -1,0 +1,42 @@
+#!/bin/bash
+# P47 (2781): P45 (2780) sources + the ARM64 OpenGL ICD (AppleAgxOpenGL64.dll) in the package. Same steps as
+# build-p45.sh plus 05w (ARM64 Mesa with platforms=windows, nir-arm64-wgl, once per builder), 08w (ARM64 closure on
+# that build, for the ICD only), 13 (ICD link, windows/icd/build-icd-arm64.ps1) and 12w (package with the ICD, INF
+# Admission.IcdCopyFiles) instead of 12y. The D3D UMD closure stays on nir-arm64 (08b-runtime-p47 picks the
+# nir-arm64 compiler evidence explicitly, because 08w adds asahi-arm64-* evidence of another build).
+# Paths: the share now opens as \\Mac\Home\Desktop\DEV\NWOAS\vm-share\media\nwoas (= ~/Desktop/DEV/NWOAS/vm-share/
+# media/nwoas here); the scripts of this build are agx-build-p47/ (copied to agx-build/scripts-p47 on the share,
+# the existing agx-build/scripts files are not overwritten). Unchanged steps run from agx-build/scripts.
+# PACKAGE_BUILD (default 2781) sets the version; RUN (default j274p47-<time>) names the closures (must be new).
+# Uses the Parallels "Windows 11" VM; one step at a time, each with a time limit (perl alarm).
+set -u
+cd /Users/angigyeom/Desktop/DEV/NWOAS
+PB=${PACKAGE_BUILD:-2781}
+MS=/Users/angigyeom/Desktop/DEV/NWOAS/vm-share/media/nwoas
+rsync -a --delete --exclude out/ --exclude .git --exclude .baton port-j274/gpu/driver-p15/ $MS/gpu-driver/ || { echo "STOP rsync"; exit 1; }
+mkdir -p $MS/agx-build/scripts-p47 $MS/build-logs || { echo "STOP mkdir"; exit 1; }
+cp port-j274/gpu/driver-p15/agx-build-p47/* $MS/agx-build/scripts-p47/ || { echo "STOP copy scripts"; exit 1; }
+STAMP=$(date +%Y%m%d-%H%M)-p47
+RUN=${RUN:-j274p47-$(date +%m%d%H%M)}
+echo "stamp=$STAMP run=$RUN build=$PB"
+SH='\\Mac\Home\Desktop\DEV\NWOAS\vm-share\media\nwoas\agx-build'
+SC="$SH\\scripts-p47"; SO="$SH\\scripts"
+PS=(powershell -NoProfile -ExecutionPolicy Bypass -File)
+n=0
+run() { local limit=$1; shift; n=$((n+1)); local LOG=$MS/build-logs/p47-$STAMP-step$n.log; echo "== $(date +%T) step$n $*";
+  perl -e 'alarm shift; exec @ARGV' $limit prlctl exec "Windows 11" "$@" > $LOG 2>&1; rc=$?; echo "rc=$rc"; tail -8 $LOG | cut -c1-300;
+  [ $rc = 0 ] || { echo "STOP at $* (a time-out stops only prlctl; check the VM with tasklist before another build)"; tail -30 $LOG | cut -c1-300; exit 1; }; }
+run 1800 "${PS[@]}" "$SC\\03-sources-p47.ps1"
+run 1800 cmd /c "$SC\\07-manifest-p47.cmd"
+run 3600 "${PS[@]}" "$SC\\05y-nir-x86-p47.ps1"
+run 5400 "${PS[@]}" "$SC\\05w-nir-arm64-wgl.ps1"
+run 3600 "${PS[@]}" "$SC\\08b-runtime-p47.ps1" -Run $RUN
+run 3600 "${PS[@]}" "$SO\\08x-runtime-x64.ps1" -Run $RUN
+run 3600 "${PS[@]}" "$SO\\08y-runtime-x86.ps1" -Run $RUN
+run 3600 "${PS[@]}" "$SC\\08w-runtime-arm64-wgl.ps1" -Run $RUN
+run 3600 "${PS[@]}" "$SO\\09-driver.ps1" -Run $RUN -PackageBuild $PB -Stamp $STAMP
+run 3600 "${PS[@]}" "$SO\\11-x64-umd.ps1" -Run $RUN -PackageBuild $PB -Stamp $STAMP
+run 3600 "${PS[@]}" "$SO\\11y-x86-umd.ps1" -Run $RUN -PackageBuild $PB -Stamp $STAMP
+run 1800 "${PS[@]}" "$SC\\13-icd-arm64.ps1" -Run $RUN -Stamp $STAMP
+run 1800 "${PS[@]}" "$SC\\12w-package-p47.ps1" -Run $RUN -Stamp $STAMP
+echo "BUILD DONE stamp=$STAMP run=$RUN"; ls -la $MS/out/j274-full-$STAMP/package/

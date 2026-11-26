@@ -1,0 +1,4 @@
+@echo off
+echo APPS B12 read: Blender output of B11 - messages, exception line, frames inside our ICD or blender on the crashing thread
+powershell -NoProfile -Command "$o=Get-Content C:\NWOAS\apps\b3-out.txt; 'lines='+$o.Count; $o | ?{ $_ -match 'ERROR|WARN|NWBL|Exception|EXCEPTION|Error|rror ' } | group | sort Count -desc | select -First 14 | %%{ 'M '+$_.Count+' '+$_.Name }; $i=0; foreach($x in $o){ if($x -match 'AppleAgxOpenGL64|Exception Record|ExceptionCode|Exception Address|Exception Module|Loaded Modules'){ $a=[Math]::Max(0,$i-3); $o[$a..([Math]::Min($o.Count-1,$i+22))] | %%{ 'X '+$_ }; break }; $i++ }; $o | ?{ $_ -match 'AppleAgxOpenGL64' } | select -First 25 | %%{ 'A '+$_ }; dir C:\Users\angigyeom\AppData\Local\Temp\*.crash.txt -EA 0 | sort LastWriteTime | select -Last 1 | %%{ 'CRASHFILE '+$_.FullName; Get-Content $_.FullName | select -First 40 | %%{ 'C '+$_ } }"
+echo APPS B12 DONE
