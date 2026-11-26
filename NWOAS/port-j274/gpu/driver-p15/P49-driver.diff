@@ -1,0 +1,506 @@
+diff --git a/drivers/apple-agx/mesa/d3d11/agx_d3d11_ddi.cpp b/drivers/apple-agx/mesa/d3d11/agx_d3d11_ddi.cpp
+index cf2a39c..1f737ff 100644
+--- a/drivers/apple-agx/mesa/d3d11/agx_d3d11_ddi.cpp
++++ b/drivers/apple-agx/mesa/d3d11/agx_d3d11_ddi.cpp
+@@ -49,6 +49,7 @@ extern "C" VOID AgxD3d10WindowsDiagnostic(PCSTR Stage, HRESULT Status,
+                                           const UINT *Values, UINT Count);
+ extern "C" BOOL AgxD3d10WindowsDiagnosticSwitch(const char *Name);
+ extern "C" BOOL AgxD3d10WindowsPixelCenter(VOID); /* P45 */
++extern "C" BOOL AgxD3d10WindowsDispatchBarrier(VOID); /* P49 */
+ extern "C" VOID AgxD3d10WindowsShaderRecord(UINT Type, UINT Ir, const UINT *Code, BOOL Ok,
+                                             UINT ErrorOpcode, UINT ErrorOffset); /* P25 */
+ 
+@@ -1039,7 +1040,15 @@ CsSetShader11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader)
+ }
+ 
+ /* D3D11 orders a Dispatch's unordered-access writes before every later
+- * command (no API barrier exists): the barrier ends the compute batch. */
++ * command (no API barrier exists). 2781: memory_barrier ended the compute
++ * batch after every launch, one submission per Dispatch (GravityMark D3D11:
++ * "Flushing due to: Memory barrier", about 100 a frame).
++ * NWOAS-J274 PATCH P49 (agx_d3d10_wait_policy.h, switch
++ * D3d11DispatchKeepBatch): no barrier, as the D3D12 owner since EXP1850.
++ * Asahi orders the launches of one compute batch by the full CDM barrier
++ * after every launch (agx_launch_internal), tracks every UAV write as a
++ * write (images, shader buffers) and flushes the writer batch before any
++ * other batch or CPU map uses the resource. */
+ static void APIENTRY
+ Dispatch11(D3D10DDI_HDEVICE hDevice, UINT x, UINT y, UINT z)
+ {
+@@ -1059,7 +1068,8 @@ Dispatch11(D3D10DDI_HDEVICE hDevice, UINT x, UINT y, UINT z)
+    info.grid[1] = y;
+    info.grid[2] = z;
+    device->pipe->launch_grid(device->pipe, &info);
+-   device->pipe->memory_barrier(device->pipe, PIPE_BARRIER_ALL);
++   if (AgxD3d10WindowsDispatchBarrier()) /* P49: off by default */
++      device->pipe->memory_barrier(device->pipe, PIPE_BARRIER_ALL);
+ }
+ 
+ /* D3D-H5: indirect arguments: a DRAWINDIRECT_ARGS buffer, a 4-byte aligned
+@@ -1408,7 +1418,8 @@ DispatchIndirect11(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hArgs, UINT offs
+    info.indirect = args->resource;
+    info.indirect_offset = offset;
+    device->pipe->launch_grid(device->pipe, &info);
+-   device->pipe->memory_barrier(device->pipe, PIPE_BARRIER_ALL);
++   if (AgxD3d10WindowsDispatchBarrier()) /* P49: off by default */
++      device->pipe->memory_barrier(device->pipe, PIPE_BARRIER_ALL);
+ }
+ 
+ /* ------------------------------------------------------------------ */
+diff --git a/drivers/apple-agx/mesa/scripts/build-native-asahi-state.py b/drivers/apple-agx/mesa/scripts/build-native-asahi-state.py
+index fddb196..ff34a4c 100644
+--- a/drivers/apple-agx/mesa/scripts/build-native-asahi-state.py
++++ b/drivers/apple-agx/mesa/scripts/build-native-asahi-state.py
+@@ -5415,8 +5415,11 @@ AgxD3d10ResourceWithinRequiredLimits(
+       }
+       HRESULT result=AgxD3d10WindowsFlushStatus(device->windows);
+       /* The copy helper synchronizes the source writer and destination users.
+-       * Unrelated batches need not complete before this CPU copy. */
+-      if(SUCCEEDED(result) && !AgxWin32AsahiBufferCopy(
++       * Unrelated batches need not complete before this CPU copy.
++       * NWOAS-J274 PATCH P49: AgxD3d10WindowsBufferCopy copies on the GPU
++       * without a wait unless both buffers are idle (D3d11GpuBufferCopy=0:
++       * this CPU copy with both syncs, agx_d3d10_wait_policy.h). */
++      if(SUCCEEDED(result) && !AgxD3d10WindowsBufferCopy(
+            device->pipe,dst,0,src,0,src->width0)) result=E_FAIL;
+       if(FAILED(result)) SetError(hDevice,result);
+       return;
+@@ -5514,9 +5517,10 @@ AgxD3d10ResourceWithinRequiredLimits(
+           pSrcBox->bottom==1 && pSrcBox->back==1));
+       if(!valid){SetError(hDevice,E_INVALIDARG);return;}
+       HRESULT result=AgxD3d10WindowsFlushStatus(device->windows);
+-      /* AgxWin32AsahiBufferCopy owns source/destination synchronization. */
++      /* AgxWin32AsahiBufferCopy owns source/destination synchronization.
++       * P49: through AgxD3d10WindowsBufferCopy (GPU copy, no wait). */
+       UINT bytes=right-left;
+-      if(SUCCEEDED(result) && bytes && !AgxWin32AsahiBufferCopy(
++      if(SUCCEEDED(result) && bytes && !AgxD3d10WindowsBufferCopy(
+            device->pipe,dst,DstX,src,left,bytes)) result=E_FAIL;
+       if(FAILED(result)) SetError(hDevice,result);
+       return;
+diff --git a/drivers/apple-agx/mesa/winsys/agx_d3d10_windows.cpp b/drivers/apple-agx/mesa/winsys/agx_d3d10_windows.cpp
+index debf0cd..022b35a 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_d3d10_windows.cpp
++++ b/drivers/apple-agx/mesa/winsys/agx_d3d10_windows.cpp
+@@ -13,6 +13,7 @@ extern "C" {
+ }
+ #include "agx_win32_asahi_scene.h"
+ #include "agx_d3d10_windows.h"
++#include "agx_d3d10_wait_policy.h" /* P49 */
+ #include "pipe/p_context.h"
+ #include "pipe/p_state.h"
+ 
+@@ -143,13 +144,16 @@ static void AgxD3d10BatchRefusal(unsigned kind, unsigned site,
+ /* EXP1070 diagnostic: per-process count of Asahi perf_debug messages (why
+  * batches are flushed or synced). Digits fold to '#' so numeric variants
+  * share one entry. Every 512 messages, one "measure-perf-reason" line per
+- * entry that changed: {serial, new count, total, presents, text[0..23]}. */
++ * entry that changed: {serial, new count, total, presents, text[0..39]}.
++ * NWOAS-J274 PATCH P49 (receipt only): 40 characters as the D3D12 owner's
++ * receipt (EXP1914); 24 cut "Flushing due to: Windows fence" and "...
++ * Windows runtime flush" to one text (2781 GravityMark D3D11 P2). */
+ static SRWLOCK AgxD3d10PerfLock=SRWLOCK_INIT;
+-static struct { UINT Hash, Count, Reported; char Text[24]; } AgxD3d10PerfTable[48];
++static struct { UINT Hash, Count, Reported; char Text[40]; } AgxD3d10PerfTable[48];
+ static UINT AgxD3d10PerfTotal, AgxD3d10PerfSerial, AgxD3d10PerfLines;
+ static volatile LONG AgxD3d10Presents;
+ static void AgxD3d10PerfNote(const char *message) {
+-  char text[24]={0};
++  char text[40]={0};
+   UINT hash=2166136261u, index;
+   for(UINT i=0;message && message[i] && message[i]!='\n' && i<63u;++i) {
+     char c=message[i]>='0' && message[i]<='9' ? '#' : message[i];
+@@ -160,7 +164,7 @@ static void AgxD3d10PerfNote(const char *message) {
+   for(index=0;index+1u<ARRAYSIZE(AgxD3d10PerfTable);++index)
+     if(!AgxD3d10PerfTable[index].Count || AgxD3d10PerfTable[index].Hash==hash) break;
+   if(!AgxD3d10PerfTable[index].Count) {
+-    static const char other[24]="(other)";
++    static const char other[40]="(other)";
+     AgxD3d10PerfTable[index].Hash=hash;
+     memcpy(AgxD3d10PerfTable[index].Text,
+            index+1u<ARRAYSIZE(AgxD3d10PerfTable) ? text : other,sizeof(text));
+@@ -170,7 +174,7 @@ static void AgxD3d10PerfNote(const char *message) {
+     ++AgxD3d10PerfSerial;
+     for(UINT i=0;i<ARRAYSIZE(AgxD3d10PerfTable) && AgxD3d10PerfTable[i].Count;++i) {
+       if(AgxD3d10PerfTable[i].Count==AgxD3d10PerfTable[i].Reported) continue;
+-      UINT values[10]={AgxD3d10PerfSerial,
++      UINT values[14]={AgxD3d10PerfSerial,
+           AgxD3d10PerfTable[i].Count-AgxD3d10PerfTable[i].Reported,
+           AgxD3d10PerfTotal,(UINT)AgxD3d10Presents};
+       memcpy(&values[4],AgxD3d10PerfTable[i].Text,sizeof(AgxD3d10PerfTable[i].Text));
+@@ -827,6 +831,69 @@ BOOL AgxD3d10WindowsPixelCenter(VOID) {
+   return value ? TRUE : FALSE;
+ }
+ 
++/* NWOAS-J274 PATCH P49 (agx_d3d10_wait_policy.h): two D3D10/11 wait fixes,
++ * each default on, "0" restores the 2781..2783 behaviour:
++ *   APPLE_AGX_D3D11_DISPATCH_KEEP_BATCH=0|1 (this process), else
++ *     HKLM\SOFTWARE\NWOAS\AgxD3d D3d11DispatchKeepBatch (REG_DWORD);
++ *   APPLE_AGX_D3D11_GPU_BUFFER_COPY=0|1, else ... D3d11GpuBufferCopy.
++ * Read once per process (a copy or dispatch must not change rules midway).
++ * With the UMD trace on, the first read writes one measure-d3d11-p49 line
++ * {dispatch keep batch, GPU buffer copy, env length of each}. */
++static LONG AgxD3d10WindowsP49Switch(const char *env, const wchar_t *value_name, DWORD *env_length) {
++  char text[4];
++  DWORD length = GetEnvironmentVariableA(env, text, sizeof(text));
++  DWORD data = 1u, bytes = sizeof(data);
++  const int have_registry = RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\NWOAS\\AgxD3d", value_name,
++                                         RRF_RT_REG_DWORD, NULL, &data, &bytes) == ERROR_SUCCESS;
++  *env_length = length;
++  return agx_d3d10_wait_switch(length && length < sizeof(text) ? text : NULL, (unsigned)length,
++                               have_registry, (unsigned)data, 1) ? 1 : 0;
++}
++static volatile LONG AgxD3d10P49Switches = -1; /* bit 0 dispatch, bit 1 copy */
++static LONG AgxD3d10WindowsP49Switches(VOID) {
++  LONG value = InterlockedCompareExchange(&AgxD3d10P49Switches, -1, -1);
++  if (value < 0) {
++    DWORD dispatch_length = 0, copy_length = 0;
++    const LONG dispatch = AgxD3d10WindowsP49Switch("APPLE_AGX_D3D11_DISPATCH_KEEP_BATCH",
++                                                   L"D3d11DispatchKeepBatch", &dispatch_length);
++    const LONG copy = AgxD3d10WindowsP49Switch("APPLE_AGX_D3D11_GPU_BUFFER_COPY",
++                                               L"D3d11GpuBufferCopy", &copy_length);
++    const LONG next = dispatch | (copy << 1);
++    if (InterlockedCompareExchange(&AgxD3d10P49Switches, next, -1) == -1) {
++      const UINT values[4] = {(UINT)dispatch, (UINT)copy, dispatch_length, copy_length};
++      AgxD3d10WindowsDiagnostic("measure-d3d11-p49", S_OK, values, 4u);
++    }
++    value = InterlockedCompareExchange(&AgxD3d10P49Switches, -1, -1);
++  }
++  return value;
++}
++BOOL AgxD3d10WindowsDispatchBarrier(VOID) {
++  return agx_d3d10_dispatch_needs_barrier((AgxD3d10WindowsP49Switches() & 1) != 0) ? TRUE : FALSE;
++}
++BOOL AgxD3d10WindowsGpuBufferCopy(VOID) {
++  return (AgxD3d10WindowsP49Switches() & 2) ? TRUE : FALSE;
++}
++/* The buffer copy of ResourceCopy/ResourceCopyRegion (Resource.cpp): the P49
++ * copy without a CPU wait, or with the switch off the 2781 copy. Counts the
++ * paths taken; with the UMD trace on, a measure-d3d11-buffer-copy line {CPU
++ * sync, CPU idle, GPU, failures, bytes of this copy} at copies 1..8 and then
++ * at every 4096th. */
++BOOL AgxD3d10WindowsBufferCopy(struct pipe_context *Context, struct pipe_resource *Dst,
++                               UINT DstOffset, struct pipe_resource *Src, UINT SrcOffset, UINT Bytes) {
++  static volatile LONG counts[4], calls;
++  unsigned path = AGX_WIN32_BUFFER_COPY_CPU_SYNC;
++  const int ok = AgxD3d10WindowsGpuBufferCopy() ?
++      AgxWin32AsahiBufferCopyNoWait(Context, Dst, DstOffset, Src, SrcOffset, Bytes, &path) :
++      AgxWin32AsahiBufferCopy(Context, Dst, DstOffset, Src, SrcOffset, Bytes);
++  InterlockedIncrement(&counts[ok ? (path < 3u ? path : 0u) : 3u]);
++  const LONG call = InterlockedIncrement(&calls);
++  if (call <= 8 || !(call & 4095)) {
++    const UINT values[5] = {(UINT)counts[0], (UINT)counts[1], (UINT)counts[2], (UINT)counts[3], Bytes};
++    AgxD3d10WindowsDiagnostic("measure-d3d11-buffer-copy", ok ? S_OK : E_FAIL, values, 5u);
++  }
++  return ok ? TRUE : FALSE;
++}
++
+ UINT AgxD3d10WindowsMsaaProbe(VOID) {
+   static volatile LONG cached = -1;
+   LONG value = InterlockedCompareExchange(&cached, -1, -1);
+diff --git a/drivers/apple-agx/mesa/winsys/agx_d3d10_windows.h b/drivers/apple-agx/mesa/winsys/agx_d3d10_windows.h
+index c7c65ae..9c27016 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_d3d10_windows.h
++++ b/drivers/apple-agx/mesa/winsys/agx_d3d10_windows.h
+@@ -89,6 +89,13 @@ BOOL AgxD3d10WindowsDiagnosticSwitch(const char *Name);
+  * format, sample count, answer). MsaaFormat: the format answers 2x/4x
+  * levels; MsaaRenderTarget: it answers MULTISAMPLE_RENDERTARGET. */
+ BOOL AgxD3d10WindowsPixelCenter(VOID); /* P45 */
++/* P49 (agx_d3d10_wait_policy.h): Dispatch ends with memory_barrier only
++ * with D3d11DispatchKeepBatch off; the buffer copy of ResourceCopy and
++ * ResourceCopyRegion goes through AgxD3d10WindowsBufferCopy. */
++BOOL AgxD3d10WindowsDispatchBarrier(VOID);
++BOOL AgxD3d10WindowsGpuBufferCopy(VOID);
++BOOL AgxD3d10WindowsBufferCopy(struct pipe_context *Context, struct pipe_resource *Dst,
++                               UINT DstOffset, struct pipe_resource *Src, UINT SrcOffset, UINT Bytes);
+ UINT AgxD3d10WindowsMsaaProbe(VOID);
+ BOOL AgxD3d10WindowsMsaaFormat(DXGI_FORMAT Format, UINT Probe);
+ BOOL AgxD3d10WindowsMsaaRenderTarget(DXGI_FORMAT Format, UINT Probe);
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.c b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.c
+index 444c91d..53d02b0 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.c
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.c
+@@ -7,6 +7,7 @@
+ #include "agx_win32_asahi_scene.h"
+ #include "agx_win32_asahi_batch.h"
+ #include "agx_win32_asahi_bo.h"
++#include "agx_d3d10_wait_policy.h" /* P49 */
+ #ifdef APPLE_AGX_GPUVA_WINSYS
+ #include "agx_win32_sparse.h"
+ #endif
+@@ -307,6 +308,69 @@ int AgxWin32AsahiBufferCopy(struct pipe_context *ctx,
+   BITSET_SET(d->data_valid,0);
+   return 1;
+ }
++/* NWOAS-J274 PATCH P49 (agx_d3d10_wait_policy.h): the D3D10/11 buffer copy
++ * without a CPU wait. Nothing on the GPU reads or writes the destination and
++ * nothing writes the source: the CPU copy above needs no sync either (the
++ * same memcpy, no flush). Otherwise the copy is recorded on the compute
++ * batch as Asahi's own buffer copy (agx_resource_copy_region, PIPE_BUFFER:
++ * agx_batch_reads(src), agx_batch_writes_range(dst), libagx_copy_uint4 and
++ * libagx_copy_uchar), which the D3D12 owner (AgxD3d12OwnerCopy) and
++ * CopyStructureCount11 already use: a later GPU use flushes it as the
++ * destination's writer, a later CPU map syncs it (agx_prepare_for_map), a
++ * later CPU write of the source (DISCARD map, UpdateSubresource) renames or
++ * syncs the source as a resource the compute batch reads. path_out (may be
++ * NULL) gets the agx_win32_buffer_copy_path taken. */
++int AgxWin32AsahiBufferCopyNoWait(struct pipe_context *ctx,
++    struct pipe_resource *dst,APPLE_AGX_U64 dst_offset,
++    struct pipe_resource *src,APPLE_AGX_U64 src_offset,APPLE_AGX_U64 bytes,
++    unsigned *path_out) {
++  if(path_out) *path_out=AGX_WIN32_BUFFER_COPY_CPU_SYNC;
++  if(!ctx || !dst || !src || dst==src || !bytes ||
++     dst->screen!=ctx->screen || src->screen!=ctx->screen ||
++     dst->target!=PIPE_BUFFER || src->target!=PIPE_BUFFER ||
++     dst_offset>dst->width0 || bytes>dst->width0-dst_offset ||
++     src_offset>src->width0 || bytes>src->width0-src_offset) return 0;
++  struct agx_context *native=agx_context(ctx);
++  struct agx_resource *d=agx_resource(dst),*s=agx_resource(src);
++  if(!d->bo || !s->bo || native->any_faults) return 0;
++  struct agx_batch *writer=agx_writer_get(native,s->bo->handle);
++  const int src_writer=writer &&
++      (agx_batch_is_active(writer) || agx_batch_is_submitted(writer));
++  const int dst_users=agx_any_batch_uses_resource(native,d);
++  const unsigned path=agx_win32_buffer_copy_choose(1,src_writer,dst_users,
++      agx_win32_buffer_copy_fits_box(dst_offset,src_offset,bytes));
++  if(path_out) *path_out=path;
++  if(path==AGX_WIN32_BUFFER_COPY_CPU_SYNC)
++    return AgxWin32AsahiBufferCopy(ctx,dst,dst_offset,src,src_offset,bytes);
++  if(path==AGX_WIN32_BUFFER_COPY_CPU_IDLE) {
++    unsigned char *dm=(unsigned char *)agx_bo_map(d->bo);
++    unsigned char *sm=(unsigned char *)agx_bo_map(s->bo);
++    if(dm && sm) {
++      memcpy(dm+dst_offset,sm+src_offset,(size_t)bytes);
++      util_range_add(dst,&d->valid_buffer_range,(unsigned)dst_offset,
++                     (unsigned)(dst_offset+bytes));
++      BITSET_SET(d->data_valid,0);
++      return 1;
++    }
++    /* A BO without a CPU mapping (the 2781 copy failed here too): copy it
++     * on the GPU when pipe_box can carry the range. */
++    if(!agx_win32_buffer_copy_fits_box(dst_offset,src_offset,bytes)) return 0;
++    if(path_out) *path_out=AGX_WIN32_BUFFER_COPY_GPU;
++  }
++  struct pipe_box box;
++  memset(&box,0,sizeof(box));
++  box.x=(int)src_offset; box.width=(int)bytes; box.height=1; box.depth=1;
++  ctx->resource_copy_region(ctx,dst,0,(unsigned)dst_offset,0,0,src,0,&box);
++  if(native->any_faults) return 0;
++  /* A staging destination is read back by the CPU next. ResourceIsStagingBusy
++   * (AgxWin32AsahiResourceBusy) does not flush an active batch, so a copy
++   * left in the open compute batch would stay "busy" for an application that
++   * polls Map(DO_NOT_WAIT) without a Flush. Submit its writer now, without
++   * a wait (2781: the CPU copy had finished; texture copies flush after). */
++  if(dst->usage==PIPE_USAGE_STAGING)
++    agx_flush_writer(native,d,"Windows staging buffer copy");
++  return native->any_faults ? 0 : 1;
++}
+ /* D3D12 C4b: the GPU virtual address of a buffer resource (Asahi's own
+  * mapping, agx_map_gpu), which D3D12 reports as the resource's address and
+  * records in copies; 0 for anything but a buffer with storage. */
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.h b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.h
+index 5204dde..46f95bb 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.h
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_scene.h
+@@ -103,6 +103,10 @@ int AgxWin32AsahiContextRetire(struct pipe_context *, APPLE_AGX_U32 TimeoutMs);
+ int AgxWin32AsahiResourceBusy(struct pipe_context *, struct pipe_resource *);
+ int AgxWin32AsahiBufferCopy(struct pipe_context *, struct pipe_resource *,
+     APPLE_AGX_U64, struct pipe_resource *, APPLE_AGX_U64, APPLE_AGX_U64);
++/* P49: the same copy without a CPU wait (GPU copy unless both are idle);
++ * the last argument (may be NULL) receives agx_win32_buffer_copy_path. */
++int AgxWin32AsahiBufferCopyNoWait(struct pipe_context *, struct pipe_resource *,
++    APPLE_AGX_U64, struct pipe_resource *, APPLE_AGX_U64, APPLE_AGX_U64, unsigned *);
+ void *AgxWin32AsahiBufferCurrentMap(struct pipe_context *, struct pipe_resource *);
+ APPLE_AGX_U64 AgxWin32AsahiBufferGpuAddress(struct pipe_resource *);
+ /* rc110 receipt-only: tiling | compressed << 4 | compressed modifier << 5 |
+diff --git a/drivers/apple-agx/mesa/winsys/agx_d3d10_wait_policy.h b/drivers/apple-agx/mesa/winsys/agx_d3d10_wait_policy.h
+new file mode 100644
+index 0000000..3251527
+--- /dev/null
++++ b/drivers/apple-agx/mesa/winsys/agx_d3d10_wait_policy.h
+@@ -0,0 +1,104 @@
++/* SPDX-License-Identifier: MIT
++ * NWOAS-J274 PATCH P49: D3D10/11 submission and wait policy (pure functions,
++ * host-tested by agx_d3d10_wait_policy_test.c).
++ *
++ * Why (2781 GravityMark D3D11, 1280x720, 50k asteroids: 4.7 frames/s, about
++ * 190 SubmitCommandCb per frame; PATCHES.md P49 A):
++ *
++ *  1. Dispatch11/DispatchIndirect11 called memory_barrier(PIPE_BARRIER_ALL)
++ *     after every launch. Asahi's agx_memory_barrier flushes every active
++ *     batch with incoherent (UAV) writes, so each Dispatch became its own
++ *     submission ("Flushing due to: Memory barrier"). The D3D12 owner dropped
++ *     the same barrier in EXP1850 (agx_d3d12_windows.cpp, after launch_grid):
++ *     launches of one compute batch are ordered by the full CDM barrier Asahi
++ *     writes after every launch (agx_launch_internal; the lean barrier is off
++ *     unless APPLE_AGX_D3D12_LEAN_CDM_BARRIER is set), and every UAV write is
++ *     also a tracked write (agx_batch_track_image, agx_upload_uniforms SSBO
++ *     writes) whose writer batch is flushed before another batch uses the
++ *     resource (agx_batch_reads/agx_batch_writes_internal), on the in-order
++ *     KMD queue with the rc105 submit-order invariant (agx_win32_submit_order.h).
++ *
++ *  2. A buffer CopyResource/CopySubresourceRegion was a CPU memcpy after
++ *     agx_sync_writer(source) and agx_sync_readers(destination) (EXP1312):
++ *     a flush plus a CPU wait for the GPU per copy ("Sync writer/reader due
++ *     to: Windows buffer copy ..."). The D3D12 owner and CopyStructureCount11
++ *     copy buffers on the GPU (Asahi agx_resource_copy_region, PIPE_BUFFER:
++ *     libagx_copy_uint4/uchar on the compute batch, reads/writes tracked).
++ *     P49: a copy whose source has no GPU writer and whose destination no
++ *     batch uses stays a CPU memcpy (nothing to wait for, no submission);
++ *     every other copy goes to the GPU without a wait.
++ *
++ * Switches (read once per process by agx_d3d10_windows.cpp; default on, "0"
++ * restores the 2781..2783 behaviour):
++ *   APPLE_AGX_D3D11_DISPATCH_KEEP_BATCH=0|1, else HKLM\SOFTWARE\NWOAS\AgxD3d
++ *     D3d11DispatchKeepBatch (REG_DWORD, 0 = barrier after every Dispatch);
++ *   APPLE_AGX_D3D11_GPU_BUFFER_COPY=0|1, else HKLM\SOFTWARE\NWOAS\AgxD3d
++ *     D3d11GpuBufferCopy (REG_DWORD, 0 = CPU copy with both syncs).
++ */
++#ifndef AGX_D3D10_WAIT_POLICY_H
++#define AGX_D3D10_WAIT_POLICY_H
++
++/* A switch's value from its environment variable (text and the length
++ * GetEnvironmentVariableA returned) or else its registry value. Only "0"
++ * and "1" (length 1) count as an environment setting; anything else falls
++ * through to the registry; no registry value means the default. */
++static inline int
++agx_d3d10_wait_switch(const char *env_text, unsigned env_length,
++                      int have_registry, unsigned registry_value, int default_on)
++{
++   if (env_text && env_length == 1u && (env_text[0] == '0' || env_text[0] == '1'))
++      return env_text[0] == '1';
++   if (have_registry)
++      return registry_value != 0u;
++   return default_on ? 1 : 0;
++}
++
++/* Must Dispatch/DispatchIndirect end with memory_barrier(PIPE_BARRIER_ALL)? */
++static inline int
++agx_d3d10_dispatch_needs_barrier(int keep_batch_switch)
++{
++   return !keep_batch_switch;
++}
++
++enum agx_win32_buffer_copy_path {
++   /* 2781: agx_sync_writer(src) + agx_sync_readers(dst) + memcpy */
++   AGX_WIN32_BUFFER_COPY_CPU_SYNC = 0,
++   /* nothing on the GPU touches either range: memcpy, no flush, no wait */
++   AGX_WIN32_BUFFER_COPY_CPU_IDLE = 1,
++   /* resource_copy_region on the compute batch, no flush, no wait */
++   AGX_WIN32_BUFFER_COPY_GPU = 2,
++};
++
++/* The copy path for one buffer copy.
++ *   gpu_copy_switch: D3d11GpuBufferCopy;
++ *   src_gpu_writer:  an active or submitted batch is the source's recorded
++ *                    writer (a pending GPU write the CPU must not read past);
++ *   dst_gpu_users:   an active or submitted batch has the destination BO in
++ *                    its BO list (a pending GPU read or write of it);
++ *   fits_box:        offsets and size fit pipe_box (int32) for the GPU copy.
++ * With the switch off the result is the 2781 path whatever the state. */
++static inline enum agx_win32_buffer_copy_path
++agx_win32_buffer_copy_choose(int gpu_copy_switch, int src_gpu_writer,
++                             int dst_gpu_users, int fits_box)
++{
++   if (!gpu_copy_switch)
++      return AGX_WIN32_BUFFER_COPY_CPU_SYNC;
++   if (!src_gpu_writer && !dst_gpu_users)
++      return AGX_WIN32_BUFFER_COPY_CPU_IDLE;
++   return fits_box ? AGX_WIN32_BUFFER_COPY_GPU : AGX_WIN32_BUFFER_COPY_CPU_SYNC;
++}
++
++/* pipe_box x and width are int32_t: the GPU copy takes the source range
++ * [src_offset, src_offset + bytes) and the destination offset as such; both
++ * ranges must also end at or below INT32_MAX. */
++static inline int
++agx_win32_buffer_copy_fits_box(unsigned long long dst_offset,
++                               unsigned long long src_offset,
++                               unsigned long long bytes)
++{
++   const unsigned long long limit = 0x7fffffffull;
++   return bytes && bytes <= limit && src_offset <= limit && dst_offset <= limit &&
++          src_offset + bytes <= limit && dst_offset + bytes <= limit;
++}
++
++#endif
+diff --git a/drivers/apple-agx/mesa/winsys/agx_d3d10_wait_policy_test.c b/drivers/apple-agx/mesa/winsys/agx_d3d10_wait_policy_test.c
+new file mode 100644
+index 0000000..ae54b04
+--- /dev/null
++++ b/drivers/apple-agx/mesa/winsys/agx_d3d10_wait_policy_test.c
+@@ -0,0 +1,75 @@
++/* SPDX-License-Identifier: MIT
++ * NWOAS-J274 PATCH P49: host test of agx_d3d10_wait_policy.h.
++ *   clang -std=c11 -Wall -Wextra -Werror agx_d3d10_wait_policy_test.c -o t && ./t
++ * Prints WPTEST_PASS (exit 0) or the first failing check (exit 1). */
++#include <stdio.h>
++
++#include "agx_d3d10_wait_policy.h"
++
++static int failures;
++#define CHECK(cond)                                                     \
++   do {                                                                 \
++      if (!(cond)) {                                                    \
++         printf("WPTEST_FAIL line=%d %s\n", __LINE__, #cond);           \
++         ++failures;                                                    \
++      }                                                                 \
++   } while (0)
++
++int
++main(void)
++{
++   /* switch parsing: environment "0"/"1" wins, else registry, else default */
++   CHECK(agx_d3d10_wait_switch("0", 1u, 1, 1u, 1) == 0);
++   CHECK(agx_d3d10_wait_switch("1", 1u, 1, 0u, 0) == 1);
++   CHECK(agx_d3d10_wait_switch(NULL, 0u, 0, 0u, 1) == 1);
++   CHECK(agx_d3d10_wait_switch(NULL, 0u, 0, 0u, 0) == 0);
++   CHECK(agx_d3d10_wait_switch(NULL, 0u, 1, 0u, 1) == 0);
++   CHECK(agx_d3d10_wait_switch(NULL, 0u, 1, 7u, 0) == 1);
++   /* not a setting: other text, longer text, a buffer that was too small */
++   CHECK(agx_d3d10_wait_switch("2", 1u, 0, 0u, 1) == 1);
++   CHECK(agx_d3d10_wait_switch("2", 1u, 1, 0u, 1) == 0);
++   CHECK(agx_d3d10_wait_switch("01", 2u, 0, 0u, 1) == 1);
++   CHECK(agx_d3d10_wait_switch("0", 5u, 0, 0u, 1) == 1);
++   CHECK(agx_d3d10_wait_switch("", 0u, 0, 0u, 0) == 0);
++
++   /* Dispatch: the barrier only with the switch off (2781) */
++   CHECK(agx_d3d10_dispatch_needs_barrier(0) == 1);
++   CHECK(agx_d3d10_dispatch_needs_barrier(1) == 0);
++
++   /* buffer copy: switch off = 2781 for every state */
++   for (int w = 0; w < 2; ++w)
++      for (int u = 0; u < 2; ++u)
++         for (int f = 0; f < 2; ++f)
++            CHECK(agx_win32_buffer_copy_choose(0, w, u, f) == AGX_WIN32_BUFFER_COPY_CPU_SYNC);
++   /* switch on: idle copies stay on the CPU whatever the box */
++   CHECK(agx_win32_buffer_copy_choose(1, 0, 0, 1) == AGX_WIN32_BUFFER_COPY_CPU_IDLE);
++   CHECK(agx_win32_buffer_copy_choose(1, 0, 0, 0) == AGX_WIN32_BUFFER_COPY_CPU_IDLE);
++   /* a pending GPU writer of the source or user of the destination: GPU */
++   CHECK(agx_win32_buffer_copy_choose(1, 1, 0, 1) == AGX_WIN32_BUFFER_COPY_GPU);
++   CHECK(agx_win32_buffer_copy_choose(1, 0, 1, 1) == AGX_WIN32_BUFFER_COPY_GPU);
++   CHECK(agx_win32_buffer_copy_choose(1, 1, 1, 1) == AGX_WIN32_BUFFER_COPY_GPU);
++   /* ... unless pipe_box cannot carry it: the synchronizing CPU copy */
++   CHECK(agx_win32_buffer_copy_choose(1, 1, 0, 0) == AGX_WIN32_BUFFER_COPY_CPU_SYNC);
++   CHECK(agx_win32_buffer_copy_choose(1, 0, 1, 0) == AGX_WIN32_BUFFER_COPY_CPU_SYNC);
++
++   /* pipe_box limits */
++   CHECK(agx_win32_buffer_copy_fits_box(0, 0, 1) == 1);
++   CHECK(agx_win32_buffer_copy_fits_box(3, 5, 7) == 1);
++   CHECK(agx_win32_buffer_copy_fits_box(0, 0, 0) == 0);
++   CHECK(agx_win32_buffer_copy_fits_box(0, 0, 0x7fffffffull) == 1);
++   CHECK(agx_win32_buffer_copy_fits_box(0, 0, 0x80000000ull) == 0);
++   CHECK(agx_win32_buffer_copy_fits_box(0, 1, 0x7fffffffull) == 0);
++   CHECK(agx_win32_buffer_copy_fits_box(1, 0, 0x7fffffffull) == 0);
++   CHECK(agx_win32_buffer_copy_fits_box(0x7fffffefull, 0, 16) == 1);
++   CHECK(agx_win32_buffer_copy_fits_box(0x7ffffff0ull, 0, 16) == 0);
++   CHECK(agx_win32_buffer_copy_fits_box(0, 0x7fffffefull, 16) == 1);
++   CHECK(agx_win32_buffer_copy_fits_box(0, 0x7ffffff0ull, 16) == 0);
++   CHECK(agx_win32_buffer_copy_fits_box(0, 0x80000000ull, 1) == 0);
++   CHECK(agx_win32_buffer_copy_fits_box(0xffffffffffffffffull, 0, 1) == 0);
++   CHECK(agx_win32_buffer_copy_fits_box(0, 0xfffffffffffffff0ull, 32) == 0);
++
++   if (failures)
++      return 1;
++   printf("WPTEST_PASS\n");
++   return 0;
++}

@@ -1,6 +1,6 @@
 # bl_modes.py: Blender on the Mac mini - viewport shading modes, EEVEE and Cycles CPU renders, timings.  Prints NWBL lines.
 import bpy, gpu, time, os, traceback
-OUT = r'C:\NWOAS\apps\bl'
+OUT = r'C:\NWOAS\apps\bl' + ('5' if bpy.app.version[0] >= 5 else '')
 os.makedirs(OUT, exist_ok=True)
 steps = []
 def log(*a):
@@ -26,7 +26,8 @@ def set_mode(m):
 def render(engine, name, samples):
     try:
         s = bpy.context.scene
-        s.render.engine = engine
+        try: s.render.engine = engine
+        except TypeError: s.render.engine = 'BLENDER_EEVEE'
         s.render.resolution_x, s.render.resolution_y = 960, 540
         if engine == 'CYCLES':
             s.cycles.device = 'CPU'; s.cycles.samples = samples

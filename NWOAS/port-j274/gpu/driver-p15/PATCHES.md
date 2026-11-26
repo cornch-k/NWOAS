@@ -1096,3 +1096,135 @@ NWGL summary isolate=1 info=PASS buffers=PASS cubemap=PASS readback=FAIL layered
 - 20000개 동시 할당이 실기의 풀에 들어가는지와 걸리는 시간(`live_ms`). 65536개 이상은 시험하지 않았습니다(64 KiB 최소 단위로 4 GiB).
 - Blender가 시작 뒤 `gl_Layer` 그리기를 쓰는지, 쓴다면 어느 때인지(`reject-wgl-layered-draw`). 쓴다면 다음 과제는 KMD·G4 빌더의 층 렌더입니다.
 - `readback`이 실기에서 모두 맞는지(이번 코드 분석으로는 읽기 경로에 거절이 없었음).
+
+## P49 (NWOAS-J274, 2026-11-27) — D3D11: Dispatch마다 배치를 끝내던 장벽과 버퍼 복사마다의 CPU 기다림을 없앰 (판 2784)
+
+결론: **2781 GravityMark D3D11의 프레임당 약 190번 제출은 코드로 보면 두 곳에서 나옵니다. ① `Dispatch11`·`DispatchIndirect11`이 매번 `memory_barrier(PIPE_BARRIER_ALL)`을 불러 계산 배치를 하나씩 내보냈고(`Flushing due to: Memory barrier`), ② 버퍼 `CopyResource`·`CopySubresourceRegion`이 CPU `memcpy` 앞에서 원본의 GPU 쓰기와 대상의 GPU 사용을 모두 내보내고 끝날 때까지 기다렸습니다(`Sync writer/reader due to: Windows buffer copy ...`). 둘 다 바꿨습니다. ①은 D3D12 경로가 이미 하던 대로(EXP1850) 장벽을 빼고 asahi의 배치 안 CDM 장벽과 자원 추적에 맡깁니다. ②는 두 버퍼가 GPU에서 쉬고 있으면 기다림 없는 `memcpy`, 아니면 asahi의 GPU 버퍼 복사(D3D12·CopyStructureCount11과 같은 함수)로 배치 안에 넣습니다. 고침마다 스위치(환경 변수 + 레지스트리, 기본 켬)가 있고 끄면 2781~2783과 같은 코드를 탑니다. KMD 소스는 바꾸지 않았습니다** [빌드만, 실기 전].
+
+`QueryGetData`의 `0x887b0001`은 오류가 아니었습니다. `DXGI_DDI_ERR_WASSTILLDRAWING`이고, 이벤트 쿼리가 아직 안 끝났을 때 DDI 규약대로 `pfnSetErrorCb`로 알리는 값입니다. `reject-seterror` 줄은 모든 실패 코드의 SetError를 적는 기록일 뿐이고 그 갈래는 내보내기도 기다림도 하지 않습니다. 바꾸지 않았습니다.
+
+### A. 원인 표 — D3D10/11 경로에서 내보내기·기다림이 나는 곳 (코드로 확인)
+
+줄 번호: `agx_d3d11_ddi.cpp`·`agx_d3d10_windows.cpp`·`agx_win32_asahi_scene.c`·`build-native-asahi-state.py`는 이번 작업 트리, asahi(`agx_batch.c`·`agx_pipe.c`·`agx_query.c`·`agx_state.c`)와 투영된 프런트엔드(`Query.cpp`·`Resource.cpp`)는 2783 빌드의 투영본(VM `C:\agx\AD04-fullcompiler-001\asahi-native-arm64-j274p50-11270444`; P49는 asahi 투영을 바꾸지 않음)입니다.
+
+**A-1. 실기 기록의 사유 글자 → 코드.** 2781 P2의 사유 줄은 512개 메시지마다 "바뀐 항목당 한 줄"이라 줄 수는 횟수가 아닙니다(횟수는 각 줄의 둘째 값). 남은 표본 한 줄(`Flushing due to: Memory`, 215번째 묶음(`0xd7`), 88번째 프레젠트)의 둘째 값은 44, 즉 그 512개 메시지 안에 장벽 내보내기가 44번이었고, 그때까지 프레젠트 88번에 메시지 110,080개(프레임당 약 1,250개)였으므로 장벽만으로 프레임당 약 100번입니다 [표본 한 줄에서 낸 추정].
+
+| 실기 사유(앞 24자) | 2781 줄 수 | 사유를 쓰는 곳 | 부른 D3D11 호출 → 경로 | 내보냄 / 기다림 | 넣은 이유(근거) | P49 |
+|---|---|---|---|---|---|---|
+| `Flushing due to: Memory…` = "Memory barrier" | 416 | `agx_batch.c` 887 `agx_memory_barrier`(UAV 쓰기가 있는 활성 배치를 모두 내보냄) | `Dispatch`·`DispatchIndirect` → `agx_d3d11_ddi.cpp` 1072·1422 `memory_barrier(PIPE_BARRIER_ALL)` | 계산 배치 하나 제출(기다림 없음), 열린 그리기 배치에 픽셀 셰이더 UAV 쓰기가 있으면 그것도 | 원래 주석: "D3D11 orders a Dispatch's unordered-access writes before every later command (no API barrier exists): the barrier ends the compute batch" | **뺌**(스위치 `D3d11DispatchKeepBatch`) |
+| `Sync reader due to: Wind…` = "Windows buffer copy destination" | 383 | `agx_batch.c` 558(제출된 배치를 기다림) ← `agx_sync_readers` | `CopyResource`·`CopySubresourceRegion`(버퍼) → `build-native-asahi-state.py` 5422·5523(투영 `Resource.cpp`의 두 버퍼 갈래) → `agx_win32_asahi_scene.c` 300 | 대상을 쓰는 배치를 모두 내보내고 **CPU가 기다림** | EXP1312: "a CPU copy syncs like a CPU transfer (Asahi agx_prepare_for_map) … CopyStructureCount's compute copy had written the count on the GPU while this memcpy read the stale CPU contents" | **GPU 복사로**(스위치 `D3d11GpuBufferCopy`) |
+| `Flush reader due to: Win…` = "Windows buffer copy destination" | 158 | `agx_batch.c` 544(같은 호출의 내보내기 단계) | 위와 같음 | 대상을 쓰는 활성 배치 제출 | 위와 같음 | 위와 같음 |
+| `Sync writer due to: Wind…` = "Windows buffer copy source" | 266 | `agx_batch.c` 574(sync) ← `agx_sync_writer` | 위의 복사 → `agx_win32_asahi_scene.c` 298 | 원본을 쓴 배치를 내보내고 **CPU가 기다림** | 위와 같음 | 위와 같음 |
+| `Flush reader due to: Wri…` = "Write from other batch" | 287 | `agx_batch.c` 544 ← `agx_batch_writes_internal` 675 | 쓰기를 기록하는 모든 것: Dispatch의 UAV(`agx_pipe.c` 761 `agx_batch_track_image`, `agx_uniforms.c` 166 SSBO), 그리기 대상, GPU 버퍼 복사 | 그 자원을 **읽고 있는** 다른 활성 배치 제출(기다림 없음) | asahi의 쓰기-뒤-읽기 순서(새 쓰기가 앞선 읽기보다 먼저 실행되지 않게) | 그대로(필요한 순서) |
+| `Flush writer due to: Rea…` = "Read from another batch" | 77 | `agx_batch.c` 574 ← `agx_batch_reads` 662 | 읽기를 기록하는 모든 것(텍스처·SRV `agx_state.c` 3114, 간접 인자 6198, 복사 원본) | 그 자원을 **쓰고 있는** 다른 활성 배치 제출 | asahi의 읽기-뒤-쓰기 순서 | 그대로(필요한 순서) |
+| `Flushing due to: Windows…` = "Windows fence" 또는 "Windows runtime flush"(24자에서 같은 글자) | 86 | `agx_pipe.c` 1805·1823(`pipe->flush`) | 아래 A-2의 `pipe->flush`를 부르는 모든 곳 | 활성 배치 모두 제출, fence가 있으면 `agx_sync_all`로 기다림 | 각 줄 참고 | 사유 기록을 40자로 늘려 둘을 가름(기록만) |
+| `Flush reader due to: GPU…` = "GPU write staging blit" | 4 | `agx_pipe.c` 1282 | GPU 전용(UNMAPPABLE) 자원의 Map WRITE·UpdateSubresource의 Unmap | 스테이징을 읽는 배치 제출 | asahi 원래 동작 | 그대로 |
+
+사유가 아닌 줄(같은 P2 표): `BO cache hit`(`agx_win32_asahi_bo.c` 460), `Begin drain: retire subm…`·`Begin keep: in flight`(`agx_win32_gpuva_batch.c` 582·585, 배치 시작 때의 기록), `Input assembly counters`(`agx_win32_query_ia.h` 111, 파이프라인 통계 쿼리가 켜져 있으면 그리기마다), `submit ####x### d… c…`(`native-asahi-batch-lifecycle.py` 588, 렌더 배치 제출 하나에 한 줄: 1280x720 `dnone`(그리기 없이 지우기만 한 배치)가 316줄, 그리기 있는 배치 `done`·`dfew`·`dmany` 등).
+
+**A-2. 실기 표에 없던 것까지 — D3D10/11 호출별 내보내기·기다림 전부.**
+
+| D3D11 호출 | 경로(파일:줄) | 내보냄 / 기다림 | 넣은 이유 | P49 |
+|---|---|---|---|---|
+| `Dispatch`, `DispatchIndirect` | 위 A-1 첫 줄 | 계산 배치 제출 | 위 | 뺌 |
+| 버퍼 `CopyResource`, `CopySubresourceRegion`(D3D11.1 `CopySubresourceRegion1`도 같은 길, 겹치는 자기 복사만 `agx_wddm2_ddi.cpp` 122 `copy_region`의 GPU 임시 복사) | 위 A-1 | 내보냄 + CPU 기다림 둘 | 위 | GPU 복사 / 기다림 없는 memcpy |
+| 텍스처 `CopyResource` / `CopySubresourceRegion` | `build-native-asahi-state.py` 5498·5623 `pipe->flush` (복사·블릿 뒤마다) | 활성 배치 모두 제출(기다림 없음) | 근거 주석 없음. 대상이 프레젠트·공유 자원이면 다른 장치가 볼 수 있게 하는 몫일 수 있음 [추정] | **후보, 바꾸지 않음** |
+| `CopyStructureCount` | `agx_d3d11_ddi.cpp` 932 `resource_copy_region` | 없음(GPU 복사) | — | 그대로 |
+| `Map(WRITE_DISCARD)` | 투영 `Resource.cpp` `ResourceMap`: `AgxD3d10WindowsFlushStatus`(상태만 봄, 내보내지 않음) → asahi `agx_prepare_for_map`(`agx_pipe.c` 929 `agx_shadow`: 쓰이는 중이면 새 저장소로 바꿈) | 없음. 새 저장소를 못 만들 때만(공유·GPU 전용·할당 실패) 939 "Unsynchronized write"로 기다림 | 원래 주석: "DISCARD reaches Asahi's transfer map with its discard flags: it can rename storage still read by the GPU" | 그대로(이미 새 저장소로 바꿈) |
+| `Map(WRITE_NO_OVERWRITE)` | 같은 함수: BO 자체를 비동기로 매핑(EXP1090) | 없음 | D3D 규약 | 그대로 |
+| `Map(READ / WRITE / READ_WRITE)`(스테이징; `ResourceMap`의 `mapMode`는 동적·스테이징만 받음) | 같은 함수 → `agx_d3d10_windows.cpp` 1112 `flush_retire`: `pipe->flush` + `AgxWin32AsahiContextRetire(INFINITE)`; `DO_NOT_WAIT`면 시간 0으로 시도해 하나라도 남았으면 `WASSTILLDRAWING` | 모두 제출 + **GPU 전체가 끝날 때까지 기다림**(그 자원과 상관없는 일까지). 이어 asahi가 그 자원의 writer를 또 sync(914) | EXP1082/1083(DWM의 `ERROR_BUSY`) 무렵의 retire·프레젠트 회수 | **후보, 바꾸지 않음**(그 자원의 writer만 기다리게 바꿀 수 있으나 프레젠트 회수와 엮여 있어 이번에는 손대지 않음) |
+| 런타임의 `ResourceIsStagingBusy`(앱의 `Map(DO_NOT_WAIT)`) | `build-native-asahi-state.py` 5862 → `agx_win32_asahi_scene.c` `AgxWin32AsahiResourceBusy` | 내보내지 않음(원래 주석: "Do not flush a pending batch merely to answer a busy query"), 제출된 배치는 시간 0으로 확인 | 묻기만 하는 함수 | 그대로. 대신 P49의 GPU 복사가 **스테이징 대상**이면 복사 직후 그 writer(계산 배치)를 기다림 없이 내보냄(아래 B) — 안 그러면 Flush 없이 되묻는 앱에게 영원히 바쁨 |
+| `UpdateSubresource` | 투영 `Resource.cpp` `ResourceUpdateSubResourceUP` → asahi map `WRITE|DISCARD_RANGE`(EXP1040: 장치 전체 flush/retire 없음) | 전체 범위면 새 저장소, 일부면 6 MiB 이하 그림자 복사(`MAX_SHADOW_BYTES`, `agx_pipe.c` 83), 그보다 크고 쓰이는 중이면 "Unsynchronized write" 기다림 | asahi 원래 동작 | 그대로 |
+| `IASetVertexBuffers`(동적 버퍼의 그림자가 BO보다 새것일 때만) | `build-native-asahi-state.py` 6075 `shadow_dirty` 갈래 → `flush_retire` | 전체 기다림(드묾: BO 매핑이 실패했던 동적 버퍼) | EXP1033 | 그대로 |
+| `Begin(query)` | asahi `agx_query.c` 345 "Query overwritten" | 아직 그 쿼리를 쓰는 배치가 있으면 기다림 | asahi 원래 동작 | 그대로 |
+| `End(EVENT/…fence 방식 쿼리)` | 투영 `Query.cpp` 395 `pipe->flush` | 활성 배치 모두 제출(기다림 없음), 그 뒤 fence 신호 | 이벤트가 "앞선 명령이 모두 끝남"을 fence로 알리려면 그 시점까지 제출돼 있어야 함 | 그대로(GetData 때로 미루는 것은 후보) |
+| `GetData(occlusion·timestamp·통계)` | 투영 `Query.cpp` 498 `get_query_result(wait=false)` → `agx_query.c` 459 "Polling query results" | 그 쿼리를 쓰는 배치만 제출(`DO_NOT_FLUSH`여도 — 원래 주석: 기다리는 쪽이 영원히 못 끝나는 것을 막음) | 위 | 그대로 |
+| `GetData(EVENT)` | 투영 `Query.cpp` 561 `AgxD3d10WindowsQueryPoll` → 571 `SetError(WASSTILLDRAWING)` | 없음 | DDI 규약 | 그대로 (실기의 `reject-seterror ... line=571 hr=0x887b0001` 260번이 이것) |
+| `ClearUnorderedAccessView*`(텍스처) | `agx_d3d11_ddi.cpp` 780 `u_default_clear_texture`, ClearView 893 `texture_map(PIPE_MAP_WRITE)` | 렌더 경로 지우기(배치 하나 더) / 맵 쪽은 쓰이는 중이면 기다림 | asahi에 `clear_texture`가 없음(EXP1330) | 그대로 |
+| `Flush` | 투영 `Device.cpp` 612(`build-native-asahi-state.py` 2060) | 모두 제출 | API 규약 | 그대로 |
+| `Present`, `RotateResourceIdentities` | `agx_d3d10_windows.cpp` 1545 `AgxD3d10WindowsResourceBlt`의 `flush`, 1385 `AgxD3d10WindowsPresentationRotate`의 `flush_retire` | 모두 제출 / Rotate는 GPU 전체 기다림(프레임당 한 번) | 프레젠트 자원 교체 전 GPU가 놓아야 함 | 그대로(프레임당 한 번, 다음 후보) |
+
+### B. 바꾼 것
+
+| 파일 | 바꾼 것 |
+|---|---|
+| `mesa/winsys/agx_d3d10_wait_policy.h` (새) | 순수 함수 셋: `agx_d3d10_wait_switch`(환경 변수 "0"/"1" → 레지스트리 → 기본값), `agx_d3d10_dispatch_needs_barrier`, `agx_win32_buffer_copy_choose`(스위치 끔 → 2781 경로; 원본에 GPU writer 없음 그리고 대상을 쓰는 배치 없음 → 기다림 없는 memcpy; 그 밖 → GPU 복사; pipe_box(int32)에 안 들어가면 2781 경로), `agx_win32_buffer_copy_fits_box` |
+| `mesa/winsys/agx_d3d10_wait_policy_test.c` (새) | 위 함수의 호스트 시험 |
+| `mesa/d3d11/agx_d3d11_ddi.cpp` 1043~1072, 1421 | `Dispatch11`·`DispatchIndirect11`: `AgxD3d10WindowsDispatchBarrier()`가 참일 때만(스위치 끔) `memory_barrier` |
+| `mesa/winsys/agx_win32_asahi_scene.c`·`.h` | 새 함수 `AgxWin32AsahiBufferCopyNoWait`: 원본의 writer(`agx_writer_get`이 활성·제출 상태인 배치)와 대상 사용(`agx_any_batch_uses_resource`)을 보고 경로를 고름. memcpy 갈래는 기존 함수의 memcpy·유효 범위 기록과 같고 sync가 없음(BO에 CPU 매핑이 없으면 — 2781에서는 여기서 실패 — GPU 갈래로). GPU 갈래는 `ctx->resource_copy_region`(asahi `agx_blit.c` 676: `agx_batch_reads(src)`, `agx_batch_writes_range(dst)`, `libagx_copy_uint4`+`libagx_copy_uchar`, 계산 배치). 대상이 스테이징(`PIPE_USAGE_STAGING`, 투영 `Resource.cpp` 486의 D3D 스테이징)이면 이어서 `agx_flush_writer("Windows staging buffer copy")`로 계산 배치를 기다림 없이 제출(2781에서는 CPU 복사가 이미 끝나 있었고, 텍스처 복사는 뒤에 `pipe->flush`가 있음). 기존 `AgxWin32AsahiBufferCopy`는 그대로(스위치 끔과 pipe_box 밖에서 씀) |
+| `mesa/winsys/agx_d3d10_windows.cpp`·`.h` | 스위치 `AgxD3d10WindowsDispatchBarrier`·`AgxD3d10WindowsGpuBufferCopy`(프로세스마다 한 번 읽음, `measure-d3d11-p49 {Dispatch 켬, 복사 켬, 환경 변수 길이 둘}` 한 줄), `AgxD3d10WindowsBufferCopy`(스위치에 따라 새 함수 / 기존 함수, 경로 횟수 기록 `measure-d3d11-buffer-copy {CPU 동기, CPU 즉시, GPU, 실패, 이번 바이트}` — 처음 8번과 4096번마다). 성능 사유 기록 글자를 24자에서 40자로(D3D12 기록과 같게, 값 10개 → 14개; 기록만, 동작 변화 없음) |
+| `mesa/scripts/build-native-asahi-state.py` 5416~5425, 5517~5526 | 투영 `Resource.cpp`의 `ResourceCopy`·`ResourceCopyRegion` 버퍼 갈래가 `AgxWin32AsahiBufferCopy` 대신 `AgxD3d10WindowsBufferCopy`를 부름(검사·`FlushStatus`·오류 처리는 그대로). 투영 해시는 스크립트가 실행 때 다시 계산하므로(`overlays[...]['after']`, 클로저 698줄의 비교도 그 값) 손댈 것 없음 |
+| `build-p49.sh`, `agx-build-p49/15-d3d11-probe-p49.ps1` (새) | build-p50.sh 바탕, PACKAGE_BUILD 2784, 실행 이름 `j274p49-<시각>`, 15단계(D3D11 시험 프로그램 ARM64·x64를 결과물 폴더 맨 위에) |
+| `nwoas-tests/p49-d3d11-copy/` (새) | 시험 프로그램 `nwd3d11_copy.cpp`와 `build.ps1`(아래 D) |
+
+**왜 Dispatch 뒤 장벽을 빼도 순서가 맞는가 (코드로 확인한 것):**
+
+1. 같은 계산 배치 안의 Dispatch 사이: asahi `agx_launch_internal`(`agx_state.c` 3297)이 매 launch 뒤에 CDM 장벽을 씁니다. 기본은 전체 장벽(`agx_win32_cdm_barrier.h`: 캐시 비우기·무효화 비트 0..19; 가벼운 장벽은 `APPLE_AGX_D3D12_LEAN_CDM_BARRIER`를 켤 때만). D3D11 프로세스에서 그 변수를 켜지 않는 한 2781과 같은 장벽입니다.
+2. 계산 → 다른 배치(그리기·복사·다른 계산): D3D11 UAV는 모두 `PIPE_IMAGE_ACCESS_READ_WRITE`(`agx_d3d11_ddi.cpp` 510)·쓰기 가능 SSBO(`apply_uavs`의 `BITFIELD_MASK`)로 묶여, asahi가 쓰기로 기록합니다(`agx_batch_track_image`, `agx_upload_uniforms`). 그 자원을 다른 배치가 읽으면 `agx_batch_reads`가 계산 배치를 먼저 내보내고(`Read from another batch`), KMD 큐는 제출 순서대로 실행하며, rc105(`agx_win32_submit_order.h`, 이 UMD 빌드의 `agx_flush_batch` 1960)가 "쓴 배치가 읽는 배치보다 늦게 제출되는" 경우를 막습니다.
+3. 그리기 → 계산: 계산이 읽는 자원을 열린 그리기 배치가 쓰고 있으면 같은 `agx_batch_reads`가 그리기 배치를 먼저 내보냅니다. 그리기가 읽는 자원에 계산이 쓰면 `Write from other batch`로 그리기 배치를 먼저 내보냅니다.
+4. CPU: Map·UpdateSubresource는 asahi `agx_prepare_for_map`이 그 자원의 writer를 sync(914)하고, 스테이징 READ는 `flush_retire`가 모두 내보내고 기다립니다. Event 쿼리 End·Flush·Present는 모두 내보냅니다.
+5. `incoherent_writes`(장벽이 보는 칸)는 위 쓰기 기록과 같은 곳에서만 켜집니다(`agx_pipe.c` 766, `agx_uniforms.c` 168, `agx_state.c` 4430 스트림 출력, 6128 전역 버퍼). 즉 장벽이 내보내던 배치의 쓰기는 모두 추적되는 쓰기입니다.
+
+D3D12 경로는 같은 근거로 EXP1850부터 장벽 없이 돌았고(`agx_d3d12_windows.cpp` 4948, 2781 실기 GravityMark D3D12 59.9프레임), D3D11 경로는 그 asahi 컨텍스트·추적 코드를 그대로 씁니다. 다만 D3D11 앱이 실제로 이 순서만으로 맞게 그려지는지는 실기에서만 확인됩니다.
+
+**버퍼 복사를 GPU로 넣어도 맞는 이유:** GPU 복사는 원본 읽기·대상 쓰기를 asahi에 기록하므로(위 2·3), 복사 뒤의 그리기·계산은 순서가 맞고, 복사 뒤의 CPU 맵은 대상의 writer(계산 배치)를 sync합니다. 복사 뒤 원본을 DISCARD 맵이나 UpdateSubresource로 덮으면 원본은 "계산 배치가 읽는 중"이라 asahi가 새 저장소로 바꾸거나 그림자 복사·기다림을 합니다(`agx_prepare_for_map` 923~939). CPU가 버퍼 내용을 `buffer_map` 없이 읽는 곳을 찾아봤습니다: `AgxWin32AsahiBufferCurrentMap`/`WriteMap`(NO_OVERWRITE 맵, 동적 그림자 올리기 — CPU 쓰기만), `counter_trace`(진단 스위치에서만, `buffer_map READ` 사용), 간접 인자·인덱스(GPU가 읽음, `draw_indirect`는 `resource_copy_region`). 그림이 틀어질 CPU 읽기는 찾지 못했습니다. 동적 버퍼를 NO_OVERWRITE로 매핑해 GPU 복사가 아직 쓰는 범위를 덮는 것은 D3D 규약 위반이고 2781에서도 같은 위험이었습니다.
+
+### C. 스위치
+
+| 고침 | 환경 변수(그 프로세스) | 레지스트리(`HKLM\SOFTWARE\NWOAS\AgxD3d`, REG_DWORD, 모든 프로세스) | 기본 | 끄면 |
+|---|---|---|---|---|
+| Dispatch 뒤 장벽 없앰 | `APPLE_AGX_D3D11_DISPATCH_KEEP_BATCH=0|1` | `D3d11DispatchKeepBatch` | 1 | 매 Dispatch 뒤 `memory_barrier`(2781) |
+| 버퍼 복사 기다림 없앰 | `APPLE_AGX_D3D11_GPU_BUFFER_COPY=0|1` | `D3d11GpuBufferCopy` | 1 | `AgxWin32AsahiBufferCopy`(2781: 두 sync + memcpy) |
+
+환경 변수는 길이 1의 "0"/"1"만 받고, 그 밖이면 레지스트리, 레지스트리 값이 없으면 기본값입니다. 두 스위치는 첫 Dispatch 또는 첫 버퍼 복사 때 한 번 읽습니다(P45처럼 도중에 규칙이 바뀌지 않게).
+
+### D. 시험
+
+호스트(이 맥의 clang): `clang -std=c11 -Wall -Wextra -Werror drivers/apple-agx/mesa/winsys/agx_d3d10_wait_policy_test.c -o <임시>/t && <임시>/t` → `WPTEST_PASS`. 같은 파일을 `clang++ -std=c++17 -Wall -Wextra -Werror -x c++`로도 → `WPTEST_PASS`(UMD의 C++ 파일이 같은 헤더를 씀). 바꾼 Dispatch·복사 본문은 투영된 asahi와 Windows 콜백 위에서만 컴파일되어(P50 B의 호스트 시험 설명과 같은 사정) 이 맥에서 돌릴 수 있는 시험이 없습니다. 그 부분은 아래 시험 프로그램과 실기가 가릅니다.
+
+시험 프로그램 `nwoas-tests/p49-d3d11-copy/nwd3d11_copy.cpp`(D3D11, 창 없음, 셰이더는 실행 때 `D3DCompile`): 프레임마다 Dispatch 4번(앞 결과를 읽는 사슬), 정렬 안 된 오프셋(대상 12 ← 원본 20, 2000바이트)·홀수 바이트(3001 ← 1001, 7바이트)·16바이트 미만(12바이트) 버퍼 복사, 상수 버퍼·간접 인자 버퍼·인덱스 버퍼로의 복사, 방금 그리기가 읽은 버퍼에 복사한 뒤 다시 그리기, DISCARD + NO_OVERWRITE 맵 → 복사 → 다시 DISCARD → 복사(첫 복사본이 첫 내용을 지켜야 함), UpdateSubresource 전체 → 복사 → 일부 → 복사, 간접 그리기(인스턴스 수를 덧셈 섞기로 셈), 가림 쿼리, 프레임마다 이벤트 쿼리(DONOTFLUSH로 한 번 묻고, 3프레임 뒤에 기다림). `--check-every`(기본 10)마다와 마지막 프레임에 스테이징으로 읽어 CPU 계산과 비교(C는 한 번 더: 스테이징으로 복사한 뒤 Flush 없이 `Map(READ, DO_NOT_WAIT)`를 될 때까지 되묻는 `chain-C-nowait`; 복사가 제출되지 않으면 감시 타이머가 `hung=1`로 끝냄, 되물은 횟수 `NWD3D11 readback nowait_polls=`), `NWD3D11 check ... ok=`, 프레임 시간 `mean/p50/p95/max`, `NWD3D11 summary ... result=PASS|FAIL`. `--only copy,discard,draw,indirect,query`로 나눠 돌릴 수 있음(사슬은 늘 돎). `build.ps1`이 VM의 MSVC(`C:\VS2022Community`, `/W4 /WX /MT`)로 ARM64·x64를 빌드합니다.
+
+### 빌드 기록
+
+`build-p49.sh`를 처음부터 한 번(실행 이름 `j274p49-11270550`, 2026-11-27 05:50~05:58): 15단계 모두 rc=0, prlctl 재시도 없음. DriverVer 30.0.2784.0, KMD 빌드 경고 46 · 오류 0(2783과 같음), STAMPINF/INF2CAT/SIGN 0, `Package versions coherent: 30.0.2784.0`. INFVERIF_RC 1627, 내용은 2783과 같은 ERROR(1322) 넷(63줄 셋, 68줄 하나). D3D UMD 셋(ARM64 클로저 링크 `ARM64_BUILD_LINK_PASS`, x64·x86 `/W4 /WX`)은 바뀐 winsys·D3D11 소스로 오류 없이 빌드. ICD 단계(바꾸지 않음, 새 winsys 함수가 같이 링크됨): 생성기 `screen=78 context=148`, `COMPILE_PASS 25 warnings=63`, `LINK_PASS`, `PE AA64 machine (ARM64)`, `EXPORTS_DRV 19/19`(2783과 같음). 15단계: `nwd3d11_copy-arm64.exe`(AA64)·`-x64.exe`(8664)를 `/W4 /WX`로 빌드. UMD 세 개 안에 `measure-d3d11-p49`, `measure-d3d11-buffer-copy`, `Windows staging buffer copy`, `APPLE_AGX_D3D11_DISPATCH_KEEP_BATCH`, `APPLE_AGX_D3D11_GPU_BUFFER_COPY`(ASCII)와 `D3d11DispatchKeepBatch`, `D3d11GpuBufferCopy`(UTF-16)가 모두 들어 있음을 확인. 빌드에 쓰인 공유 폴더 사본(`vm-share/media/nwoas/gpu-driver`)의 바뀐 소스 파일이 저장소와 바이트까지 같음을 `cmp`로 확인. 결과물 `vm-share/media/nwoas/out/j274-full-20261127-0550-p49`(맨 위에 `nwd3d11_copy-arm64.exe`, `nwd3d11_copy-x64.exe`, `nwgl_probe.exe`), 단계 기록 `build-logs/p49-20261127-0550-p49-step*.log`, 전체 출력 `build-logs/p49-full-run.txt`.
+
+- 앞선 시도 둘도 15단계 모두 rc=0이었습니다. `j274p49-11270528`(결과물 `out/j274-full-20261127-0528-p49`, 기록 `build-logs/p49-full-run-attempt1.txt`) 뒤에 고친 것: 기다림 없는 memcpy 갈래에서 BO에 CPU 매핑이 없으면 실패 대신 GPU 복사로. `j274p49-11270537`(`out/j274-full-20261127-0537-p49`, `p49-full-run-attempt2.txt`, 그 VM 실행 `p49-probe-vm-run-attempt2.txt`·`-only-attempt2.txt`) 뒤에 고친 것: 스테이징 대상 GPU 복사의 즉시 제출(B 표, 검토에서 `ResourceIsStagingBusy`가 활성 배치를 내보내지 않는 것을 확인)과 시험 프로그램의 `chain-C-nowait`. 두 결과물 폴더는 기록으로 남겼고 실기에는 쓰지 않습니다.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxRenderAdmission.sys | 654096 | `ce1717504e5015dbd2bdea1561f651a3c2400de6e71b1738e42b1641aea5d4eb` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `4a1b31fc243fb403fbe986b89c324ea3dd07cc0674b911b5712906344ce083fc` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13528064 | `6256ddd6490607cfdc443dcee317c52b938f607e1dcbcb1edd76b65b1aaf7bfe` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14098432 | `5a77857fff74b14ff80fbc50238012f32884b2336c32151f3653ebd48b04b731` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13743616 | `9113297b0dc6040d4655578d46799f73a6c81898f58a0a9ea978b4c93d772e46` |
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18392576 | `39c7f801b46256699b45f5f3f349ce967b4db08d812950a4408d043fd9717da9` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `152589c2fa111fee8ef75bb57d6d29dd594df7b6ba768d176232d03672fe5e95` |
+| appleagxrenderadmission.cat | 5101 | `0d0c715d87abe693ab71e212da3a7ff49fdff62227ad5a21807927b1944e069d` |
+| nwd3d11_copy-arm64.exe (결과물 폴더 맨 위, 패키지 밖) | 165376 | `cdcaba6330249d6ad4f155a09e8fc4f079d30d873cb773e86289f3636e04468d` |
+| nwd3d11_copy-x64.exe (같음) | 179712 | `82313977cf793bffc1e67f9b0c692ac8974c2dd811c99150c5d726c45b74f358` |
+| nwgl_probe.exe (P50 시험 프로그램, 소스 그대로 다시 빌드) | 254464 | `5d691e834d63af2cf5fa680e1270514890461b1e1faf63713f8d3570a126b827` |
+
+KMD 소스는 바뀌지 않았습니다(`P49-driver.diff`에 `render-admission/`이 없음). `.sys`와 ICD는 다시 빌드되어 바이트가 다릅니다. 패키지는 2783과 같은 8개 파일입니다.
+
+### 시험 프로그램(VM에서 돈 것만 확인)
+
+결과물 폴더의 두 exe를 VM의 로그인 사용자 세션에서 `--frames 300 --timeout 300`으로, WARP(`--warp`)와 VM의 D3D11 장치(Parallels Display Adapter)에서 돌렸습니다. 우리 드라이버가 아니므로 시험 프로그램의 기대값(CPU 계산)이 맞는지만 본 것입니다(전문 `build-logs/p49-probe-vm-run.txt`; 기능별 `p49-probe-vm-run-only.txt`; 되풀이 `p49-probe-vm-warp-repeat.txt`·`p49-probe-vm-indirect-repeat.txt`; 개발 중 `p49-probe-vm-dev-build1~4.txt`).
+
+| 실행 | 장치 | 결과 | 평균 / p95 (ms, 확인 안 한 프레임 270장) | DO_NOT_WAIT 되물음 |
+|---|---|---|---|---|
+| arm64 --warp | Microsoft Basic Render Driver | `checks=390 failed=0 result=PASS` | 0.183 / 0.299 | 150 |
+| arm64 | Parallels Display Adapter (WDDM) | `checks=390 failed=0 result=PASS` | 0.911 / 1.737 | 0 |
+| x64 --warp | Microsoft Basic Render Driver | `checks=390 failed=0 result=PASS` | 0.177 / 0.320 | 196 |
+| x64 | Parallels Display Adapter (WDDM) | `checks=390 failed=0 result=PASS` | 0.885 / 1.707 | 0 |
+| arm64 --warp 전체, 다섯 번 더 | WARP | 다섯 번 모두 `checks=390 failed=0 result=PASS` | — | — |
+| arm64 --warp --only copy / discard,query / draw (60프레임) | WARP | 각각 `failed=0 result=PASS`(검사 36 / 36 / 42) | — | — |
+
+- **WARP의 `--only indirect`만 가끔 틀립니다**: 300프레임 실행 아홉 번 중 둘에서 검사 하나가 `indirect-instances ok=0 ... got=<앞 프레임의 인스턴스 수> want=<이번 값>`이었습니다(60프레임 한 번 중 한 번도). 같은 프레임의 `copy-args`(인자 버퍼를 나중에 읽은 값)는 맞았으므로, 간접 그리기가 바로 앞의 `CopySubresourceRegion`이 쓰기 전의 인자를 읽은 것입니다. D3D11은 이 순서를 보장하므로 WARP 쪽 순서 문제로 봅니다 [VM에서만 본 것, 원인 확인 안 함]. Parallels에서는 같은 모드(300프레임 한 번)가 PASS였고, 전체 모드(그 사이에 그리기 묶음이 끼어 있음)는 WARP에서도 일곱 번 모두 PASS였습니다. 우리 드라이버에서는 이 검사의 실패도 실패로 봅니다(`P49-HW-REQUEST.md`).
+- 개발 중 첫 빌드 둘은 시험 프로그램 쪽 `/W4 /WX` 경고(이름 가림 C4456, 도달 못 하는 `return` C4702)로 실패했고 고친 뒤 통과했습니다.
+
+### 아직 모르는 것 (실기에서 가를 것, `P49-HW-REQUEST.md`)
+
+- 우리 드라이버에서 `nwd3d11_copy`가 PASS인지(장벽 없는 Dispatch 사슬, GPU 버퍼 복사, 복사 뒤 DISCARD·UpdateSubresource, 그리기가 읽은 버퍼로의 복사, Flush 없는 스테이징 되묻기).
+- GravityMark D3D11이 같은 그림으로 그려지는지, 점수·초당 프레임과 프레임당 제출 수가 얼마가 되는지. 스위치를 하나씩 끈 실행으로 두 고침의 몫을 가릅니다.
+- 남는 제출·기다림 중 무엇이 큰지(40자 사유 기록). 후보는 A-2 표의 "후보" 줄: 스테이징 Map의 GPU 전체 기다림(`flush_retire`), 텍스처 복사 뒤 `pipe->flush`, 이벤트 쿼리 End의 `pipe->flush`, 프레젠트 자원 교체의 전체 기다림.
+- 바탕화면(DWM)·Edge가 2783처럼 그려지는지(같은 UMD를 씀).
