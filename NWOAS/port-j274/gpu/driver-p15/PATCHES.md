@@ -1358,3 +1358,186 @@ NWGL summary isolate=1 info=PASS buffers=PASS cubemap=PASS readback=FAIL layered
 - EEVEE 그림자 경로(`shadowatlas` atomic, 8192 첨부 없는 프레임버퍼 + 뷰포트 번호 + 이미지 원자 연산 + 범위 밖 층)가 맞는지. 맞다면 B16의 그림자 문제는 512 MiB 아틀라스 할당(`alloc`, `alloc-pressure`, `alloc-slots`와 B16 원문 값)으로 좁혀집니다.
 - B18 `0xd000009a`가 어떤 크기의 렌더였는지(원문 값).
 - 층 되풀이의 프레임당 비용(Blender가 층 그리기를 쓰는 경우가 있다면 `measure-wgl-layered-draw`로 보임).
+
+## P53 (NWOAS-J274, 2026-11-27) — Blender 안에서 512 MiB 그림자 아틀라스 할당이 실패하는 원인 가르기 (판 2786, 차례 1)
+
+결론: **이번 차례는 원인을 좁히고 가르는 시험을 넣은 판입니다. 드라이버 소스는 2785와 같습니다(`P53-driver.diff`: 차이 없음, 판 번호만 다름).** 코드로 확정한 것: B19의 512 MiB 아틀라스(1024x1024x128 R32UI 2D 배열)는 개수 한도로 실패한 것이 아닙니다. 코드상 남는 실패 자리는 **umd_* 장치의 `pfnAllocateCb`가 돌려준 `E_OUTOFMEMORY`** 하나입니다(2785 B19 추적의 `measure-memory-refusal` 단계 칸 = 1이 나오면 확정; `pfnAllocateCb` 전의 이른 거절은 `LastScreenError`를 새로 쓰지 않아 다섯째 값만으로는 가를 수 없음, `umd_win32_screen.c` 1036~1120). 그 아래 이유는 KMD 풀 약속(`AdmissionMemoryPoolReserve`)의 거절 넷(P38 승인 한도, Windows 저메모리, 백킹 페이지, 신호 없음)이나 dxgkrnl 자신 중 하나이고, 코드만으로는 고를 수 없습니다. **가장 가능성이 높은 것은 P38 승인 한도(구역 4096 MiB − 여유 256 MiB = 3840 MiB)입니다: Blender가 약 3.3 GiB 넘게 쥐고 있으면 512 MiB가 더 들어가지 못합니다** [가설: 이 기기의 구역·한도는 계산값, Blender가 쥔 양은 미측정]. 가르는 값은 이미 맥미니의 2785 B19 추적에 있는 `measure-memory-*` 줄과, Blender를 끈 직후의 KMD 풀 영수증 `Wom1M2PoolDemand`이며, 이것과 새 시험 `poolramp`을 `P53-HW-REQUEST.md`로 요청했습니다. 고침은 원인이 확정된 뒤에 합니다(추측으로 기본값을 바꾸지 않음). [빌드만, 실기 전]
+
+### A. 거절 줄의 칸 풀이 (코드로 확정)
+
+| 줄 (B19, 2785) | 칸 | 값 | 뜻 | 근거(이번 작업 트리) |
+|---|---|---|---|---|
+| `reject-screen-create hr=0x80004005 … 00000fee 00000001 20000000 00000000 8007000e 00000000 0000000f` | 1 | 0xfee = 4078 | 그 순간 umd_* 장치에서 살아 있던 칸 수 | `render-admission/umd/src/umd_win32_screen.c` 1393~1398 |
+| | 2 | 1 | 클래스 1 = 일반(General) | 같은 곳 1398 |
+| | 3·4 | 0x20000000 / 0 | 요청 바이트 = 512 MiB | 1399 |
+| | 5 | 0x8007000e | `LastScreenError` = `E_OUTOFMEMORY` | 1400, 값을 넣는 곳 1277 |
+| | 6 | 0 | `DrawTerminal`·`ScreenClosing` 모두 아님(장치는 멀쩡함) | 1401~1402 |
+| | 7 | 0xf | CPU 읽기·쓰기 + GPU 읽기·쓰기 (`apple_agx_win32_device_info.h` 23~26) | 1403 |
+| 둘째 `reject-screen-create … 00000fc4 …` | 1 | 0xfc4 = 4036 | 같은 할당의 두 번째 시도: winsys가 BO 캐시를 비운 뒤 한 번 더(`mesa/winsys/agx_win32_asahi_bo.c` 482~486 `cache_reclaim`), 칸 42개가 줄었는데도 실패 | |
+| `reject-batch hr=0x80004005 00000005 00000005 00020000 00001001` | 1 | 5 | 종류 5 = BO 만들기 실패 | `agx_win32_asahi_bo.c` 488~494 |
+| | 2 | 5 | 결과 `AgxWin32NativeDeviceCallback`(화면 버퍼 만들기 콜백이 거절, 깨끗한 거절) | `agx_win32_native_device.h` 17~24 |
+| | 3 | 0x20000 | 4 KiB 페이지 수 = 512 MiB | 493 |
+| | 4 | 0x1001 | 클래스 1 \| (정렬 0x10 페이지 = 64 KiB)<<8 | 494 |
+| `reject-wgl-resource hr=0x8007000e 00000d07 00000400 00010400 00000080 0000800a 00000004 00000002 00000fc5 00000000` | 1 | 0xd07 | 대상 7 `PIPE_TEXTURE_2D_ARRAY` \| 형식 13 `PIPE_FORMAT_R32_UINT`<<8 (P51 B) | `windows/icd/agx_wgl_icd.cpp` 187~195 |
+| | 2·3 | 0x400 / 0x10400 | 너비 1024 / 높이 1024 \| 깊이 1<<16 | |
+| | 4 | 0x80 | 층 128, 밉 0, 표본 0 → **1024x1024x128 R32UI = 512 MiB, EEVEE 기본 그림자 풀과 같은 크기(확정)** | |
+| | 5 | 0x800a | 바인드 `SHADER_IMAGE(1<<15) \| SAMPLER_VIEW(1<<3) \| RENDER_TARGET(1<<1)` (고정 Mesa `p_defines.h` 456~471, VM에서 확인) | |
+| | 7·8·9 | 2 / 0xfc5 / 0 | 백엔드 상태 = `GpuvaReady`만(고장 아님), 살아 있는 BO 4037, BO 캐시 0개(이미 비움) | |
+
+**4096 근처라는 점은 원인이 아닙니다.** ① ICD의 칸 표는 P50부터 262144칸이고(P50 C), ② 두 번째 시도는 4036칸에서도 실패했으며(첫 시도보다 42칸 적음), ③ `buffers` 시험은 2만 개를 쥔 채 할당·그리기가 되고(P51 실기), ④ Blender는 같은 실행에서 4078칸에 이르기까지 할당을 계속 받았습니다. 4096개 한도라면 4036·4078에서는 받아야 합니다. KMD에서 4096인 상수(`apple_agx_gpuva_g3_graph.h` 16·17·32·93, `apple_agx_g3_copy_abi.h` 73)는 해시 칸·질의 개수이고, 할당 만들기 경로(`allocation_windows.c` 440~721)는 개수 표를 쓰지 않습니다.
+
+### B. `E_OUTOFMEMORY`가 나온 곳 (코드로 확정, 한 단계 아래부터는 후보)
+
+| 단계 | 내용 | 근거 |
+|---|---|---|
+| ICD 장치는 `HeapStaging`을 켜지 않음 | 그 칸을 켜는 곳은 D3D12 소유자 하나(`mesa/winsys/agx_d3d12_windows.cpp` 1117). ICD 어댑터는 `HeapAlloc(HEAP_ZERO_MEMORY)`(`agx_wgl_icd.cpp` 339) | grep |
+| 그래서 플래그 0xf 할당은 `systemDirect` | `umd_win32_screen.c` 1067(`systemDirect = !BorrowedStaging && Bytes <= MaximumBytes`), 1073~1075는 `HeapStaging`일 때만 끔 | |
+| 단계 2(512 MiB `VirtualAlloc`)는 지나지 않음 | 1210 `!systemDirect`일 때만. **남는 실패 자리는 단계 1, 1174 `pfnAllocateCb`**. 이른 `return 0`(1036~1120: 인자·클래스·빈 칸 없음·장치 닫힘)은 `LastScreenError`를 쓰지 않으므로, 확정은 `measure-memory-refusal`(실패 뒤 되돌리기 전에만 나옴, 1237)의 단계 칸으로 | 2785 ICD에 `measure-memory-*`·`g4-native-allocate-cb` 이름이 들어 있음(`strings`, `APPLE_AGX_GPUVA_WINSYS` 경로가 컴파일됨) |
+| `pfnAllocateCb` → KMD `DxgkDdiCreateAllocation` | 클래스 ≠ 0이고 풀이 있으면 `AdmissionMemoryPoolReserve(context, 512 MiB)`가 거절하면 `STATUS_NO_MEMORY`(런타임은 `E_OUTOFMEMORY`) | `render-admission/src/allocation_windows.c` 609~623 |
+| 풀 약속은 **장치 전체**의 합 | `Context->PoolDemand`(어댑터 문맥), DWM·다른 프로세스 몫 포함. 약속은 할당이 없어질 때(`DxgkDdiDestroyAllocation`) 풀림 | `pool_windows.c` 788, `allocation_windows.c` 817~819 |
+
+KMD 쪽 거절 이유(`pool_windows.c` 779~849 `AdmissionPoolReserveOnce`, 536~573 `AdmissionPoolMayGrow`, `render_pool_slab.c` 110~150):
+
+| 사유 | 조건 | 이 기기에서 (계산·가설) |
+|---|---|---|
+| 6 SEGMENT (P38) | 약속 합 + 요청 > `AdmitGranules` = 구역 − `Wom1PoolAdmitMarginMiB`(기본 256 MiB) (805~810, 1787~1792) | DXGI가 알린 구역 3 = 4096 MiB이면 한도 3840 MiB → **약속 합이 3328 MiB를 넘으면 512 MiB는 거절** [계산]. 시험의 `alloc-pressure`는 2048 + 512 MiB라 한도에 닿지 않음 |
+| 1 LOW_MEMORY | Windows `LowMemoryCondition`이 켜짐(2초 기다린 뒤 실패, 851~932) | Blender의 CPU 메모리와 풀 약속(약속은 Windows 페이지를 그 자리에서 가져옴, `allocation_windows.c` 614~618)이 13 GiB를 거의 다 쓰면 [가설] |
+| 3 BACKING | `MmAllocatePagesForMdlEx`가 2 MiB·64 KiB 덩이를 주지 못함 (355~418) | 같음 |
+| 5 HEADROOM | 기본 몫 너머의 성장(565~571) | `BaseGranules < ReserveCap`일 때만. 기본 몫 크기 = min(창, 중개 표 − 256 MiB, RAM의 50% − 256 MiB)이고 구역도 같은 식에 더 큰 몫이라, 창(4096)이 둘 다 정하면 같아서 일어나지 않음 [계산: RAM 13 GiB 기준] |
+| (KMD는 통과) | dxgkrnl/VidMm이 만들기를 거절(커밋 등) | 코드로 볼 수 없음 |
+
+가장 가능성이 높은 것을 6으로 보는 까닭 [가설]: 시험 프로그램은 같은 크기를 2 GiB를 쥔 뒤에도 받는데, Blender 무거운 장면(136만 면, 물체 36개, 솔리드·재질 미리보기·EEVEE 렌더를 차례로 돌림)은 그보다 많이 쥐고 있을 수 있고, 6은 그 차이 하나로 설명됩니다. 1·3은 Windows가 13 GiB 거의 전부를 쓴 상태여야 합니다. 지운 할당의 약속이 dxgkrnl의 늦은 파괴 때문에 바로 풀리지 않을 가능성도 있습니다(UMD는 제출이 끝난 뒤에만 `pfnDeallocateCb`를 부름: `umd_win32_screen.c` 1838~1839·1894, 그 뒤 KMD의 `DestroyAllocation`이 언제 오는지는 dxgkrnl이 정함) [미확인]; `poolramp`의 churn 줄이 가릅니다.
+
+이미 있는 기록으로 가를 수 있는 것: `AdmissionUmdScreenMemoryRefusal`(`umd_win32_screen.c` 702~827)은 화면 버퍼 만들기가 실패한 순간 되돌리기 전에 `measure-memory-refusal/storage/system/process/state/residency`를 남기고(장치마다 처음 4번, 714), `measure-` 줄은 거절 전용 필터를 통과합니다(`umd_runtime_device.c` 308~310, 454~459). 실패 단계(1·2), 이 프로세스가 쥔 GPU 할당 바이트, 남은 물리·커밋이 거기 있습니다. KMD 쪽 이유는 장치 키의 `Wom1M2PoolDemand` 영수증 v16(`render_pool_demand.h` 118~206)의 `LastReserveFailure`·`SegmentRefusals`·`RefusalCounts`에 있습니다. 단, 사유 6 거절은 영수증을 곧바로 쓰게 하지 않습니다(`pool_windows.c` 617~637의 실패 합계에 `SegmentRefusals`·`HeadroomRefusals`가 없음). 약속 합이 16 MiB 넘게 움직이면 그때 쓰이고 `LastReserveFailure`는 남으므로, Blender가 끝난 직후에 읽으면 됩니다. 그래서 KMD는 바꾸지 않았습니다.
+
+### C. 새 시험 프로그램 `nwoas-tests/p53-gl-probe/` (P51 것을 복사, P51 폴더는 그대로)
+
+| 바뀐 것 | 내용 |
+|---|---|
+| `poolramp` (새, 15번째 시험) | 256 MiB씩(RGBA8 2048x2048 텍스처 12개 = 192 MiB, `glTexStorage2D` + 1텍셀 쓰기, 64 KiB 버퍼 1024개) 3.75 GiB까지 또는 쌓는 자원이 처음 거절될 때까지. 2 GiB부터 단계마다 Blender처럼 `glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32UI, 1024, 1024, 128)`, 마지막 텍셀 쓰고 읽고 지움; 실패하면 64층·32층도. 단계마다 Windows 메모리 줄(남은 물리·커밋, 사설 커밋, DXGI 로컬 예산·사용량)과 KMD 풀 영수증 줄. 3.25 GiB 이상 쥐었으면 churn: 가장 최근 1 GiB를 지우고 곧바로·`glFinish` 뒤·0.1초·1초 뒤 512 MiB. 판정: 2 GiB를 쥔 채 512 MiB, 전부 지운 뒤(`glFinish`, 1초) 512 MiB와 보통 그리기. 2 GiB 넘는 단계와 churn은 판정하지 않음 |
+| `--pool-receipt` (새 선택) | GL 없이 `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\APPL0002\0\Device Parameters`의 `Wom1M2PoolDemand`를 읽어(지휘 세션의 `nwoas_scripts/gpucov/probe/nwgpuprobe_mem.inc`와 같은 키) `render_pool_demand.h`의 v16 구조로 풀어 찍음: 구역·승인 한도·기본 몫·RAM, 약속 합·최고·전체 약속, 쥔·커밋된 크기, 거절 수(사유별), 마지막 거절(사유, 요청 바이트, 그때의 약속 합, High/Low). 판·크기가 맞지 않으면 `layout=mismatch` |
+| `--ramp-steps N` | `poolramp`의 마지막 단계(빌더 VM 점검용, 기본 15) |
+| `build.ps1` | 저장소의 `drivers/apple-agx/render-admission/include`를 include 경로로, `advapi32.lib dxgi.lib dxguid.lib` 추가 |
+
+새 파일: `build-p53.sh`(build-p51.sh 바탕, PACKAGE_BUILD 2786, 실행 이름 `j274p53-<시각>`, 14단계를 `agx-build/scripts-p53`에서), `agx-build-p53/14-probe-p53.ps1`(14-probe-p51의 사본, `nwoas-tests/p53-gl-probe`).
+
+### D3D 경로에 주는 영향
+
+드라이버 소스(`drivers/`)를 바꾸지 않았습니다(`git diff 1265aec -- drivers/`가 비어 있음). D3D UMD·KMD의 동작은 2785와 같고, 바이트는 판 번호 때문에 다릅니다.
+
+### 빌드 기록
+
+`build-p53.sh`를 처음부터 한 번(실행 이름 `j274p53-11270814`, 2026-11-27 08:14~08:23): 15단계 모두 rc=0, prlctl 재시도 없음. DriverVer 30.0.2786.0, KMD 빌드 `warning C` 92 · `error C` 0(2785와 같음), STAMPINF/INF2CAT/SIGN 0, `Package versions coherent: 30.0.2786.0`. INFVERIF_RC 1627, `ERROR(1322)` 넷(2785와 같음). ICD 단계: 생성기 `screen=78 context=148`, `COMPILE_PASS 26 warnings=69`, `LINK_PASS`, `PE AA64 machine (ARM64)`, `EXPORTS_DRV 19/19`, 내보내기 51개(모두 2785와 같음). 결과물 `vm-share/media/nwoas/out/j274-full-20261127-0814-p53`(맨 위에 `nwgl_probe.exe`, `nwd3d11_copy-arm64/x64.exe`), 단계 기록 `build-logs/p53-20261127-0814-p53-step*.log`, 전체 출력 `build-logs/p53-full-run.txt`.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18402304 | `e0931308ec7c19f4238dc5ad433ef1f0e86106c711fe1a5c725945ce99825b84` |
+| AppleAgxRenderAdmission.sys | 654096 | `0f2c1e1bc87c061e0daf32679b61fe46c3a285212190a628c961ee5627ef3be1` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `03e92fd41eb6caf43533144d15a6b84d3abbddcc8d8207a070bf9ab263dd6d48` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13529088 | `4ffa2623e1c65b3b72469e402e8054b9b102ffcaf1bfb95b7d9ff17973b662b2` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14099456 | `7882fa010d600c3f154adf60ec754e892fd5c5f17f0415251d90401208f6e012` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13744128 | `51303f6fc4f31aa9e61b740a5b58be37ab13e067b284e2bcbbd9370621485f34` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `a19208980b30afdbe6301aa01a9616fced8c3becb3a41538c57b08950bf7bd4f` |
+| appleagxrenderadmission.cat | 5101 | `5c9007c6d2851723fc42bdec1fc7c4abe2f3a457c7e2fa985444ece8b3bf5fa5` |
+| nwgl_probe.exe (P53 시험 프로그램, 결과물 폴더 맨 위, 패키지 밖) | 291840 | `48df1ca9cef6ee0f47598901613db15a63e57ae5bb4ba0aa0f6920086c14f5e2` |
+| nwd3d11_copy-arm64.exe (P49 시험 프로그램, 소스 그대로 다시 빌드) | 165376 | `14ab28c21b9ea050fef00a1287637b752a39a5b580915f6fb2c8440041c399f0` |
+| nwd3d11_copy-x64.exe (같음) | 179712 | `46c1d9b775e98e8832ebfa57b57c9e2d3f34b7fd36e8da4938cab51e80158d1a` |
+
+패키지는 2785와 같은 8개 파일이고 크기도 모두 같습니다(소스가 같고 판 번호만 다름).
+
+### 시험 프로그램(VM에서 돈 것만 확인)
+
+패키지의 `nwgl_probe.exe`를 VM의 로그인 사용자 세션에서 `--isolate --timeout 240 --ramp-steps 9`로 돌렸습니다(전문 `build-logs/p53-probe-vm-run.txt`; 개발 중 단독 빌드의 `--pool-receipt`·`poolramp` 실행 `p53-probe-vm-dev-run1.txt`). VM의 OpenGL은 Parallels 것이고 우리 ICD가 아닙니다. 요약 `passed=12 failed=3`: readback·layered·shadowatlas FAIL은 P51 VM 실행과 같은 Parallels 쪽 사정(P51 절), `poolramp`은 `judged_2g=1 after_release=1 draw=1 ... result=PASS`(9단계 = 2.25 GiB까지). **VM에서 돌지 않은 갈래**: 영수증 풀이(VM에는 우리 장치가 없어 `read=0 error=2`; 구조는 이 맥의 clang으로 `sizeof(ADMISSION_POOL_DEMAND_RECEIPT)` = 768, `AdmitGranules` 752·`SegmentRefusals` 760·`LastReserveFailure` 312·`SegmentBytes` 16을 계산해 P38 절의 v16 기록(752·760에 두 칸)과 지휘 세션 도구의 칸 위치(16·24)와 맞음을 확인, 크기·판이 다르면 시험 프로그램이 `layout=mismatch`를 찍음), churn(3.25 GiB 이상에서만), 3.75 GiB까지의 단계. 실기가 처음 돌립니다. 개발용 VM 폴더 `C:\agx\p53-gl-probe-dev`는 지웠습니다(빌드 중간물, 실행 출력은 위 파일로 남김).
+
+### 아직 모르는 것 (실기에서 가를 것, `P53-HW-REQUEST.md`)
+
+- B19의 실패 단계(1이어야 함)와 그때 Blender가 쥔 GPU 할당 바이트, Windows의 남은 물리·커밋(2785 B19 추적의 `measure-memory-*`, 요청서 R0).
+- KMD가 거절했는지, 거절했다면 어느 사유인지(Blender를 끈 직후 `--pool-receipt`의 `pool-last-refusal`).
+- 이 기기에서 512 MiB가 처음 실패하는 쥔 양(`poolramp`의 `first_atlas_failure_held_mib`)과, 지운 할당이 바로 풀에 돌아오는지(churn).
+- 그림자 풀을 256·128 MB로 줄이면 EEVEE 그림자가 생기는지(B22).
+- 원인이 사유 6이고 Blender의 실제 사용량이 3.3 GiB를 넘는다면 드라이버 쪽 낭비(64 KiB 올림, 캐시 등)로 줄일 수 있는 양이 있는지, 아니면 풀 창(4 GiB)이 정말 모자란 것인지 — 다음 차례가 숫자로 판단합니다.
+
+## P53 차례 2 (판 2787) — 3,202 MiB 내역 가르기 영수증, 풀을 4 GiB보다 크게 쓰는 조건, 승인 여유분 256 MiB의 근거
+
+결론: **① Blender가 쥔 3,202 MiB 가운데 드라이버가 만든 낭비로 "확실하다"고 코드와 실기 값으로 말할 수 있는 것은 아직 없습니다.** 실기 값이 지운 것: ICD가 붙인 CPU 사본·병합 기준 사본은 풀에 하나도 없고(`measure-memory-storage` 2·3번 줄이 0), BO 캐시는 거절 순간 이미 비워졌습니다(`reject-wgl-resource` 마지막 값 0, 재시도에서 42개 54 MiB를 돌려줌). 남은 후보 중 코드로 "개수 × 64 KiB까지"의 낭비가 확실한 것은 작은 BO의 64 KiB 올림(특히 셰이더 변형마다 BO 하나인 `Executable`)인데, 그 크기는 크기별 분포가 없어 모릅니다. 그래서 이번 판은 **거절 순간 살아 있는 BO를 라벨·크기별로 세는 영수증(`measure-wgl-census*`)** 을 ICD에 넣었고, 줄이는 고침은 그 숫자를 보고 넣습니다(추측으로 셰이더 묶기 같은 큰 변경을 실기 없이 넣지 않음). **② 풀 구역을 4 GiB보다 크게 쓰는 것은 KMD가 이미 하이퍼바이저가 알리는 창 크기를 읽어 따릅니다(코드 변경 불필요).** 창 말고 구역을 묶는 것은 하이퍼바이저의 중개 표 크기와 Windows의 그래픽 메모리 정책(기본 RAM의 50%)이고, 이 기기에서 기본 정책 그대로 창을 8 GiB로 키우면 구역은 6400 MiB에서 멈춥니다 [계산]. **③ 여유분 256 MiB는 측정으로 정한 값이 아니라 P38이 고른 어림값입니다.** 2774 fill2의 장치 초기화는 약속 합이 구역(4096)을 넘었을 때 났고, 여유가 0이어도 그것은 막힙니다. 더 작은 값이 안전하려면 "새 할당이 들어갈 연속 빈 자리가 구역 안에 있다"가 필요한데, 그것은 여유분이 아니라 배치 상태가 정합니다(아래 C). 드라이버 소스는 ICD·winsys의 영수증만 바뀌었고 KMD·D3D 동작은 2786과 같습니다. [빌드만, 실기 전]
+
+지휘 세션의 2차 정정(`P53-HW-RESULTS.md` 2차)을 반영합니다: EEVEE 태양 그림자는 원래 나오고 있었고(하늘 텍스처의 태양 때문에 Cycles와 달라 보였던 것), 끝 기준 2는 충족으로 봅니다. 남은 본론은 끝 기준 1(풀 승인 한도에 걸리는 512 MiB 거절)입니다. 그래서 P51 절의 "B16 그림의 태양 직사광·그림자 없음은 이 할당 실패일 가능성이 높다"는 가설은 틀렸습니다.
+
+실기 값 바로잡기: `P53-HW-RESULTS.md`의 "남은 커밋 약 13 GiB"는 총 커밋 한도(`ullTotalPageFile` 0x379e9f000 = 14,238 MiB)입니다. 거절 순간 **남은 커밋은 0x50334000 = 1,283 MiB** 였고(`measure-memory-system` 12·13칸), Blender 프로세스의 사설 커밋은 0x18bfa4000 = 6,335 MiB(`measure-memory-process` 8·9칸, 작업 집합 1,468 MiB)였습니다. 이번 거절의 원인은 아니지만(단계 1, 사유 6), 풀을 키우면 Windows 커밋이 다음 한도가 될 수 있습니다 [가설: 풀 덩이(`MmAllocatePagesForMdlEx`)가 커밋에 잡히는지는 확인하지 않음].
+
+### A. 3,202 MiB 내역 — 지금 아는 것과 새 영수증
+
+| 묶음 (2786 B21 `measure-memory-*`, 첫 시도) | 개수 | MiB | 근거 |
+|---|---|---|---|
+| Blender의 umd_* 칸 전부 (모두 상주) | 4,079 | 3,202 | `measure-memory-storage` 1번 줄 7~9칸, `measure-memory-residency` 1번 줄 7~9칸 |
+| 그중 CPU에 매핑된 칸 | 3,708 | 1,086 (평균 300 KiB) | 같은 줄 10~12칸 |
+| 그중 매핑되지 않은 칸 | 371 | 2,116 (평균 5.7 MiB) | 같은 줄 13~15칸 |
+| 제출에 묶여 있던 칸 | 47 | 48 | `measure-memory-residency` 1번 줄 10~12칸 |
+| ICD의 CPU 사본·병합 기준 사본 | 0 | 0 | `measure-memory-storage` 2·3번 줄 |
+| BO 캐시가 재시도 전에 돌려준 것 | 42 | 54 | 첫·둘째 시도의 칸 차이(0xc81b9600 − 0xc4be9600), `agx_win32_asahi_bo.c` 482~486 |
+| KMD 약속 합(둘째 시도) − Blender 칸 합(둘째 시도) | — | 3,340 − 3,148 = 192 | Blender 앞 영수증의 다른 프로세스 몫 119 MiB(764개)를 빼면 73 MiB가 설명되지 않음: Blender 창 때문에 늘어난 DWM 몫, 또는 dxgkrnl의 늦은 파괴 [미확인] |
+
+계산: 첫 시도 때 약속 합은 둘째 시도의 3,340 + 캐시가 돌려준 54 ≈ 3,394 MiB였을 것이고(KMD 약속은 `DxgkDdiDestroyAllocation`에서 곧바로 풀림, `allocation_windows.c` 817~819), 그러면 첫 시도는 66 MiB, 캐시를 비운 둘째 시도는 12 MiB가 모자랐습니다 [계산: 첫 시도의 약속 합은 영수증에 없음].
+
+드라이버가 만들 수 있는 낭비 후보와 코드상 상한:
+
+| 후보 | 코드 | 이번 실기 값으로 | 크기 |
+|---|---|---|---|
+| 작은 BO의 64 KiB 올림 | winsys `agx_bo_create`가 모든 BO를 64 KiB로 올림(`agx_win32_asahi_bo.c` 430~432; KMD·VidMm의 할당 정렬 64 KiB, 풀 단위 64 KiB). asahi는 셰이더 변형마다 BO 하나(고정 Mesa `agx_state.c` 1571 `"Executable"`, `agx_linker.c` 123), 쿼리마다 BO 하나(`agx_query.c` 190, 16바이트), 일괄 처리 풀은 256 KiB 덩이(`pool.c` 17·22) | 확정 못 함 | 최대 4,079 × 64 KiB = 255 MiB(모든 칸이 1바이트일 때). 실제는 새 영수증의 `rounding KiB` |
+| 밉·표본 과할당, 압축 메타데이터 | asahi의 레이아웃(`ail`) 크기를 그대로 받음(`agx_pipe.c` 725 `layout.size_B`) | 확정 못 함 | 라벨별 영수증(`Texture`·`Render_target`)으로 크기 범위만 |
+| BO 캐시 | 64 MiB·128개 상한(`agx_win32_asahi_bo.h` 19~20), 거절 때 비움 | 이미 비워짐 | 거절 순간 0 |
+| 지운 뒤 늦게 돌려주기 | UMD는 제출이 끝난 칸만 `pfnDeallocateCb`(`umd_win32_screen.c` 1838~1839); 지운 VA만 늦게 풂(`agx_win32_asahi_bo.c` 279~286, 64개) | 위 73 MiB가 이것인지 미확인 | — |
+| ICD가 붙인 사본 | `AGX_WIN32_BO_SHADOW`는 CPU 메모리(malloc), 풀 밖. T13 사설 사본은 ICD에서 꺼짐(`HeapStaging` 0) | 0 (위 표) | 0 |
+| 앱이 쥔 것 | Blender 4.5의 RENDERED 뷰포트 EEVEE와 최종 렌더 EEVEE는 각자 그림자 아틀라스를 가짐 [가설: 371개 2,116 MiB 안에 뷰포트의 512 MiB 아틀라스가 있는지 새 영수증의 크기 칸(>256M)으로 확인] | — | 드라이버 낭비 아님 |
+
+새 영수증(ICD에서만, 거절된 자원 뒤 프로세스마다 처음 2번; D3D 소유자는 부르지 않음):
+
+| 파일:줄 | 바꾼 것 |
+|---|---|
+| `mesa/winsys/agx_win32_asahi_bo.c` 70~72, 431, 465, 557 | `struct windows_bo`에 `RequestBytes`(Mesa가 요청한 크기, 64 KiB 올림 전). 새 BO와 캐시에서 다시 쓰는 BO에 기록만 함 |
+| 같은 파일 끝 `AgxWin32AsahiCensus` | 핸들 색인(`HandleMap`)을 훑어 BO마다 할당 크기(GPU 주소 길이, 가상 BO는 자기 64 KiB 닻), 요청 크기, 캐시·가상·가져온 것·실행·LOW_VA·CPU 매핑·GPU 전용을 세고, 크기 구간 8개, Mesa 라벨(문자열 비교, 처음 24개)별로 합함. 아무것도 바꾸지 않음 |
+| `agx_win32_asahi_bo.h` 끝 | 구조체 `AGX_WIN32_ASAHI_CENSUS`와 선언 |
+| `windows/icd/agx_wgl_icd.cpp` 165~231 `wgl_census_note`, 250 | `reject-wgl-resource` 바로 뒤 `measure-wgl-census`(총계 17칸), `measure-wgl-census-size`(구간마다), `measure-wgl-census-label-<라벨>`(라벨마다). KiB 단위 |
+
+이 영수증의 `rounding KiB`(할당 − 요청)가 올림 낭비의 정확한 양이고, `Executable`·`Batch_pool`·`Constant_buffer` 같은 라벨 줄이 어디서 나오는지를 줍니다. 다음 차례는 그 숫자로 고칠 것을 고릅니다: 셰이더 변형 묶기(작은 실행 BO 여러 개를 BO 하나에 나눠 담기), 작은 버퍼 묶기, 또는 낭비가 작으면 "풀이 모자람"으로 확정.
+
+### B. 풀 구역을 4096 MiB보다 크게 — 지금 코드가 하는 일과 바뀌어야 하는 것
+
+| 무엇 | 지금 코드 | 큰 창에서 |
+|---|---|---|
+| 창 크기를 KMD가 아는 법 | 하이퍼바이저의 풀 창 레지스터를 읽음: `AGX_POOL_WINDOW_REG_IPA`(주소), `REG_CAPACITY`(크기), 상태에 `BROKER` 비트가 있으면 `REG_BROKER_PAGES` × 16 KiB(중개 표 크기) (`pool_windows.c` 86~123, 103~110). ACPI·레지스트리·하이퍼콜이 아님 | 하이퍼바이저가 `CAPACITY`를 크게 알리면 KMD는 그대로 따름(아래 식). **KMD 코드 변경 없음** — 4 GiB 창인 지금은 2786과 같음 |
+| 구역 3 크기 | `AdmissionPoolDemandStart`(`pool_windows.c` 1747~1771): min(창, 중개 표 − 256 MiB, 몫 − 어퍼처 여유 256 MiB), 64 MiB 단위(`render_pool_demand.c` 329~351). 몫 = `AdmissionPoolDemandShareBytes`(`render_pool_demand.c` 314~327): `Wom1PoolPercent`(기본 75%)를 바라되 VidMm의 정책 몫을 넘지 않음 | 이 기기(RAM 13,342 MiB, 정책 기본 50%): 몫 6,671 MiB → 구역 상한 6,400 MiB [계산]. 8 GiB를 쓰려면 Windows 정책 `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager\SystemPartitionCommitLimitPercentage`를 64 이상으로(최대 80%) 쓰고 재부팅(VidMm이 시작 때 한 번 읽음, `render_pool_demand.h` 246~264; 부팅 뒤에 쓴 값은 KMD가 기본 몫으로 낮춤 `render_pool_demand.c` 323) [계산: (8192+256)/13342 = 63.3%] |
+| 기본 몫 너머 성장 | 기본 정책 몫으로 잰 크기(`BaseGranules`)를 넘는 덩이는 Windows가 `HighMemoryCondition`을 알릴 때만, 중립이면 512 MiB까지만 (`pool_windows.c` 553~572, rc109·rc115) | 정책을 올려 구역이 기본 몫(6,400)보다 커지면 이 규칙이 켜짐: 6,400 + 512 MiB 너머는 Windows 메모리가 넉넉할 때만. 지금(창 4096 < 6,400)은 꺼져 있음(영수증 `base_segment_mib=4096` = `segment_mib`) |
+| 승인 한도 | 구역 − 여유(기본 256 MiB, `pool_windows.c` 1787~1792) | 구역을 따라 자동으로 커짐 |
+| 풀 상태 표 | 64 KiB 단위 수만큼 `ExAllocatePool2`(1796~1803), CPU 창 `MmMapIoSpaceEx(창 주소, 구역 크기)`(1843) | 8 GiB = 131,072칸, 비페이지 풀 약 3 MiB [계산]. 바꿀 것 없음 |
+| VidMm에 알리는 구역 주소 | `ADMISSION_MEMORY_POOL_GPU_VA` 0x1700000000 + 구역 크기 (`pool_windows.c` 26, 1906~1908) | 0x1700000000 + 8 GiB = 0x1900000000. 구역 1·2의 주소(`apple_agx_physical_topology.c` 38·44)와 겹치지 않음 [사실: 시험의 값 0x100000000·0x1500000000]. 구역 주소는 VidMm 안의 이름이고 UAT 주소가 아님(P46 설계 2장) |
+| 한 덩이 최대 | 일반 BO는 구역 크기와 4 GiB − 64 KiB 중 작은 쪽(`allocation_windows.c` 80~95, VidMm의 FILL/TRANSFER가 MAXULONG 넘게 못 함), UMD도 한 덩이 `Bytes > MAXUINT32` 거절(`umd_win32_screen.c` 1039) | 그대로(한 덩이 4 GiB 미만은 구역이 커도 같음). 총량은 제한하지 않음 |
+| GPU 주소(UAT) | winsys가 VidMm `ReserveGpuVirtualAddress`로 BO마다 받음, 일반 범위 2^39 = 512 GiB(`agx_win32_gpuva.c` 6, 92~96), 셰이더(LOW_VA)는 4 GiB 창(`apple_agx_g4_submit.h` 75) | 일반 범위는 충분. 셰이더 4 GiB 창은 구역과 상관없음 |
+| UMD·ICD | 구역 크기를 읽지 않음. 일반 클래스 최대(`lifecycle.c` 735 `AdmissionGeneralMaximumBytes`)만 받음 | 바꿀 것 없음 |
+| 하이퍼바이저 | 창 주소 0xd00000000, 크기 4 GiB(실행기 `NWOAS_AGX_POOL_IPA`), 중개 표는 RAM에서 정함 | 창 크기와 중개 표(구역 + 256 MiB 이상)를 함께 키워야 함. 영수증 `pool-bounds`의 `broker_mib`로 지금 값을 봄 |
+| `DESIGN-P46-pool-split.md`(구역 둘로 나누기) | 설계만, 구역 3·4는 같은 창을 나눔 | 창을 키우는 것과 따로입니다. 키운 창 위에서도 나누기는 그대로 적용되고, 키우기에는 나누기가 필요 없습니다 |
+
+시험 프로그램 `--pool-receipt`에 `pool-bounds` 줄을 더했습니다: `segment_mib`, `broker_mib`와 그 한도(−256), `graphics_share_mib`와 그 한도(−256), `base_segment_mib`, 정책 값. 구역이 둘 다보다 작으면 창이 정한 것입니다. 하이퍼바이저가 창을 키운 뒤 이 줄로 어느 한도가 남았는지 봅니다.
+
+### C. 승인 여유분 256 MiB
+
+| 물음 | 답 | 근거 |
+|---|---|---|
+| 왜 256인가 | 측정으로 정한 값이 아니라 P38이 고른 어림값. 주석의 까닭은 "VidMm 자신의 배치와 조각남" | `render_pool_demand.h` 114~117, `PATCHES.md` P38, `RESULT-2774.md` 17·133 |
+| P38이 막으려던 것 | 2774 fill2: 256 MiB 힙 15개(3,840)까지 정상, 16번째(합 4,096 + 다른 프로세스 103 = 4,199 > 4,096)는 사용량이 늘지 않음, 17번째에서 장치 초기화(0x887A0007) | `RESULT-2774.md` 2.2 |
+| 여유 0이면 그것이 막히는가 | 예. 약속 합 ≤ 구역이면 16번째부터 거절됨. 장치 초기화는 "약속 합 > 구역"에서 났으므로 여유분 크기와는 따로임 | 승인 검사는 약속 합 전체(모든 프로세스)를 봄(`pool_windows.c` 805~810) |
+| 구역 3에 약속 없이 놓이는 것 | 드라이버 쪽으로는 없음: 클래스 ≠ 0이면 모두 약속(`allocation_windows.c` 609~623), 클래스 0과 native staging은 구역 3 집합에 없음(582~586, 704~709) | 코드 |
+| 그러면 여유분이 지키는 것 | VidMm은 할당 하나를 구역 안의 연속 범위에 놓습니다. 총 빈자리가 충분해도 연속 빈자리가 모자라면 다른 할당을 내보내야 하고, 풀 전용(GPU 전용) 할당은 내보낼 곳이 없으며 CPU가 보는 것은 어퍼처의 4 KiB 페이지로 가서 UAT가 매핑하지 못함(`allocation_windows.c` 593~603) [가설: VidMm의 연속 배치 규칙은 문서·관찰 기반, 코드로 확인 못 함] | |
+| 더 작은 값이 안전한 조건 | 새 할당 크기 이상의 연속 빈 범위가 구역 안에 있을 때. KMD는 배치를 알고 있으므로(페이징 때 `AdmissionPoolDemandPlace`, `gpuva_g3_paging_windows.c` 536; 64 KiB 단위마다 주인, `render_pool_demand.h` 20~36) 가장 큰 빈 범위를 계산할 수 있습니다. "약속 합 + 요청 ≤ 구역 이고 요청 ≤ 가장 큰 빈 범위"로 바꾸면 여유분 없이도 같은 보호가 됩니다 [설계: 넣지 않음 — 생성 뒤 배치 전인 할당의 자리를 셈할 방법이 필요하고, KMD 승인 동작을 바꾸는 일이라 지휘 세션 판단] | |
+| 위에서부터 놓기(P43) | CPU가 보는 것은 위에서, 큰 GPU 전용은 아래서 놓여 조각남이 줄어듦 | `allocation_windows.c` 631~633 |
+
+실기 한 번(`P53-HW-RESULTS.md` 2차 1): 여유분 64 MiB(승인 한도 4,032)에서 같은 무거운 장면이 `segment_refusals=0`, 거절 줄 0, `peak_reserved_mib=3850`으로 끝났습니다. 약속 합이 구역의 94%까지 갔는데 장치 제거가 없었다는 한 번의 관찰이고, 조각남이 다른 순서에서도 괜찮다는 근거는 아닙니다. 낮춘 값을 기본으로 하려면 같은 실험을 다른 순서(poolramp, D3D12 큰 힙 채우기)에서도 거쳐야 합니다. 볼 것: 장치 제거(0x887A0005/7), 추적의 `reject-batch 3`, 영수증 `commit_failures`.
+
+### D3D 경로에 주는 영향 (차례 2)
+
+| 바꾼 공유 코드 | D3D 소유자에서 |
+|---|---|
+| `struct windows_bo`의 `RequestBytes` | 기록만 하고 읽는 곳은 `AgxWin32AsahiCensus` 하나 |
+| `AgxWin32AsahiCensus` | D3D UMD는 부르지 않음(ICD의 `wgl_census_note`만) |
+
+KMD 소스(`render-admission/src`)와 D3D UMD 소스는 바뀌지 않았습니다(`P53-driver.diff`).

@@ -1,0 +1,5 @@
+# P53 (판 2786) driver source difference against 2785 (P51, commit 1265aec): none.
+# `git diff 1265aec -- drivers/` is empty for this turn. The 2786 package differs from 2785 only by the
+# version number (DriverVer 30.0.2786.0, PACKAGE_BUILD in build-p53.sh); the new code of this turn is the
+# probe nwoas-tests/p53-gl-probe/ (poolramp, --pool-receipt), agx-build-p53/14-probe-p53.ps1 and build-p53.sh,
+# which are not driver sources. See PATCHES.md P53.
