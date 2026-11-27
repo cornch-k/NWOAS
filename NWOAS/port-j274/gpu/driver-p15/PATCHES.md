@@ -1618,7 +1618,7 @@ VM 실행(`--pool-receipt`, `--isolate --timeout 240 --ramp-steps 9`, 전문 `bu
 
 ## P54 (NWOAS-J274, 2026-11-27) — D3D12: Godot 4.7이 시작하면 장치가 제거되는 문제 (판 2788, 차례 1)
 
-결론: **원인은 코드로 확정했습니다. Godot의 D3D12 할당기(D3D12MA)가 기본 3D 텍스처(4×4×4, `R8G8B8A8_TYPELESS`)를 힙 안에 배치(placed)했는데, 우리 UMD의 3D 텍스처 생성 함수가 힙 설명이 없으면 영수증 없이 `E_NOTIMPL`을 돌려주었고, 런타임은 배치 자원 생성이 실패하면 장치를 제거합니다.** 1D 텍스처도 같은 모양이었습니다. 2788은 배치 1D·3D 텍스처를 배치 2D 텍스처(C36)처럼 자기 소유 텍스처로 받아들이고, 장치를 제거시키는 모든 자리에 `reject-d3d12-device-error` 영수증을, 실패하는 HRESULT DDI마다 `reject-d3d12-ddi-failure`를, 자원 생성 실패마다 `reject-d3d12-create-resource`를 남깁니다. 16384×16384 렌더 타깃은 표시 계약(최대 8192)으로 보내지 않고 일반 텍스처로 만들어, 풀이 받으면 만들어지고 못 받으면 그 생성만 `E_OUTOFMEMORY`로 실패합니다. 새 시험 프로그램 `nwd3d12_godotinit`(Godot 시작 순서 재현, 33단계)은 VM의 WARP에서 arm64·x64 모두 33/33 PASS입니다. **Godot가 이 판에서 끝까지 도는지는 모릅니다: 3D 텍스처 다음에 Godot가 부르는 것들(셰이더·PSO·그리기)은 실기에서 처음 지나갑니다.** [빌드만, 실기 전]
+결론: **원인은 코드로 확정했습니다. Godot의 D3D12 할당기(D3D12MA)가 기본 3D 텍스처(4×4×4, `R8G8B8A8_TYPELESS`)를 힙 안에 배치(placed)했는데, 우리 UMD의 3D 텍스처 생성 함수가 힙 설명이 없으면 영수증 없이 `E_NOTIMPL`을 돌려주었고, 런타임은 배치 자원 생성이 실패하면 장치를 제거합니다.** 1D 텍스처도 같은 모양이었습니다. 2788은 배치 1D·3D 텍스처를 배치 2D 텍스처(C36)처럼 자기 소유 텍스처로 받아들이고, 장치를 제거시키는 모든 자리에 `reject-d3d12-device-error` 영수증을, 실패하는 HRESULT DDI마다 `reject-d3d12-ddi-failure`를, 자원 생성 실패마다 `reject-d3d12-create-resource`를 남깁니다. 16384×16384 렌더 타깃은 표시 계약(최대 8192)으로 보내지 않고 일반 텍스처로 만들어, 풀이 받으면 만들어지고 못 받으면 그 생성만 `E_OUTOFMEMORY`로 실패합니다 [가설: 런타임이 그때 장치를 남긴다는 것은 실기 G6(`--oom-rt`)가 처음 확인]. 새 시험 프로그램 `nwd3d12_godotinit`(Godot 시작 순서 재현, 33단계)은 VM의 WARP에서 arm64·x64 모두 33/33 PASS입니다. **Godot가 이 판에서 끝까지 도는지는 모릅니다: 3D 텍스처 다음에 Godot가 부르는 것들(셰이더·PSO·그리기)은 실기에서 처음 지나갑니다.** [빌드만, 실기 전]
 
 ### A. 2786 실기 추적의 값 풀이 (코드로 확정)
 
@@ -1652,18 +1652,18 @@ VM 실행(`--pool-receipt`, `--isolate --timeout 240 --ramp-steps 9`, 전문 `bu
 
 | 파일:줄 (이번 트리) | 바꾼 것 |
 |---|---|
-| `d3d12/agx_d3d12_ddi.cpp` 2487~2553 `CreateLineResource`·`CreateVolumeResource` | 힙 설명이 NULL(배치)이면 힙 검사(CPU 페이지·힙 플래그·정렬·크기)를 건너뜀. 커밋 자원의 검사는 그대로 |
-| 같은 파일 2723~2735 | 힙 설명이 없고 `ReuseBufferGPUVA`가 부모 힙의 자원을 가리키는 1D·3D 텍스처는 자원 안의 `own_heap`으로 만듦(배치 2D의 C36과 같은 방식: 부모 힙 메모리를 나눠 쓰지 않고 자기 텍스처를 가짐. 별칭(aliasing) 내용은 D3D12에서도 지우기·복사 전까지 정의되지 않음). 파괴는 기존 `DestroyHeapAndResource`(2995~3003)의 `own_heap` 갈래가 함 |
-| 같은 파일 2763~2771 (`presentable`) | 너비·높이가 8192 이하일 때만 표시 계약(`AgxD3d12OwnerCreatePresentationTexture` → D3D10/11의 `AdmissionUmdCreateResource`, 주 화면 서술 `umd.c` 180~203은 8192 초과를 거절)으로 보냄. 그보다 크면 일반 소유자 텍스처(`AgxD3d12OwnerCreateTexture2D`) — 과제 C |
-| 같은 파일 2859~2921 `CreateHeapAndResource`(새 겉 함수, 본문은 `CreateHeapAndResourceBody`) | ⑴ 만드는 동안 이 스레드에서 소유자 런타임 장치가 보고하는 오류(`OwnerError`)를 잡아 둠(`t_owner_error_capture`, 2157~2182): 표시 계약 등 D3D10/11 쪽 경로는 생성 실패를 오류 콜백 `E_OUTOFMEMORY`로 알리는데(`umd.c` 865·870 등, P32), D3D12에서 그 콜백은 장치 제거입니다. 생성이 성공했는데 잡힌 오류가 있으면 끝난 뒤 예전처럼 런타임에 넘김. ⑵ 실패하면 `reject-d3d12-create-resource` {종류(0 힙, 1 커밋, 2 배치, 3 예약), hr, 잡힌 오류, 형, 너비, 높이, 깊이, 밉, 형식, 표본, 플래그, 배치, 힙 플래그, CPU 페이지, 힙 크기>>16, 잡힌 오류의 호출 자리}. ⑶ 배치 자원은 hr 그대로 + `reject-d3d12-device-error` 자리 50. 힙·커밋·예약 자원은 `E_OUTOFMEMORY`(생성 DDI가 돌려줄 수 있는 실패; 본문의 `E_NOTIMPL`·`E_INVALIDARG`가 그대로 가지 않게) |
-| 같은 파일 66~131 | `reject-d3d12-device-error` {자리, hr, a, b, c, 호출 자리(이미지 안 위치), 몇 번째} 와 `reject-d3d12-ddi-failure` {표 종류, 멤버 위치, 표 크기, hr, 진입점(이미지 안 위치), 몇 번째}. 프로세스마다 처음 64줄은 모두, 그 뒤는 128·256·…번째만 |
-| 같은 파일 `Rejected<>`(170~199), `ReportRejectedDeviceError` 884, `ReportRejectedQueueError` 3844, `ListErrorAt`·`ListError`·`ReportRejectedListError` 4453~4472, 오류를 넘기던 24곳 | 오류를 런타임에 넘기는 모든 자리가 자리 번호와 값을 함께 냄(아래 표). 재생 중인 목록의 오류(런타임에 가지 않음)는 `reject-d3d12-replay-list-error` |
-| 같은 파일 `OwnerError` 2167 | 소유자 오류는 자리 30 + 마지막 `runtime-set-error`의 호출 자리 |
-| 같은 파일 `ExecuteCommandLists` 7584 | 재생·제출 실패는 자리 31 {목록 수, 명령 수} |
-| 같은 파일 203~231 `GuardTable`·`Guarded<>`·`AGX_ASSIGN` | 장치·큐·목록 표의 HRESULT DDI는 모두 감싼 진입점으로 나감: 실패하면 `reject-d3d12-ddi-failure`. 어댑터 표와 HRESULT가 아닌 DDI는 그대로. (첫 두 빌드 시도는 "감싸지 않음" 표시로 0을 썼는데 `D3D12DDI_TABLE_TYPE_DEVICE_CORE`가 0이어서 장치 표가 하나도 감싸지지 않았고, `DdiFailureReceipt`가 쓰이지 않아 `C4505`(/WX)로 9단계에서 멈춤 → 표 종류 + 1로 고침. 영수증의 표 종류 칸은 원래 값) |
+| `d3d12/agx_d3d12_ddi.cpp` 2495~2561 `CreateLineResource`·`CreateVolumeResource` | 힙 설명이 NULL(배치)이면 힙 검사(CPU 페이지·힙 플래그·정렬·크기)를 건너뜀. 커밋 자원의 검사는 그대로 |
+| 같은 파일 2731~2743 | 힙 설명이 없고 `ReuseBufferGPUVA`가 부모 힙의 자원을 가리키는 1D·3D 텍스처는 자원 안의 `own_heap`으로 만듦(배치 2D의 C36과 같은 방식: 부모 힙 메모리를 나눠 쓰지 않고 자기 텍스처를 가짐. 별칭(aliasing) 내용은 D3D12에서도 지우기·복사 전까지 정의되지 않음). 파괴는 기존 `DestroyHeapAndResource`(3003~3013)의 `own_heap` 갈래가 함 |
+| 같은 파일 2771~2779 (`presentable`) | 너비·높이가 8192 이하일 때만 표시 계약(`AgxD3d12OwnerCreatePresentationTexture` → D3D10/11의 `AdmissionUmdCreateResource`, 주 화면 서술 `umd.c` 180~203은 8192 초과를 거절)으로 보냄. 그보다 크면 일반 소유자 텍스처(`AgxD3d12OwnerCreateTexture2D`) — 과제 C |
+| 같은 파일 2867~2929 `CreateHeapAndResource`(새 겉 함수, 본문은 `CreateHeapAndResourceBody`) | ⑴ 만드는 동안 이 스레드에서 소유자 런타임 장치가 보고하는 `E_OUTOFMEMORY`(`OwnerError`)를 잡아 둠(다른 오류, 예컨대 `umd.c` 921이 같은 콜백으로 넘기는 장치 제거는 곧바로 런타임에 감)(`t_owner_error_capture`, 2164~2190): 표시 계약 등 D3D10/11 쪽 경로는 생성 실패를 오류 콜백 `E_OUTOFMEMORY`로 알리는데(`umd.c` 865·870 등, P32), D3D12에서 그 콜백은 장치 제거입니다. 생성이 성공했는데 잡힌 오류가 있으면 끝난 뒤 예전처럼 런타임에 넘김. 런타임이 커밋 자원의 `E_OUTOFMEMORY`를 장치 제거 없이 앱에 돌려준다는 것은 [가설]입니다: DDI 계약(생성은 `E_OUTOFMEMORY`만 실패로 돌려줌)과, BO 거절이 깨끗하면 "그 생성만 실패하고 런타임은 `E_OUTOFMEMORY`를 알리며 장치는 계속 일한다"는 앞선 기록(EXP1265-C, `mesa/winsys/agx_win32_asahi_bo.c` 533~536의 주석; 어느 API의 실기였는지는 주석에 없음)에 기댑니다. 시험 `oom-rt`(선택, 실기 전용)가 가릅니다. ⑵ 실패하면 `reject-d3d12-create-resource` {종류(0 힙, 1 커밋, 2 배치, 3 예약), hr, 잡힌 오류, 형, 너비, 높이, 깊이, 밉, 형식, 표본, 플래그, 배치, 힙 플래그, CPU 페이지, 힙 크기>>16, 잡힌 오류의 호출 자리}. ⑶ 배치 자원은 hr 그대로 + `reject-d3d12-device-error` 자리 50. 힙·커밋·예약 자원은 `E_OUTOFMEMORY`(생성 DDI가 돌려줄 수 있는 실패; 본문의 `E_NOTIMPL`·`E_INVALIDARG`가 그대로 가지 않게) |
+| 같은 파일 66~138 | `reject-d3d12-device-error` {자리, hr, a, b, c, 호출 자리(이미지 안 위치), 몇 번째} 와 `reject-d3d12-ddi-failure` {표 종류, 멤버 위치, 표 크기, hr, 진입점(이미지 안 위치), 몇 번째}. `device-error`는 자리마다, `ddi-failure`는 표 멤버마다(64칸), `replay-list-error`는 따로 세어 처음 64줄은 모두, 그 뒤는 128·256·…번째만(목록 거절이 많아도 뒤의 장치 제거 줄이 빠지지 않게) |
+| 같은 파일 `Rejected<>`(177~208), `ReportRejectedDeviceError` 891, `ReportRejectedQueueError` 3852, `ListErrorAt`·`ListError`·`ReportRejectedListError` 4461~4480, 오류를 넘기던 24곳 | 오류를 런타임에 넘기는 모든 자리가 자리 번호와 값을 함께 냄(아래 표). 재생 중인 목록의 오류(런타임에 가지 않음)는 `reject-d3d12-replay-list-error` |
+| 같은 파일 `OwnerError` 2175 | 소유자 오류는 자리 30 + 마지막 `runtime-set-error`의 호출 자리 |
+| 같은 파일 `ExecuteCommandLists` 7592 | 재생·제출 실패는 자리 31 {목록 수, 명령 수} |
+| 같은 파일 210~238 `GuardTable`·`Guarded<>`·`AGX_ASSIGN` | 장치·큐·목록 표의 HRESULT DDI는 모두 감싼 진입점으로 나감: 실패하면 `reject-d3d12-ddi-failure`. 어댑터 표와 HRESULT가 아닌 DDI는 그대로. DXGI 표(`D3D12DDI_TABLE_TYPE_DXGI`)는 이 UMD가 채우지 않고(`FillDDITable`의 `default`), D3D12의 Present는 목록 표의 `pfnPresent`(VOID)이며 거절은 `ListError`(자리 40)로 나옵니다. (첫 두 빌드 시도는 "감싸지 않음" 표시로 0을 썼는데 `D3D12DDI_TABLE_TYPE_DEVICE_CORE`가 0이어서 장치 표가 하나도 감싸지지 않았고, `DdiFailureReceipt`가 쓰이지 않아 `C4505`(/WX)로 9단계에서 멈춤 → 표 종류 + 1로 고침. 영수증의 표 종류 칸은 원래 값) |
 | `render-admission/umd/src/umd_runtime_device.c` 522~534, `umd_internal.h` 479 | `AdmissionUmdSetError`가 마지막 호출 자리를 기억하고 `AdmissionUmdLastSetErrorCaller()`로 내줌(기록만, D3D10/11 동작 같음) |
 
-`reject-d3d12-device-error`의 자리 번호 (`AgxDeviceErrorSite`, `agx_d3d12_ddi.cpp` 79~105):
+`reject-d3d12-device-error`의 자리 번호 (`AgxDeviceErrorSite`, `agx_d3d12_ddi.cpp` 81~107):
 
 | 자리 | 언제 | a / b / c | 런타임에 가는 것 |
 |---|---|---|---|
@@ -1691,22 +1691,22 @@ VM 실행(`--pool-receipt`, `--isolate --timeout 240 --ramp-steps 9`, 전문 `bu
 | 배치 3D 텍스처: 기본 3D 텍스처 셋(`texture_storage.cpp` 372~417), D3D12MA가 `ALLOW_ONLY_NON_RT_DS_TEXTURES` 힙에 배치(`rendering_device_driver_d3d12.cpp` 1361~1404) | **거절(영수증 없음) → 장치 제거 = 이번 실패** | 받아들임(B) |
 | 배치 1D 텍스처 | 같은 거절 | 받아들임 |
 | 배치 2D·2D 배열·큐브·큐브 배열·D16 깊이(typeless + DSV)·밉 | 받아들임(C36, 2786 추적에서 13개 만들어짐) | 그대로 |
-| 모든 텍스처가 형식 가족(typeless) + 형식이 있는 뷰(1280, SRV 1407~) | `FormatTranslate`(Mesa 9aa1215f `src/gallium/frontends/d3d10umd/Format.cpp` 165~199): typeless → UNORM 저장, 깊이 typeless → DS 플래그면 Z 형식. 2D·3D SRV/RTV/UAV는 뷰 형식을 따름(`agx_d3d12_ddi.cpp` UAV 3275·3286, RTV 3340~3356, SRV 3424·3437·3464) | 그대로. 1D 뷰는 자원 형식과 다르면 빈 칸(UAV 3265~3274, SRV 3411~3423의 reason 6) — Godot 시작 때 1D는 없음 |
+| 모든 텍스처가 형식 가족(typeless) + 형식이 있는 뷰(1280, SRV 1407~) | `FormatTranslate`(Mesa 9aa1215f `src/gallium/frontends/d3d10umd/Format.cpp` 165~199): typeless → UNORM 저장, 깊이 typeless → DS 플래그면 Z 형식. 2D·3D SRV/RTV/UAV는 뷰 형식을 따름(`agx_d3d12_ddi.cpp` UAV 3284·3295, RTV 3349~3365, SRV 3433·3446·3473) | 그대로. 1D 뷰는 자원 형식과 다르면 빈 칸(UAV 3274~3283, SRV 3420~3432의 reason 6) — Godot 시작 때 1D는 없음 |
 | `R16G16B16A16_TYPELESS`(RGBA16F 렌더 버퍼), `R11G11B10_FLOAT`, `R32_TYPELESS`·`R24G8_TYPELESS` 깊이 | 저장 형식 `R16G16B16A16_UNORM`, `R11G11B10_FLOAT`, `Z32_FLOAT`, `Z24_UNORM_S8_UINT`(Format.cpp 182, 228, 193, 195) | 그대로 [가설: UNORM 저장에 FLOAT 렌더 타깃 뷰가 맞게 그려지는지는 실기에서 처음] |
 | BC1·BC3·BC7 typeless | DXT·BPTC 형식(Format.cpp 170~175, 380), 4×4 블록 계산(`mesa/winsys/agx_d3d12_windows.cpp` 1909~1932) | 그대로 |
-| MSAA(설정했을 때) | 2·4x, 밉 1(`TextureBytes` 2006~2017) | 그대로; 8x는 이제 `E_OUTOFMEMORY` |
+| MSAA(설정했을 때) | 2·4x, 밉 1(`TextureBytes` 2014~2025) | 그대로; 8x는 이제 `E_OUTOFMEMORY` |
 | UAV 텍스처의 `ALLOW_SHADER_ATOMICS` 힙 플래그(1369) | DDI 힙 플래그(`d3d12umddi.h` 306~315)에는 대응 칸이 없음 | 시험 `heaps`의 `uav_atomics`로 실기 확인 |
 | 16384² 렌더 타깃(A4 시험) | 표시 계약으로 가서 장치 제거 | 일반 텍스처(과제 C) |
-| 루트 시그니처 1.1(셰이더 컨테이너 안의 직렬화본, 3331~3339) | `CreateRootSignature0013`(8077~)이 1.0으로 투영 | 그대로 |
-| 셰이더 보이는 디스크립터 힙 65536·1024(`project_settings.cpp` 1833~1836) | CBV/SRV/UAV 칸 160 B(3111) = 10 MiB | 그대로 |
+| 루트 시그니처 1.1(셰이더 컨테이너 안의 직렬화본, 3331~3339) | `CreateRootSignature0013`(8086~)이 1.0으로 투영 | 그대로 |
+| 셰이더 보이는 디스크립터 힙 65536·1024(`project_settings.cpp` 1833~1836) | CBV/SRV/UAV 칸 160 B(3120) = 10 MiB | 그대로 |
 | `CreateCommandList`(2580; `CreateCommandList1`은 쓰지 않음) | 있음 | 시험 `list1`도 확인 |
 | Enhanced barriers(OPTIONS12, 6216~6219) | 협상 인터페이스 0076에서 런타임이 알리는 값 [미확인: 시험 `caps`의 `enhanced_barriers`] — FALSE면 Godot는 `ResourceBarrier` 경로 | 시험이 찍음 |
 | Relaxed casting | Godot가 스스로 끔(6258) | — |
 | GPU 업로드 힙(`IsGPUUploadHeapSupported`, 6317) | 알리지 않음 [가설] → UPLOAD 힙 | — |
-| `ExecuteIndirect`(개수 버퍼 포함, 4900~4940) | C14/C31(6351~, 개수 버퍼 6777) | 그대로 |
-| 타임스탬프 질의(5585~5645) | `CreateQueryHeap`(4753) 종류 ≤ 파이프라인 통계 | 그대로 |
-| `DiscardResource`, `ClearUnorderedAccessView*`, `ResolveSubresource`, `CopyTextureRegion`(3D 포함) | 있음(4822, 4737, 4587, C21 부피 복사) | 그대로 |
-| 빈 RTV(R8_UINT, 자원 없음, `_initialize_frames` 6343~6365) | 빈 칸(`measure-d3d12-rtv` reason 1 = 2786 추적의 유일한 실패 hr 줄), `OMSetRenderTargets`는 빈 칸을 건너뜀(5215~5238) | 그대로 |
+| `ExecuteIndirect`(개수 버퍼 포함, 4900~4940) | C14/C31(6360~, 개수 버퍼 6794) | 그대로 |
+| 타임스탬프 질의(5585~5645) | `CreateQueryHeap`(4762) 종류 ≤ 파이프라인 통계 | 그대로 |
+| `DiscardResource`, `ClearUnorderedAccessView*`, `ResolveSubresource`, `CopyTextureRegion`(3D 포함) | 있음(4831, 4746, 4596, C21 부피 복사) | 그대로 |
+| 빈 RTV(R8_UINT, 자원 없음, `_initialize_frames` 6343~6365) | 빈 칸(`measure-d3d12-rtv` reason 1 = 2786 추적의 유일한 실패 hr 줄), `OMSetRenderTargets`는 빈 칸을 건너뜀(5224~5247) | 그대로 |
 | `OMSetDepthBounds`, `RSSetShadingRate` | 우리 caps가 지원 안 함으로 알려 Godot가 부르지 않음(부르는 곳 4354·4828, 지원 판단 6176~6179·6202~6214) | 부르면 자리 41·44 |
 | SM 6.0 이상, `TypedUAVLoadAdditionalFormats`(6154, 6166) | SM 6.5, 있음 — 2786에서 Godot가 자원 생성 단계까지 감 | 그대로 |
 | 셰이더(DXIL, Godot의 NIR→DXIL)·PSO 스트림(`ID3D12Device2::CreatePipelineState`, 5347~5355) | 2786에서는 3D 텍스처에서 멈춰 한 번도 지나지 않음 | **실기에서 처음** — 실패하면 `reject-d3d12-ddi-failure`·`device-error`가 자리를 말함 |
@@ -1721,11 +1721,12 @@ VM 실행(`--pool-receipt`, `--isolate --timeout 240 --ramp-steps 9`, 전문 `bu
 | `committed-3d`, `reserved-2d` | 커밋 3D(대조), 예약 2D(타일 자원을 알릴 때) |
 | `views` | 셰이더 보이는 CBV/SRV/UAV 65536칸·샘플러 1024칸 힙, typeless 자원의 형식 있는 SRV 14개(UNORM·SRGB·큐브·큐브 배열·3D·2D 배열·R16_UNORM·BC1·1D·RGBA16F·R32_FLOAT·R24_UNORM_X8·밉·BC7 SRGB), 3D UAV, Godot의 빈 RTV(R8_UINT, 자원 없음), RTV 3개, DSV 3개 |
 | `copy-3d`, `copy-2d` | 업로드 버퍼 → 배치 3D(4×4×4 텍셀 모두 다른 값) → 리드백 버퍼, 전부 비교; 2D와 큐브 면 3도 |
-| `draw` | 루트 시그니처 1.1(SRV 표 + 정적 점 샘플러 + 루트 상수 4개), SM 5.1 셰이더, 화면 전체 삼각형이 3D 텍스처를 z 조각마다 샘플링해 배치 RGBA8 렌더 타깃에 씀, 4번 읽어 16텍셀씩 비교 |
+| `draw` | 루트 시그니처 1.1(SRV 표 + 정적 점 샘플러 + 루트 상수 4개), SM 5.1 셰이더, PSO는 Godot처럼 파이프라인 상태 스트림(`ID3D12Device2::CreatePipelineState`, Godot 5347~5355; 줄에 `pso=stream`), 화면 전체 삼각형이 3D 텍스처를 z 조각마다 샘플링해 배치 RGBA8 렌더 타깃에 씀, 4번 읽어 16텍셀씩 비교 |
 | `compute` | `cs_5_1`이 `RWTexture3D<float>`(R32 typeless 배치 부피의 R32_FLOAT UAV)에 x + 10y + 100z, 읽어 512텍셀 비교 |
 | `list1` | `ID3D12Device4::CreateCommandList1` |
 | `big-rt` | 커밋 16384×16384 RGBA8 렌더 타깃: `S_OK` 또는 `E_OUTOFMEMORY`면 PASS, 장치는 남아 있어야 함(과제 C) |
-| `placed-msaa4-rgba8`, `msaa4-clear` | 마지막: 4x RGBA8 렌더 타깃 배치·지우기(4x를 알리지 않으면 건너뜀). VM의 Parallels D3D12 드라이버가 이 배치에서 장치를 잃어서, 앞 단계를 가리지 않게 맨 끝에 둠 |
+| `placed-msaa4-rgba8`, `msaa4-clear` | 4x RGBA8 렌더 타깃 배치·지우기(4x를 알리지 않으면 건너뜀). VM의 Parallels D3D12 드라이버가 이 배치에서 장치를 잃어서, 앞 단계를 가리지 않게 뒤에 둠 |
+| `oom-rt` (선택, `--oom-rt`) | 실기 전용, 따로 한 번, 다른 시험 뒤에: 커밋 16384² RGBA8 렌더 타깃(1 GiB)을 최대 12개 쥐며 첫 거절까지. 거절은 `E_OUTOFMEMORY`이고 그때 장치가 남아 있어야 하며, 모두 놓은 뒤 작은 렌더 타깃을 만들어 지우기까지 돼야 PASS(`big-rt`는 1 GiB 하나가 들어가면 거절 갈래를 지나지 않으므로). 잠깐 GPU 풀을 채움. VM에서는 돌리지 않음(WARP가 VM 메모리 12 GiB를 잡게 되어서) |
 
 단계마다 `GetDeviceRemovedReason`을 찍고, 장치가 제거되면 그 단계부터 FAIL입니다. 마지막 줄 `NWGI summary passed=N failed=M removed=0x… result=PASS|FAIL`. 감시 스레드가 `--timeout`초(기본 120) 뒤 `NWGI hung=1`로 끝냄.
 
@@ -1743,23 +1744,23 @@ VM 실행(`--pool-receipt`, `--isolate --timeout 240 --ramp-steps 9`, 전문 `bu
 
 ### 빌드 기록
 
-`build-p54.sh`를 처음부터 한 번(실행 이름 `j274p54-11271023`, 2026-11-27 10:23~10:32): 16단계 모두 rc=0, prlctl 재시도 없음. DriverVer 30.0.2788.0, KMD 빌드 `warning C` 92 · `error C` 0(2787과 같음), STAMPINF/INF2CAT/SIGN 0, `Package versions coherent: 30.0.2788.0`, INFVERIF_RC 1627·`ERROR(1322)` 넷(2787과 같음). ICD `screen=78 context=148`·`COMPILE_PASS 26 warnings=69`·`LINK_PASS`·`PE AA64`·`EXPORTS_DRV 19/19`·내보내기 51개(2787과 같음). UMD 셋(ARM64·x64·x86)에 `reject-d3d12-device-error`, `-ddi-failure`, `-create-resource`, `-replay-list-error` 문자열이 있음(`strings`), ARM64 링크 맵(`symbols/AppleAgxRenderAdmissionUmd.map`)에 `Guarded` 진입점 119개와 `DdiFailureReceipt`·`DeviceErrorReceipt`·`CreateHeapAndResourceBody`가 있음. 결과물 `vm-share/media/nwoas/out/j274-full-20261127-1023-p54`(맨 위에 `nwd3d12_godotinit-arm64/x64.exe`, `nwgl_probe.exe`, `nwd3d11_copy-arm64/x64.exe`; `symbols/`에 PDB와 x64·ARM64 UMD 링크 맵), 단계 기록 `build-logs/p54-20261127-1023-p54-step*.log`, 전체 출력 `build-logs/p54-full-run-attempt4.txt`.
+`build-p54.sh`를 처음부터 한 번(실행 이름 `j274p54-11271040`, 2026-11-27 10:40~10:50): 16단계 모두 rc=0, prlctl 재시도 없음. DriverVer 30.0.2788.0, KMD 빌드 `warning C` 92 · `error C` 0(2787과 같음), STAMPINF/INF2CAT/SIGN 0, `Package versions coherent: 30.0.2788.0`, INFVERIF_RC 1627·`ERROR(1322)` 넷(2787과 같음). ICD `screen=78 context=148`·`COMPILE_PASS 26 warnings=69`·`LINK_PASS`·`PE AA64`·`EXPORTS_DRV 19/19`·내보내기 51개(2787과 같음). UMD 셋(ARM64·x64·x86)에 `reject-d3d12-device-error`, `-ddi-failure`, `-create-resource`, `-replay-list-error` 문자열이 있음(`strings`), ARM64 링크 맵(`symbols/AppleAgxRenderAdmissionUmd.map`)에 `Guarded` 진입점 119개와 `DdiFailureReceipt`·`DeviceErrorReceipt`·`CreateHeapAndResourceBody`가 있음. 결과물 `vm-share/media/nwoas/out/j274-full-20261127-1040-p54`(맨 위에 `nwd3d12_godotinit-arm64/x64.exe`, `nwgl_probe.exe`, `nwd3d11_copy-arm64/x64.exe`; `symbols/`에 PDB와 x64·ARM64 UMD 링크 맵), 단계 기록 `build-logs/p54-20261127-1040-p54-step*.log`, 전체 출력 `build-logs/p54-full-run-attempt5.txt`.
 
 | 파일 | 바이트 | sha256 |
 |---|---|---|
-| AppleAgxOpenGL64.dll (ARM64 ICD) | 18406400 | `29749982a85cc6b8848a37fcf9d3d0e9d7826f4504c5a4443bb7830a63c1a669` |
-| AppleAgxRenderAdmission.sys | 654096 | `352f6e9583f01aa6acc8d044d011b34a90e34ec1a26abd399b1f4f28187f0345` |
-| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `596622c107aa693d3a69c1e234d07fa555d98d8f773107c5a316646d7fd87ca0` |
-| AppleAgxRenderAdmissionUmdArm64.dll | 13539840 | `bcffb83e933b345fc53cecd5eb3e5c3c11646e76a6c39a2afccff6ee3c429874` |
-| AppleAgxRenderAdmissionUmdX64.dll | 14108160 | `fbd7ffac33320654e928d5a24f3babab1dbe0fbaaded2bbecaec36fbf572c447` |
-| AppleAgxRenderAdmissionUmd32.dll (x86) | 13751808 | `0c954efc8c511484ed18194fa52f2e68df634211a8a538cfa058852969ade205` |
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18406400 | `8bb0bbc72f2401402feba894df5bb2abdd25d4e21d380310bb668f149460bffd` |
+| AppleAgxRenderAdmission.sys | 654096 | `028b6a396dbbe147708c86c7bffccdd40038e1a257a9d6a836aff973e8941a26` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `cc9f5c652e560f5b7cee55079dee7037e8815fe7300ce035e8a407d542fca5fd` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13539840 | `1d515a340a979d21745463f75fe6b4edea1c16a65e15310286496a4601e9b950` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14108160 | `d6c16ad3185dd6832ff4d39af0a02026a57a48bd673acde65623c50c59ca4986` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13751808 | `60044af42ab868f6da55f3d91efd684bd6abef870a48490a70e194c1007c439d` |
 | AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `9c390a0e81e5674c1ab55e07478b00663d816b1f13bd2bc263d4c4ae36e229aa` |
-| appleagxrenderadmission.cat | 5101 | `2e02b40db3b0f7f2e1297a906788fdb63ad27df610feab52312ef0f586262042` |
-| nwd3d12_godotinit-arm64.exe (P54 시험 프로그램, 결과물 폴더 맨 위, 패키지 밖) | 166400 | `a297cbc251214bae5b39eb89665b921e834b8131a916a356e2c003d219ee5fab` |
-| nwd3d12_godotinit-x64.exe | 169472 | `bd52c7aa0c8d4c016a7c3b70c599868d342d2d69b8164553a98efca16f000398` |
-| nwgl_probe.exe (P53 시험 프로그램, 소스 그대로 다시 빌드) | 292352 | `4c8136a38ea8f8028961791e6433da5a9cdb06477f405a0874a173417ff4b076` |
-| nwd3d11_copy-arm64.exe (P49) | 165376 | `f30aac8f3c6b9c94b96b7f54b0fef7441375419432c8d63dc03b84dbf9808f1c` |
-| nwd3d11_copy-x64.exe (P49) | 179712 | `ab12702ef97861a5a72ad522acca6731bfb15e267829a26c5a47b39c5e313dbe` |
+| appleagxrenderadmission.cat | 5101 | `9e3b8b8aacb600dc67a87cf3b0da4835b0fb721d849a8e17ce0ce0e9a6ca2f68` |
+| nwd3d12_godotinit-arm64.exe (P54 시험 프로그램, 결과물 폴더 맨 위, 패키지 밖) | 168448 | `0c1ad87e5e62ddd29531ed68d6cf618230c286c9bd4c60f931e444d14cc57e3f` |
+| nwd3d12_godotinit-x64.exe | 171520 | `1b27a9a2c94c3385417e33d7f42c464dc5a4f98f517cf54053cbb9c270e73659` |
+| nwgl_probe.exe (P53 시험 프로그램, 소스 그대로 다시 빌드) | 292352 | `4a5c09d3c6f0073810bdbd61b067db16822457ea140a0112615de8cee8874c1a` |
+| nwd3d11_copy-arm64.exe (P49) | 165376 | `5af6aac44dc5a40756d9652f88df7e43ed1bc804753600ff3e47c5865f146ae3` |
+| nwd3d11_copy-x64.exe (P49) | 179712 | `0e9d076228122bd3ee8615e4eb6c6fbea8f8271f8afa06c3fbdad14d47360839` |
 
 D3D UMD 셋은 2787보다 ARM64 +10,240, x64 +8,704, x86 +7,168 B입니다(새 영수증과 감싼 진입점).
 
@@ -1770,7 +1771,8 @@ D3D UMD 셋은 2787보다 ARM64 +10,240, x64 +8,704, x86 +7,168 B입니다(새 �
 | 1 (`j274p54-11270955`) | 9단계(ARM64 UMD)에서 멈춤: `C4505` `DdiFailureReceipt` 쓰이지 않음(/WX). 장치 표 종류가 0이라 감싸기가 꺼져 있었음 | `build-logs/p54-full-run.txt`, VM `C:\agx\driver-build-20261127-0955-p54.log` |
 | 컴파일만 확인(`cc1`) | 소스·목록·9단계만 다시 돌렸으나 앞 실행의 런타임 클로저가 새 소스 목록과 맞지 않아 9단계가 provenance 검사에서 멈춤(빌드 방법상 정상) | `build-logs/p54-compilecheck-20261127-cc1-p54-*.log` |
 | 2 (`j274p54-11271005`) | 1과 같은 `C4505`(두 단계 템플릿으로 바꿨지만 원인은 표 종류 0) | `build-logs/p54-full-run-attempt2.txt` |
-| 3 (`j274p54-11271012`) | 16단계 모두 rc=0. 드라이버 소스는 최종과 같고, 시험 프로그램만 MSAA 배치가 중간에 있던 판(32단계) | `out/j274-full-20261127-1012-p54`, `build-logs/p54-full-run-attempt3.txt`, `p54-probe-vm-warp-attempt3.txt` |
+| 3 (`j274p54-11271012`) | 16단계 모두 rc=0. 영수증 한도가 모든 자리에 하나였고 소유자 오류를 종류 없이 잡아 두던 판, 시험 프로그램은 MSAA 배치가 중간에 있던 판(32단계) | `out/j274-full-20261127-1012-p54`, `build-logs/p54-full-run-attempt3.txt`, `p54-probe-vm-warp-attempt3.txt` |
+| 4 (`j274p54-11271023`) | 16단계 모두 rc=0. 드라이버는 3과 같음, 시험 프로그램 33단계(MSAA를 뒤로) | `out/j274-full-20261127-1023-p54`, `build-logs/p54-full-run-attempt4.txt`, `p54-probe-vm-warp-attempt4.txt` |
 
 ### 시험 프로그램 (VM에서 돈 것만 확인)
 
@@ -1778,11 +1780,11 @@ D3D UMD 셋은 2787보다 ARM64 +10,240, x64 +8,704, x86 +7,168 B입니다(새 �
 
 | 실행 | 결과 |
 |---|---|
-| arm64 `--warp` | `passed=33 failed=0 removed=0x00000000 result=PASS` |
+| arm64 `--warp` | `passed=33 failed=0 removed=0x00000000 result=PASS` (`draw`의 `pso=stream`) |
 | x64 `--warp` | `passed=33 failed=0 removed=0x00000000 result=PASS` |
-| arm64·x64 VM 기본 어댑터(Parallels D3D12, 우리 드라이버 아님) | `passed=31 failed=2`: `placed-msaa4-rgba8`에서 Parallels 드라이버가 장치를 잃음(`0x887a0005` → `0x887a0020`), 나머지 31단계는 PASS |
+| arm64·x64 VM 기본 어댑터(Parallels D3D12, 우리 드라이버 아님; FL 11_1, SM 5.1, 힙 단계 1) | `passed=31 failed=2`: `placed-msaa4-rgba8`에서 Parallels 드라이버가 장치를 잃음(`0x887a0005` → `0x887a0020`), 나머지 31단계는 PASS. `--oom-rt`는 VM에서 돌리지 않음 |
 
-WARP에서 `caps`: FL 12_1, SM 6.6, 바인딩 3·타일 3·힙 2단계, Enhanced barriers 1, relaxed casting 1. **VM에는 우리 드라이버가 없으므로 이 실행은 시험 프로그램이 맞게 짜였다는 확인일 뿐이고, 2788 UMD의 새 코드(배치 1D·3D, 8192 넘는 렌더 타깃, 영수증, 감싼 진입점, 오류 잡아 두기)는 한 번도 돌지 않았습니다.** 실기가 처음 돌립니다. 개발 중 VM 폴더 `C:\agx\p54-godotinit-dev`, `-dev2`는 출력을 `build-logs/p54-probe-vm-dev-warp.txt`·`p54-probe-vm-dev2-runs.txt`에 옮긴 뒤 지웠습니다(이번에 만든 빌드 중간물).
+WARP에서 `caps`: FL 12_1, SM 6.6, 바인딩 3·타일 3·힙 2단계, Enhanced barriers 1, relaxed casting 1. **VM에는 우리 드라이버가 없으므로 이 실행은 시험 프로그램이 맞게 짜였다는 확인일 뿐이고, 2788 UMD의 새 코드(배치 1D·3D, 8192 넘는 렌더 타깃, 영수증, 감싼 진입점, 오류 잡아 두기)는 한 번도 돌지 않았습니다.** 실기가 처음 돌립니다. 개발 중 VM 폴더 `C:\agx\p54-godotinit-dev`, `-dev2`, `-dev3`는 출력을 `build-logs/p54-probe-vm-dev-warp.txt`·`p54-probe-vm-dev2-runs.txt`·`p54-probe-vm-dev3-runs.txt`에 옮긴 뒤 지웠습니다(이번에 만든 빌드 중간물).
 
 ### 아직 모르는 것 (실기에서 가를 것, `P54-HW-REQUEST.md`)
 

@@ -1,6 +1,6 @@
 # P54 실기 요청서 (판 2788) — Godot 4.7.2 D3D12가 시작하면 장치가 제거되는 문제
 
-**순서:** 0 준비 → 1 설치 확인 → **2 시험 프로그램 G1(arm64·x64)** → **3 Godot G2~G5** → 4 기본 시험(D3D 45/45, A4 평범한 d3d12, GravityMark D3D12, Blender 4.5.9).
+**순서:** 0 준비 → 1 설치 확인 → **2 시험 프로그램 G1(arm64·x64)** → **3 Godot G2~G5** → 5 기본 시험(D3D 45/45, A4 평범한 d3d12, GravityMark D3D12, Blender 4.5.9) → 6 G6(선택, 맨 마지막: 풀을 채우는 `--oom-rt`).
 
 결론: **2786에서 Godot가 장치를 잃은 원인은 코드로 확정했고 고쳤습니다: Godot의 할당기가 기본 3D 텍스처(4×4×4)를 힙 안에 배치했는데, 우리 UMD가 배치 3D 텍스처를 영수증 없이 거절했고(`E_NOTIMPL`), 런타임이 그것을 장치 제거로 바꿨습니다.** 2788은 배치 1D·3D 텍스처를 받아들이고, 장치를 제거시키는 모든 자리에 `reject-d3d12-device-error` 한 줄을 남깁니다. 16384² 렌더 타깃은 이제 장치를 제거하지 않고 만들어지거나 `E_OUTOFMEMORY`로만 실패합니다. **Godot가 3D 텍스처 다음 단계(셰이더·PSO·그리기)를 지나는지는 이 실기가 처음 봅니다.** 그래서 이번에는 발췌가 아니라 **추적 파일 전체를 `runs/`에 저장**해 주십시오(다음 막힘이 어디든 한 차례에 고치기 위해). 모든 것은 [빌드만, 실기 전]입니다.
 
@@ -8,7 +8,7 @@
 
 ## 0. 준비
 
-- 패키지: `vm-share/media/nwoas/out/j274-full-20261127-1023-p54/package/` (8개 파일, DriverVer 30.0.2788.0). 설치 방법은 2787과 같습니다.
+- 패키지: `vm-share/media/nwoas/out/j274-full-20261127-1040-p54/package/` (8개 파일, DriverVer 30.0.2788.0). 설치 방법은 2787과 같습니다.
 - 시험 프로그램: 같은 결과물 폴더 맨 위의 `nwd3d12_godotinit-arm64.exe`, `nwd3d12_godotinit-x64.exe` (소스 `source/nwd3d12_godotinit/`). 예: `C:\NWOAS\apps\p54\`.
 - Godot: `C:\NWOAS\apps\godot`의 4.7.2 공식 배포(ARM64·x64)와 `apps-s282/src/godot/` 시험 프로젝트(D2와 같은 것, 12초).
 - 모든 실행은 로그인한 사용자 세션에서 합니다. 추적은 `APPLE_AGX_UMD_REFUSALS_ONLY=1`, `APPLE_AGX_UMD_TRACE_FILE=<파일>`(돌리기 전에 같은 이름의 옛 파일을 지움). `APPLE_AGX_D3D12_*`, `MESA_*_OVERRIDE`는 환경에 없어야 합니다.
@@ -41,7 +41,7 @@ C:\NWOAS\apps\p54\nwd3d12_godotinit-x64.exe --timeout 180 > C:\NWOAS\apps\p54\g1
 | `placed-*` 19개 | 모두 PASS | 2D·깊이·큐브·밉·BC·R11G11B10·RGBA16F·D32·D24S8·1D·UAV 3D·RGBA8 렌더 타깃 |
 | `committed-3d`, `reserved-2d`, `views` | PASS | |
 | `copy-3d`, `copy-2d` | `bad=0` | 배치 3D 텍스처에 쓰고 다시 읽기 |
-| `draw` | `bad=0` | 루트 시그니처 1.1 + 3D 텍스처 샘플링 |
+| `draw` | `pso=stream bad=0` | 루트 시그니처 1.1 + Godot처럼 파이프라인 상태 스트림으로 만든 PSO + 3D 텍스처 샘플링 |
 | `compute` | `bad=0` | `RWTexture3D` 쓰기 |
 | `big-rt` | `hr=0x00000000`(만들어짐) 또는 `hr=0x8007000e`, 둘 다 PASS. **`removed=0x00000000`** | 과제 C |
 | `list1` | PASS | |
@@ -91,3 +91,22 @@ VM(WARP)에서는 arm64·x64 모두 33/33 PASS였습니다(`build-logs/p54-probe
 | A4 평범한 `d3d12` 시험 | **`committed_texture rgba8=16384x16384 rt=1`이 `hr=0x00000000` 또는 `0x8007000e`**, 그 뒤 `clear_readback`·`compute`가 장치 제거 없이 진행, `d3d12 end removed_reason=0` (2786: `0x887a0005` → `0x887a0020`) |
 | GravityMark 1.89 D3D12 | 8장의 2781 값 수준, 장치 제거 없음 |
 | Blender 4.5.9 기본 시험 | 2787과 같음(거절 0줄) |
+
+시험 프로그램 판정에 영향이 있는지 확인한 것: 이번 판은 힙·커밋·예약 자원 생성이 실패하면 `E_OUTOFMEMORY`를 돌려줍니다(전에는 `E_NOTIMPL`·`E_INVALIDARG`가 그대로 갔음). 지휘 세션 시험 `nwgpuprobe`(`nwoas_scripts/gpucov/probe/`, 읽기만)에서 생성 HRESULT 값을 판정에 쓰는 곳은 찾지 못했습니다(`d3d12 heap_summary … first_fail_hr`는 찍기만 함; 그 `default_all_needs_heap_tier2`의 `0x80070057`이 런타임에서 왔는지 DDI에서 왔는지는 [미확인], DDI였다면 `0x8007000e`로 바뀜).
+
+## 6. G6 — 선택, 맨 마지막에: 16384² 렌더 타깃이 모자랄 때의 거절
+
+`big-rt`는 1 GiB 하나가 풀에 들어가면 만들어지고 끝나서, "못 받으면 그 생성만 `E_OUTOFMEMORY`" 갈래를 지나지 않습니다. 그 갈래는 아래 한 번으로 봅니다. **잠깐 GPU 풀(승인 한도 3,840 MiB)을 채우므로** 다른 시험이 다 끝난 뒤, 다른 GPU 프로그램 없이 돌려 주십시오.
+
+```
+set APPLE_AGX_UMD_REFUSALS_ONLY=1
+set APPLE_AGX_UMD_TRACE_FILE=C:\NWOAS\apps\p54\g6-trace.log
+C:\NWOAS\apps\p54\nwd3d12_godotinit-arm64.exe --oom-rt --timeout 300 > C:\NWOAS\apps\p54\g6.txt 2>&1
+```
+
+| 볼 것 | 통과 |
+|---|---|
+| `NWGI step=oom-rt` | `result=PASS`: `refused=1`이면 `hr=0x8007000e`, `removed_at_refusal=0x00000000`, `after=0x00000000`. 예상 `made_gib`는 3 정도 [계산: 한도 3,840 MiB에서 다른 프로세스 몫을 뺀 양] |
+| 추적 | `reject-d3d12-create-resource` 1줄(종류 1, hr `0x8007000e`), `reject-d3d12-device-error` 0줄 |
+| 그 뒤 | 바탕화면·Edge가 정상(풀이 비워졌는지) |
+

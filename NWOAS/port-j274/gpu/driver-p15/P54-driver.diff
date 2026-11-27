@@ -1,8 +1,8 @@
 diff --git a/drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp b/drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp
-index 0b01d78..ce73667 100644
+index 0b01d78..84daad5 100644
 --- a/drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp
 +++ b/drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp
-@@ -61,6 +61,74 @@ extern "C" BOOL AdmissionUmdMeasureEnabled(VOID);
+@@ -61,6 +61,81 @@ extern "C" BOOL AdmissionUmdMeasureEnabled(VOID);
  extern "C" BOOL AdmissionUmdCapsTrace(VOID); /* NWOAS-J274 PATCH P24 */
  #include "../mesa/winsys/agx_win32_wait.h"
  #include "../mesa/winsys/agx_win32_shader_stats.h"
@@ -17,8 +17,10 @@ index 0b01d78..ce73667 100644
 + *   reject-d3d12-device-error {site, hr, a, b, c, caller image offset, count}
 + * (sites: AgxDeviceErrorSite; a/b/c per site, PATCHES.md P54). A replayed
 + * list's error, which never reaches the runtime, is
-+ * reject-d3d12-replay-list-error instead. The first 64 lines of a process are
-+ * all written, then the 128th, 256th, ... (count = how many so far). */
++ * reject-d3d12-replay-list-error instead. Each site keeps its own budget (the
++ * replay lines one more): its first 64 lines of a process are all written,
++ * then the 128th, 256th, ... (count = how many so far at that site), so a
++ * stream of list refusals cannot hide a later device removal. */
 +extern "C" IMAGE_DOS_HEADER __ImageBase;
 +extern "C" UINT AdmissionUmdLastSetErrorCaller(VOID); /* umd_runtime_device.c, P54 */
 +enum AgxDeviceErrorSite : UINT {
@@ -51,25 +53,30 @@ index 0b01d78..ce73667 100644
 +static UINT ImageOffset(const void *address) {
 +    return static_cast<UINT>(reinterpret_cast<ULONG_PTR>(address) - reinterpret_cast<ULONG_PTR>(&__ImageBase));
 +}
-+static void ErrorReceipt(PCSTR stage, UINT site, HRESULT hr, UINT a, UINT b, UINT c, UINT caller) {
-+    static volatile LONG seen;
-+    const LONG n = InterlockedIncrement(&seen);
++static void ErrorReceipt(PCSTR stage, volatile LONG *seen, UINT site, HRESULT hr, UINT a, UINT b, UINT c, UINT caller) {
++    const LONG n = InterlockedIncrement(seen);
 +    if (n > 64 && (n & (n - 1))) return;
 +    const UINT receipt[] = {site, static_cast<UINT>(hr), a, b, c, caller, static_cast<UINT>(n)};
 +    AdmissionUmdDiagnostic(stage, hr, receipt, 7);
 +}
 +static void DeviceErrorReceipt(UINT site, HRESULT hr, UINT a, UINT b, UINT c, UINT caller) {
-+    ErrorReceipt("reject-d3d12-device-error", site, hr, a, b, c, caller);
++    static volatile LONG seen[64]; /* per site (sites are below 64) */
++    ErrorReceipt("reject-d3d12-device-error", &seen[site & 63u], site, hr, a, b, c, caller);
++}
++static void ReplayListErrorReceipt(UINT site, HRESULT hr, UINT a, UINT b, UINT caller) {
++    static volatile LONG seen;
++    ErrorReceipt("reject-d3d12-replay-list-error", &seen, site, hr, a, b, 0u, caller);
 +}
 +/* P54: a failing HRESULT from any device, queue or list DDI the tables hand
 + * out (AGX_ASSIGN below; the adapter table is not guarded): one line
 + *   reject-d3d12-ddi-failure {table type, member offset, table bytes, hr, entry image offset, count}
 + * whether or not the runtime then removes the device (a clean E_OUTOFMEMORY
-+ * of a committed resource is a refusal the application sees). Same budget as
-+ * above. */
++ * of a committed resource is a refusal the application sees). The same budget
++ * as above per table member (64 counters by member offset and table type, so
++ * one often-failing entry cannot hide another). */
 +static void DdiFailureReceipt(UINT table, UINT offset, UINT bytes, HRESULT hr, UINT entry) {
-+    static volatile LONG seen;
-+    const LONG n = InterlockedIncrement(&seen);
++    static volatile LONG seen[64];
++    const LONG n = InterlockedIncrement(&seen[(offset / sizeof(void *) + table * 17u) & 63u]);
 +    if (n > 64 && (n & (n - 1))) return;
 +    const UINT receipt[] = {table, offset, bytes, static_cast<UINT>(hr), entry, static_cast<UINT>(n)};
 +    AdmissionUmdDiagnostic("reject-d3d12-ddi-failure", hr, receipt, 6);
@@ -77,7 +84,7 @@ index 0b01d78..ce73667 100644
  
  namespace {
  /* D3D12 A3 (EXP1343: OpenAdapter12 returned a NULL driver adapter handle
-@@ -99,10 +167,11 @@ template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0040> { static constexp
+@@ -99,10 +174,11 @@ template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0040> { static constexp
  template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0062> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
  template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0074> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
  template<> struct TableOf<D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D; };
@@ -92,7 +99,7 @@ index 0b01d78..ce73667 100644
  template<class T, UINT Table, UINT Offset> struct Rejected;
  template<class R, class... A, UINT Table, UINT Offset> struct Rejected<R (APIENTRY *)(A...), Table, Offset> {
      static R APIENTRY call(A... args) {
-@@ -114,24 +183,52 @@ template<class R, class... A, UINT Table, UINT Offset> struct Rejected<R (APIENT
+@@ -114,24 +190,52 @@ template<class R, class... A, UINT Table, UINT Offset> struct Rejected<R (APIENT
              static_assert(sizeof...(A) > 0 &&
                            std::is_same_v<std::tuple_element_t<0, std::tuple<A...>>, D3D12DDI_HDEVICE>,
                            "rejected DEVICE_CORE DDI must start with HDEVICE");
@@ -149,7 +156,7 @@ index 0b01d78..ce73667 100644
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
  #define AGX_TILED_QUEUE(M, F) F
  #define AGX_TILED_DEVICE(T, M, F) F
-@@ -784,8 +881,10 @@ extern "C" const void *AgxD3d12ZeroCacheResolveDevice(D3D12DDI_HDEVICE handle) {
+@@ -784,8 +888,10 @@ extern "C" const void *AgxD3d12ZeroCacheResolveDevice(D3D12DDI_HDEVICE handle) {
      ReleaseSRWLockShared(&identity_registry_lock);
      return result;
  }
@@ -161,7 +168,7 @@ index 0b01d78..ce73667 100644
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
      if (device) AgxD3d12OwnerRecordError(static_cast<AGX_D3D12_OWNER *>(device->owner), error);
  #endif
-@@ -1197,7 +1296,7 @@ static SIZE_T APIENTRY CalcPrivateShaderSize(D3D12DDI_HDEVICE, const UINT *code,
+@@ -1197,7 +1303,7 @@ static SIZE_T APIENTRY CalcPrivateShaderSize(D3D12DDI_HDEVICE, const UINT *code,
  static void StoreShader(D3D12DDI_HDEVICE device, const UINT *code, D3D12DDI_HSHADER handle) {
      auto *shader = static_cast<AgxD3d12Shader *>(handle.pDrvPrivate);
      if (!code || !shader || code[1] < 2) {
@@ -170,7 +177,7 @@ index 0b01d78..ce73667 100644
          return;
      }
      shader->stage = code[0] >> 16;
-@@ -1252,7 +1351,7 @@ static VOID APIENTRY CreateGeometryShaderWithStreamOutput(
+@@ -1252,7 +1358,7 @@ static VOID APIENTRY CreateGeometryShaderWithStreamOutput(
      const D3D12DDIARG_STAGE_IO_SIGNATURES *signatures, D3D12DDI_CREATE_SHADER_FLAGS) {
      auto *shader = static_cast<AgxD3d12Shader *>(handle.pDrvPrivate);
      if (!arg || !shader) {
@@ -179,7 +186,7 @@ index 0b01d78..ce73667 100644
          return;
      }
      if (arg->pShaderCode) {
-@@ -1290,7 +1389,7 @@ static VOID APIENTRY CreateGeometryShaderWithStreamOutput(
+@@ -1290,7 +1396,7 @@ static VOID APIENTRY CreateGeometryShaderWithStreamOutput(
   * library reference names the zero-cache library, which holds nothing. */
  static bool R1ShaderReference(D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATE_SHADER_0010 *arg) {
      if (arg && SUCCEEDED(AgxD3d12ZeroCacheValidateLibraryReference(device, &arg->LibraryReference))) return true;
@@ -188,7 +195,7 @@ index 0b01d78..ce73667 100644
      return false;
  }
  static SIZE_T APIENTRY CalcPrivateShaderSize0010(D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATE_SHADER_0010 *arg) {
-@@ -1353,7 +1452,7 @@ template<class Desc, UINT Kind> struct AgxD3d12State {
+@@ -1353,7 +1459,7 @@ template<class Desc, UINT Kind> struct AgxD3d12State {
      static SIZE_T APIENTRY size(D3D12DDI_HDEVICE, const Desc *) { return sizeof(Desc); }
      template<class Handle> static VOID APIENTRY create(D3D12DDI_HDEVICE device, const Desc *desc, Handle handle) {
          if (!desc || !handle.pDrvPrivate) {
@@ -197,7 +204,7 @@ index 0b01d78..ce73667 100644
              return;
          }
          memcpy(handle.pDrvPrivate, desc, sizeof(Desc));
-@@ -1374,17 +1473,17 @@ static VOID APIENTRY CreateBlendState0010(D3D12DDI_HDEVICE device,
+@@ -1374,17 +1480,17 @@ static VOID APIENTRY CreateBlendState0010(D3D12DDI_HDEVICE device,
                                            const D3D12DDI_BLEND_DESC_0010 *desc,
                                            D3D12DDI_HBLENDSTATE handle) {
      if (!desc || !handle.pDrvPrivate) {
@@ -218,7 +225,7 @@ index 0b01d78..ce73667 100644
          return;
      }
      BlendState::create(device, &projected, handle);
-@@ -1426,12 +1525,12 @@ static SIZE_T APIENTRY CalcPrivateDepthStencilStateSize0010(D3D12DDI_HDEVICE dev
+@@ -1426,12 +1532,12 @@ static SIZE_T APIENTRY CalcPrivateDepthStencilStateSize0010(D3D12DDI_HDEVICE dev
  static VOID APIENTRY CreateDepthStencilState0010(D3D12DDI_HDEVICE device,
      const D3D12DDI_DEPTH_STENCIL_DESC_0010 *desc, D3D12DDI_HDEPTHSTENCILSTATE handle) {
      if (!desc || !handle.pDrvPrivate) {
@@ -233,7 +240,7 @@ index 0b01d78..ce73667 100644
          return;
      }
      const D3D12DDI_DEPTH_STENCIL_DESC state = ProjectR1Depth(desc);
-@@ -1463,12 +1562,12 @@ static SIZE_T APIENTRY CalcPrivateRasterizerStateSize0010(D3D12DDI_HDEVICE devic
+@@ -1463,12 +1569,12 @@ static SIZE_T APIENTRY CalcPrivateRasterizerStateSize0010(D3D12DDI_HDEVICE devic
  static VOID APIENTRY CreateRasterizerState0010(D3D12DDI_HDEVICE device,
      const D3D12DDI_RASTERIZER_DESC_0010 *desc, D3D12DDI_HRASTERIZERSTATE handle) {
      if (!desc || !handle.pDrvPrivate) {
@@ -248,7 +255,7 @@ index 0b01d78..ce73667 100644
          return;
      }
      const D3D12DDI_RASTERIZER_DESC state = ProjectR1Raster(desc);
-@@ -1494,7 +1593,7 @@ static VOID APIENTRY CreateElementLayout(D3D12DDI_HDEVICE device, const D3D12DDI
+@@ -1494,7 +1600,7 @@ static VOID APIENTRY CreateElementLayout(D3D12DDI_HDEVICE device, const D3D12DDI
                                           D3D12DDI_HELEMENTLAYOUT handle) {
      auto *layout = static_cast<AgxD3d12ElementLayout *>(handle.pDrvPrivate);
      if (!arg || !layout || (arg->NumElements && !arg->pVertexElements)) {
@@ -257,7 +264,7 @@ index 0b01d78..ce73667 100644
          return;
      }
      layout->elements = arg->NumElements;
-@@ -1515,12 +1614,12 @@ static SIZE_T APIENTRY CalcPrivateElementLayoutSize0010(D3D12DDI_HDEVICE device,
+@@ -1515,12 +1621,12 @@ static SIZE_T APIENTRY CalcPrivateElementLayoutSize0010(D3D12DDI_HDEVICE device,
  static VOID APIENTRY CreateElementLayout0010(D3D12DDI_HDEVICE device,
      const D3D12DDIARG_CREATEELEMENTLAYOUT_0010 *arg, D3D12DDI_HELEMENTLAYOUT handle) {
      if (!arg || !handle.pDrvPrivate || (arg->NumElements && !arg->pVertexElements)) {
@@ -272,23 +279,24 @@ index 0b01d78..ce73667 100644
          return;
      }
      const D3D12DDIARG_CREATEELEMENTLAYOUT legacy = {arg->pVertexElements, arg->NumElements};
-@@ -2055,8 +2154,26 @@ static AGX_D3D12_BUFFER HeapBuffer(const AgxD3d12Heap *heap) {
+@@ -2055,8 +2161,27 @@ static AGX_D3D12_BUFFER HeapBuffer(const AgxD3d12Heap *heap) {
      buffer.Bytes = heap->bytes;
      return buffer;
  }
 +/* P54: while this thread creates a heap or resource (CreateHeapAndResource),
-+ * an error the owner's runtime device reports synchronously (the D3D10/11
-+ * contracts the owner reuses report a refused creation through the error
-+ * callback, umd.c AdmissionUmdCreateResource: E_OUTOFMEMORY) is kept here
-+ * instead of removing the device: a refused creation returns its HRESULT.
-+ * An error captured during a creation that still succeeds is forwarded
-+ * afterwards, as before. */
++ * an E_OUTOFMEMORY the owner's runtime device reports synchronously (the
++ * D3D10/11 contracts the owner reuses report a refused creation through the
++ * error callback, umd.c AdmissionUmdCreateResource, P32) is kept here
++ * instead of removing the device: the refused creation returns its HRESULT.
++ * Any other error (umd.c 921 passes a device removal through the same
++ * callback) still reaches the runtime at once. An E_OUTOFMEMORY captured
++ * during a creation that still succeeds is forwarded afterwards, as before. */
 +static thread_local UINT t_owner_error_capture;
 +static thread_local HRESULT t_owner_error_captured;
 +static thread_local UINT t_owner_error_caller;
  static void OwnerError(void *context, HRESULT error) {
      auto *device = static_cast<AgxD3d12Device *>(context);
-+    if (t_owner_error_capture) {
++    if (t_owner_error_capture && error == E_OUTOFMEMORY) {
 +        if (SUCCEEDED(t_owner_error_captured)) {
 +            t_owner_error_captured = error;
 +            t_owner_error_caller = AdmissionUmdLastSetErrorCaller();
@@ -299,7 +307,7 @@ index 0b01d78..ce73667 100644
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
      if (device) AgxD3d12OwnerRecordError(static_cast<AGX_D3D12_OWNER *>(device->owner), error);
  #endif
-@@ -2370,14 +2487,18 @@ static HRESULT EnsureHeapBacking(AgxD3d12Device *device, AgxD3d12Heap *heap) {
+@@ -2370,14 +2495,18 @@ static HRESULT EnsureHeapBacking(AgxD3d12Device *device, AgxD3d12Heap *heap) {
  static HRESULT CreateLineResource(AgxD3d12Device *device,const D3D12DDIARG_CREATEHEAP_0001 *heap_arg,
                                     AgxD3d12Heap *heap,const D3D12DDIARG_CREATERESOURCE_0003 *arg,
                                     AgxD3d12Resource *resource) {
@@ -322,7 +330,7 @@ index 0b01d78..ce73667 100644
      AGX_D3D12_OWNER *owner=EnsureOwner(device);if(!owner)return E_FAIL;
      const UINT bind=((arg->Flags&D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET)?AGX_D3D12_BIND_RENDER_TARGET:0u)|
                      ((arg->Flags&D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE)?AGX_D3D12_BIND_SAMPLER:0u);
-@@ -2397,16 +2518,20 @@ static HRESULT CreateLineResource(AgxD3d12Device *device,const D3D12DDIARG_CREAT
+@@ -2397,16 +2526,20 @@ static HRESULT CreateLineResource(AgxD3d12Device *device,const D3D12DDIARG_CREAT
  static HRESULT CreateVolumeResource(AgxD3d12Device *device,const D3D12DDIARG_CREATEHEAP_0001 *heap_arg,
                                     AgxD3d12Heap *heap,const D3D12DDIARG_CREATERESOURCE_0003 *arg,
                                     AgxD3d12Resource *resource) {
@@ -347,7 +355,7 @@ index 0b01d78..ce73667 100644
      AGX_D3D12_OWNER *owner=EnsureOwner(device);if(!owner)return E_FAIL;
      const UINT bind=((arg->Flags&D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET)?AGX_D3D12_BIND_RENDER_TARGET:0u)|
                      ((arg->Flags&D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE)?AGX_D3D12_BIND_SAMPLER:0u);
-@@ -2524,10 +2649,10 @@ static HRESULT CreateReservedTexture(AgxD3d12Device *device, AgxD3d12Heap *heap,
+@@ -2524,10 +2657,10 @@ static HRESULT CreateReservedTexture(AgxD3d12Device *device, AgxD3d12Heap *heap,
      return hr;
  }
  #endif
@@ -362,7 +370,7 @@ index 0b01d78..ce73667 100644
      AgxD3d12Device *device = DeviceOf(handle);
      auto *heap = static_cast<AgxD3d12Heap *>(heap_handle.pDrvPrivate);
      auto *resource = static_cast<AgxD3d12Resource *>(resource_handle.pDrvPrivate);
-@@ -2595,10 +2720,19 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
+@@ -2595,10 +2728,19 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
          return reason ? E_NOTIMPL : S_OK;
      }
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
@@ -384,7 +392,7 @@ index 0b01d78..ce73667 100644
      /* C6a: a committed 2D texture is one owner texture. C36: so is a placed
       * one (no heap description; ReuseBufferGPUVA names the parent heap):
       * the owner keeps textures in their own twiddled BOs, so it does not
-@@ -2626,7 +2760,13 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
+@@ -2626,7 +2768,13 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
           * (EXP1899 Portal 2: D3D9On12 presents its 4x back buffer) renders
           * into its own multisampled texture, resolved at present (EXP1829
           * C32A: never the single-sampled allocation itself). */
@@ -398,7 +406,7 @@ index 0b01d78..ce73667 100644
                                   resource_arg->MipLevels == 1 && resource_arg->DepthOrArraySize == 1 &&
                                   (resource_arg->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
                                    resource_arg->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
-@@ -2716,6 +2856,69 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
+@@ -2716,6 +2864,69 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
      }
      return hr;
  }
@@ -468,7 +476,7 @@ index 0b01d78..ce73667 100644
  /* C76: runtime-opened handles and the existing D3D11 linear wire format. */
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
  static bool DecodeOpenedTexture(const D3D12DDIARG_OPENHEAP_0003 *arg, AgxD3d12SharedDescription *description) {
-@@ -3638,12 +3841,17 @@ struct AgxD3d12CommandQueue {
+@@ -3638,12 +3849,17 @@ struct AgxD3d12CommandQueue {
      HANDLE context;
      AgxD3d12Device *device;
  };
@@ -491,7 +499,7 @@ index 0b01d78..ce73667 100644
  }
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
  /* C53 B3 (D3D12-C53-tiled-buffers-plan.md): tile mappings of reserved
-@@ -3733,7 +3941,7 @@ static VOID APIENTRY UpdateTileMappings(D3D12DDI_HCOMMANDQUEUE handle, D3D12DDI_
+@@ -3733,7 +3949,7 @@ static VOID APIENTRY UpdateTileMappings(D3D12DDI_HCOMMANDQUEUE handle, D3D12DDI_
      free(kind);
      const UINT receipt[] = {regions, ranges, reserved ? reserved->tile_count : 0u, heap ? 1u : 0u};
      AdmissionUmdDiagnostic("measure-d3d12-update-tiles", hr, receipt, 4);
@@ -500,7 +508,7 @@ index 0b01d78..ce73667 100644
  }
  /* The tiling of a reserved resource: its texture geometry, or one row of
   * 64 KiB tiles for a buffer. */
-@@ -3801,7 +4009,7 @@ static VOID APIENTRY CopyTileMappings(D3D12DDI_HCOMMANDQUEUE handle, D3D12DDI_HR
+@@ -3801,7 +4017,7 @@ static VOID APIENTRY CopyTileMappings(D3D12DDI_HCOMMANDQUEUE handle, D3D12DDI_HR
      free(targets);
      const UINT receipt[] = {tiles, dst_start ? dst_start->X : 0u, src_start ? src_start->X : 0u};
      AdmissionUmdDiagnostic("measure-d3d12-copy-tile-mappings", hr, receipt, 3);
@@ -509,7 +517,7 @@ index 0b01d78..ce73667 100644
  }
  /* C53 T2D: D3D12_PACKED_MIP_INFO's NumPackedMips and NumTilesForPackedMips
   * (per array slice) of a reserved texture; 0 and 0 for anything else */
-@@ -4242,12 +4450,25 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
+@@ -4242,12 +4458,25 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
   * list records heap-relative ranges; ExecuteCommandLists replays them on the
   * device's native owner (libagx copy kernels) and waits for completion, so
   * the runtime's later queue signal follows finished work. */
@@ -520,7 +528,7 @@ index 0b01d78..ce73667 100644
 + * ListError calls below) */
 +static void ListErrorAt(AgxD3d12CommandList *list, HRESULT error, UINT site, UINT a, UINT b, UINT caller) {
 +    if (list && list->replay) {
-+        ErrorReceipt("reject-d3d12-replay-list-error", site, error, a, b, 0u, caller);
++        ReplayListErrorReceipt(site, error, a, b, caller);
 +        return;
 +    }
 +    DeviceErrorReceipt(site, error, a, b, list ? 0u : 1u, caller);
@@ -539,7 +547,7 @@ index 0b01d78..ce73667 100644
  }
  /* C8a: the next command slot, growing the array by doubling; NULL (and a
   * list error) when the heap refuses. */
-@@ -7360,6 +7581,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
+@@ -7360,6 +7589,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                   ? AgxD3d12OwnerSubmitForQueue(owner, queue->context)
                   : AgxD3d12OwnerSubmitAndWait(owner);
      }
@@ -547,7 +555,7 @@ index 0b01d78..ce73667 100644
      if (FAILED(hr) && device && device->callbacks && device->callbacks->pfnSetErrorCb)
          device->callbacks->pfnSetErrorCb(device->runtime, hr);
  #endif
-@@ -7422,13 +7644,13 @@ static VOID APIENTRY ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE handle, UINT cou
+@@ -7422,13 +7652,13 @@ static VOID APIENTRY ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE handle, UINT cou
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
      if (!count) return;
      if (!queue || !queue->device || !queue->context || !lists) {
@@ -563,7 +571,7 @@ index 0b01d78..ce73667 100644
              return;
          }
      }
-@@ -7699,7 +7921,7 @@ static VOID APIENTRY CreateDepthStencilState0025(D3D12DDI_HDEVICE device,
+@@ -7699,7 +7929,7 @@ static VOID APIENTRY CreateDepthStencilState0025(D3D12DDI_HDEVICE device,
      const D3D12DDI_DEPTH_STENCIL_DESC_0025 *desc, D3D12DDI_HDEPTHSTENCILSTATE handle) {
      D3D12DDI_DEPTH_STENCIL_DESC_0010 legacy = {};
      if (!ProjectR3Depth(desc, &legacy)) {
@@ -572,7 +580,7 @@ index 0b01d78..ce73667 100644
          return;
      }
      CreateDepthStencilState0010(device, &legacy, handle);
-@@ -7997,14 +8219,14 @@ static VOID APIENTRY Present0028(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMAND
+@@ -7997,14 +8227,14 @@ static VOID APIENTRY Present0028(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMAND
   * implies (DepthBoundsTestSupported, ProgrammableSamplePositionsTier and
   * protected sessions are 0): the defaults a list reset may set. */
  static VOID APIENTRY OMSetDepthBounds(D3D12DDI_HCOMMANDLIST handle, FLOAT min, FLOAT max) {
@@ -590,7 +598,7 @@ index 0b01d78..ce73667 100644
  }
  /* the mask only applies to PSOs that enable view-instance masking, which
   * CreatePipelineState0033 refuses */
-@@ -8441,10 +8663,10 @@ static VOID APIENTRY RSSetShadingRate0062(D3D12DDI_HCOMMANDLIST handle, D3D12DDI
+@@ -8441,10 +8671,10 @@ static VOID APIENTRY RSSetShadingRate0062(D3D12DDI_HCOMMANDLIST handle, D3D12DDI
      if (rate != D3D12DDI_SHADING_RATE_0062_1X1 ||
          (combiners && (combiners[0] != D3D12DDI_SHADING_RATE_COMBINER_0062_PASSTHROUGH ||
                         combiners[1] != D3D12DDI_SHADING_RATE_COMBINER_0062_PASSTHROUGH)))

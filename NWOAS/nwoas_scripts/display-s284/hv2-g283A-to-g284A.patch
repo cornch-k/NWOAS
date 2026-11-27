@@ -1,0 +1,1852 @@
+File a/data/bootlogo_128.png is a unknown type while file b/data/bootlogo_128.png is a unknown type
+File a/data/bootlogo_256.png is a unknown type while file b/data/bootlogo_256.png is a unknown type
+File a/data/bootlogo_48.png is a unknown type while file b/data/bootlogo_48.png is a unknown type
+diff -ruN --exclude=build a/src/display.c b/src/display.c
+--- a/src/display.c	2026-11-27 09:36:03
++++ b/src/display.c	2026-11-27 10:39:19
+@@ -4,6 +4,8 @@
+ 
+ #include "display.h"
+ #include "nwoas_latch.h"
++#include "nwoas_display_modes.h"
++#include "hv_agx_scanout_broker.h"
+ #include "adt.h"
+ #include "assert.h"
+ #include "dcp.h"
+@@ -1169,6 +1171,124 @@
+ #define NWSVC_WATCH_US       1000000u /* one GET_HPD per second */
+ #define NWSVC_WATCH_DRAIN_US 20000u   /* bound for waiting out a watch GET_HPD */
+ 
++/* NWOAS g284A (S284): panel modes other than 1920x1080 (CAP_DISPLAY_MODES).  Disabled
++ * (the launcher did not set NWOAS_AGX_CFG_FLAG_DISPLAY_MODES) every field keeps its
++ * initial value and the service does exactly what g283A does. */
++enum nwmode_stage {
++    NWMODE_IDLE = 0,
++    NWMODE_SETTING,   /* CMD_SET_MODE: power-on sequence with the requested mode */
++    NWMODE_RESTORING, /* it failed: the same sequence with the previous mode */
++    NWMODE_RELEASE,   /* RELEASE of a non-default mode: back to 1920x1080 + POST fb */
++    NWMODE_UNCHANGED, /* CMD_SET_MODE of the current mode: done without DCP */
++};
++
++static struct {
++    bool enabled;
++    bool largest_preferred; /* launcher opt-in: the EDID's native mode is the largest */
++    u64 pool_bytes;
++    /* the mode every power-on sequence (takeover, SET_POWER on, reconnect) sets */
++    u32 want_w, want_h, want_fps;
++    bool fallback_ok; /* that sequence may fall back to 1920x1080@60 if want is absent */
++    struct nwoas_dmode_table table; /* DCP's list of the last TIMING step */
++    u32 table_gen;
++    bool pad_logged;
++    enum nwmode_stage stage;
++    u64 cookie;
++    u32 detail;
++    u32 prev_w, prev_h, prev_fps;
++    struct nwsvc_surface prev_active;
++    dcp_timing_mode_t prev_tmode;
++    u64 sets, restores, fallbacks, resets;
++} nwmode = {
++    .want_w = NWOAS_DMODE_DEFAULT_W,
++    .want_h = NWOAS_DMODE_DEFAULT_H,
++    .want_fps = NWOAS_DMODE_DEFAULT_FPS,
++    .fallback_ok = true,
++};
++
++static struct nwoas_dmode_raw nwmode_raw[128];
++static struct nwoas_dmode_table nwmode_scratch;
++
++static bool nwmode_is_default_tmode(const dcp_timing_mode_t *t)
++{
++    return t->width == NWOAS_DMODE_DEFAULT_W && t->height == NWOAS_DMODE_DEFAULT_H &&
++           t->fps == NWOAS_DMODE_DEFAULT_FPS;
++}
++
++/* The DCP list of this TIMING step -> nwmode.table (+ one log of the unparsed bytes). */
++static void nwmode_table_update(const dcp_timing_mode_t *modes, int cnt)
++{
++    u32 n = cnt < 0 ? 0 : (u32)cnt;
++
++    if (n > ARRAY_SIZE(nwmode_raw))
++        n = ARRAY_SIZE(nwmode_raw);
++    if (!nwmode.pad_logged) {
++        nwmode.pad_logged = true;
++        for (u32 i = 0; i < n && i < 64; i++) /* all of them: duplicates may differ here */
++            printf("display: NWOAS-DCP-S284 timing[%u] %ux%u pad %02x %02x %02x %02x %02x %02x "
++                   "%02x %02x\n",
++                   i, modes[i].width, modes[i].height, modes[i].pad[0], modes[i].pad[1],
++                   modes[i].pad[2], modes[i].pad[3], modes[i].pad[4], modes[i].pad[5],
++                   modes[i].pad[6], modes[i].pad[7]);
++    }
++    for (u32 i = 0; i < n; i++)
++        nwmode_raw[i] = (struct nwoas_dmode_raw){modes[i].valid, modes[i].width,
++                                                 modes[i].height, modes[i].fps};
++    nwoas_dmode_table_build(nwmode_raw, n, nwmode.pool_bytes, nwmode.largest_preferred,
++                            &nwmode_scratch);
++    if (nwoas_dmode_table_equal(&nwmode_scratch, &nwmode.table) && nwmode.table_gen)
++        return;
++    nwmode.table = nwmode_scratch;
++    if (++nwmode.table_gen == 0)
++        nwmode.table_gen = 1;
++    u32 settable = 0;
++    for (u32 i = 0; i < nwmode.table.count; i++)
++        settable += !!(nwmode.table.modes[i].flags & NWOAS_DMODE_F_SETTABLE);
++    printf("display: NWOAS-DCP-S284 mode table #%u: %u modes from %d DCP entries, %u settable\n",
++           nwmode.table_gen, nwmode.table.count, cnt, settable);
++    for (u32 i = 0; i < nwmode.table.count && i < 16; i++) {
++        const struct nwoas_dmode *m = &nwmode.table.modes[i];
++        if (!(m->flags & NWOAS_DMODE_F_SETTABLE))
++            continue;
++        printf("display: NWOAS-DCP-S284   %ux%u@%u.%02u flags=%#x total %ux%u %u kHz%s\n",
++               m->width, m->height, m->fps >> 16, ((m->fps & 0xffff) * 100 + 0x7fff) >> 16,
++               m->flags, m->htotal, m->vtotal, m->pclk_khz,
++               (m->flags & NWOAS_DMODE_F_GUESSED) ? " (timing estimated)" : "");
++    }
++}
++
++/* Make nwsvc.active showable on the panel nwsvc.tmode (never larger than the panel);
++ * the panel was old_w x old_h before this TIMING step. */
++static void nwmode_fit_active(u32 old_w, u32 old_h)
++{
++    struct nwoas_dmode_rect cur = {nwsvc.active.dst_x, nwsvc.active.dst_y, nwsvc.active.dst_w,
++                                   nwsvc.active.dst_h};
++    struct nwoas_dmode_rect out;
++    enum nwoas_dmode_pick pick;
++
++    if (!nwsvc.active.dst_w || !nwsvc.active.dst_h)
++        cur = (struct nwoas_dmode_rect){0, 0, 0, 0};
++    pick = nwoas_dmode_fit(nwsvc.active.width, nwsvc.active.height, &cur, nwsvc.fb.width,
++                           nwsvc.fb.height, old_w, old_h, nwsvc.tmode.width,
++                           nwsvc.tmode.height, &out);
++    if (pick == NWOAS_DMODE_PICK_NONE)
++        return;
++    if (pick == NWOAS_DMODE_PICK_FB)
++        nwsvc.active = nwsvc.fb;
++    if (pick == NWOAS_DMODE_PICK_SOURCE && out.x == cur.x && out.y == cur.y && out.w == cur.w &&
++        out.h == cur.h)
++        return;
++    nwsvc.active.dst_x = out.x;
++    nwsvc.active.dst_y = out.y;
++    nwsvc.active.dst_w = out.w;
++    nwsvc.active.dst_h = out.h;
++    printf("display: NWOAS-DCP-S284 %s %ux%u -> panel %ux%u at %u,%u for mode %ux%u\n",
++           pick == NWOAS_DMODE_PICK_FB ? "showing the POST framebuffer" : "re-fitting surface",
++           nwsvc.active.width, nwsvc.active.height, out.w ? out.w : nwsvc.active.width,
++           out.w ? out.h : nwsvc.active.height, out.x, out.y, nwsvc.tmode.width,
++           nwsvc.tmode.height);
++}
++
+ static int nwsvc_fail(const char *what, int ret)
+ {
+     printf("display: NWOAS-DCP-S251 %s failed (%d) op=%d poll=%d result=%d reply=%u us=%u\n", what,
+@@ -1388,10 +1508,11 @@
+         return 0;
+     case NWSVC_SEQ_TIMING: {
+         const dcp_timing_mode_t *modes;
++        /* NWOAS g284A: nwmode.want_* = 1920x1080@60 unless CMD_SET_MODE changed it */
+         dcp_timing_mode_t want = {.valid = 1,
+-                                  .width = NWSVC_WANT_WIDTH,
+-                                  .height = NWSVC_WANT_HEIGHT,
+-                                  .fps = 60 << 16};
++                                  .width = nwmode.want_w,
++                                  .height = nwmode.want_h,
++                                  .fps = nwmode.want_fps};
+         r = nwsvc_cmd_poll();
+         if (r == DCP_IB_SWAP_ASYNC_PENDING)
+             return 0;
+@@ -1401,10 +1522,32 @@
+             return nwsvc_fail("timing modes", cnt);
+         if (!nwsvc.modes_logged)
+             nwsvc_log_timing_modes(modes, cnt);
++        u32 old_w = nwsvc.tmode.width, old_h = nwsvc.tmode.height;
++        if (nwmode.enabled)
++            nwmode_table_update(modes, cnt);
+         display_choose_timing_mode((dcp_timing_mode_t *)modes, cnt, &nwsvc.tmode, &want);
+-        if (!nwsvc.tmode.valid || nwsvc.tmode.width != NWSVC_WANT_WIDTH ||
+-            nwsvc.tmode.height != NWSVC_WANT_HEIGHT)
+-            return nwsvc_fail("1920x1080 timing mode", (int)nwsvc.tmode.width);
++        if (nwmode.enabled && nwmode.fallback_ok && !nwmode_is_default_tmode(&want) &&
++            (!nwsvc.tmode.valid || nwsvc.tmode.width != want.width ||
++             nwsvc.tmode.height != want.height)) {
++            printf("display: NWOAS-DCP-S284 %ux%u is no longer offered, falling back to "
++                   "1920x1080@60\n",
++                   want.width, want.height);
++            nwmode.fallbacks++;
++            nwmode.want_w = NWOAS_DMODE_DEFAULT_W;
++            nwmode.want_h = NWOAS_DMODE_DEFAULT_H;
++            nwmode.want_fps = NWOAS_DMODE_DEFAULT_FPS;
++            want.width = nwmode.want_w;
++            want.height = nwmode.want_h;
++            want.fps = nwmode.want_fps;
++            display_choose_timing_mode((dcp_timing_mode_t *)modes, cnt, &nwsvc.tmode, &want);
++        }
++        if (!nwsvc.tmode.valid || nwsvc.tmode.width != want.width ||
++            nwsvc.tmode.height != want.height)
++            return nwsvc_fail(nwmode_is_default_tmode(&want) ? "1920x1080 timing mode"
++                                                            : "S284 timing mode",
++                              (int)nwsvc.tmode.width);
++        if (nwmode.enabled)
++            nwmode_fit_active(old_w, old_h);
+         ret = dcp_ib_get_color_modes_async(nwsvc.cmd, iboot);
+         if (ret)
+             return nwsvc_fail("color modes submit", ret);
+@@ -1832,7 +1975,37 @@
+         return false;
+     nwsvc.pending = nwsvc.fb;
+     nwsvc.quiesce_synthetic = !nwsvc.powered;
+-    if (!nwsvc.quiesce_synthetic && nwsvc_swap_begin(&nwsvc.fb))
++    /* NWOAS g284A: a driver-set mode lives as long as its pool registration.  Back to
++     * 1920x1080@60 (+ POST fb) before the pool goes, so the POST framebuffer and a later
++     * driver (also an ABI v2 one) find the panel g283A leaves. */
++    bool reset = nwmode.enabled && nwsvc.tmode.valid && !nwmode_is_default_tmode(&nwsvc.tmode);
++    if (reset) {
++        nwmode.want_w = NWOAS_DMODE_DEFAULT_W;
++        nwmode.want_h = NWOAS_DMODE_DEFAULT_H;
++        nwmode.want_fps = NWOAS_DMODE_DEFAULT_FPS;
++        nwmode.fallback_ok = true;
++        nwmode.resets++;
++    }
++    if (reset && !nwsvc.quiesce_synthetic) {
++        nwmode.prev_tmode = nwsvc.tmode;
++        nwmode.prev_active = nwsvc.active;
++        nwsvc.active = nwsvc.fb;
++        nwmode.stage = NWMODE_RELEASE;
++        printf("display: NWOAS-DCP-S284 release: mode %ux%u back to 1920x1080@60\n",
++               nwsvc.tmode.width, nwsvc.tmode.height);
++        nwsvc_seq_start_on();
++        if (nwsvc.seq == NWSVC_SEQ_FAILED) {
++            nwsvc.seq = NWSVC_SEQ_IDLE;
++            nwmode.stage = NWMODE_IDLE;
++            nwsvc.tmode = nwmode.prev_tmode;
++            nwsvc.active = nwmode.prev_active;
++            reset = false; /* below: the POST fb over the whole current panel */
++            nwsvc.pending.dst_w = nwsvc.tmode.width;
++            nwsvc.pending.dst_h = nwsvc.tmode.height;
++            if (nwsvc_swap_begin(&nwsvc.pending))
++                return false;
++        }
++    } else if (!nwsvc.quiesce_synthetic && nwsvc_swap_begin(&nwsvc.fb))
+         return false;
+     nwsvc.quiescing = true;
+     nwsvc.quiesce_after = 0;
+@@ -1851,6 +2024,33 @@
+         nwsvc.quiescing = false;
+         return 1;
+     }
++    if (nwmode.stage == NWMODE_RELEASE) { /* NWOAS g284A */
++        int r = nwsvc_seq_step();
++        if (r == 0)
++            return 0;
++        nwsvc.seq = NWSVC_SEQ_IDLE;
++        nwmode.stage = NWMODE_IDLE;
++        if (r > 0) {
++            /* the sequence's swap showed the POST fb (APPLIED, ids set in SEQ_SWAP) */
++            nwsvc.active = nwsvc.fb;
++            nwsvc.quiesce_after = timeout_calculate(NWSVC_QUIESCE_US);
++            return 0;
++        }
++        printf("display: NWOAS-DCP-S284 release: back to 1920x1080 FAILED; POST framebuffer "
++               "over the %ux%u panel instead\n",
++               nwmode.prev_tmode.width, nwmode.prev_tmode.height);
++        nwsvc.tmode = nwmode.prev_tmode;
++        nwsvc.active = nwmode.prev_active;
++        nwsvc.pending = nwsvc.fb;
++        nwsvc.pending.dst_w = nwsvc.tmode.width;
++        nwsvc.pending.dst_h = nwsvc.tmode.height;
++        if (nwsvc_swap_begin(&nwsvc.pending)) {
++            nwsvc.quiescing = false;
++            printf("display: NWOAS-DCP-S251 restoring the POST framebuffer FAILED\n");
++            return -1;
++        }
++        return 0;
++    }
+     if (!nwsvc.quiesce_after) {
+         enum dcp_ib_swap_async_result r = dcp_ib_swap_async_poll(nwsvc.swap);
+         dcp_ib_dispatch_deferred(iboot);
+@@ -1863,7 +2063,7 @@
+         }
+         nwsvc.applied_swap_id = (u32)nwsvc.swap->swap_id;
+         nwsvc.applied_ticks = get_ticks();
+-        nwsvc.active = nwsvc.fb;
++        nwsvc.active = nwsvc.pending; /* g284A: == nwsvc.fb unless shown over a larger panel */
+         nwsvc.quiesce_after = timeout_calculate(NWSVC_QUIESCE_US);
+         return 0;
+     }
+@@ -1930,6 +2130,152 @@
+            nwsvc.powered ? "on" : "off", ticks_to_usecs(get_ticks() - nwsvc.seq_start));
+     return 1;
+ }
++
++/* ---- NWOAS g284A: panel modes (CAP_DISPLAY_MODES) ---- */
++
++void display_nwoas_svc_enable_modes(u64 pool_bytes, bool largest_preferred)
++{
++    nwmode.enabled = true;
++    nwmode.largest_preferred = largest_preferred;
++    nwmode.pool_bytes = pool_bytes;
++}
++
++void display_nwoas_svc_mode_state(const struct nwoas_dmode_table **table, u32 *table_gen,
++                                  u32 *width, u32 *height, u32 *fps)
++{
++    bool shown = nwsvc_owner == 2 && nwsvc.tmode.valid && nwsvc.tmode.width && nwsvc.tmode.height;
++
++    *table = &nwmode.table;
++    *table_gen = nwmode.table_gen;
++    *width = shown ? nwsvc.tmode.width : NWOAS_DMODE_DEFAULT_W;
++    *height = shown ? nwsvc.tmode.height : NWOAS_DMODE_DEFAULT_H;
++    *fps = shown ? nwsvc.tmode.fps : NWOAS_DMODE_DEFAULT_FPS;
++}
++
++bool display_nwoas_svc_mode_begin(u32 width, u32 height, u32 fps, u64 *cookie, u32 *detail)
++{
++    int idx;
++
++    if (!cookie || !detail)
++        return false;
++    *detail = HV_AGX_SCANOUT_MODE_RESTORED; /* "nothing changed" */
++    if (!nwmode.enabled || !nwsvc_ready() || !nwsvc.powered || nwsvc.reconnecting ||
++        nwmode.stage != NWMODE_IDLE || !nwsvc_watch_drain())
++        return false;
++    idx = nwoas_dmode_find(&nwmode.table, width, height, fps);
++    if (idx < 0) {
++        *detail = HV_AGX_SCANOUT_MODE_NOT_IN_TABLE;
++        return false;
++    }
++    if (!(nwmode.table.modes[idx].flags & NWOAS_DMODE_F_SETTABLE)) {
++        *detail = HV_AGX_SCANOUT_MODE_NOT_SETTABLE;
++        return false;
++    }
++    if (++nwsvc.cookie == 0)
++        ++nwsvc.cookie;
++    nwmode.cookie = *cookie = nwsvc.cookie;
++    if (nwsvc.tmode.width == width && nwsvc.tmode.height == height && nwsvc.tmode.fps == fps) {
++        nwmode.stage = NWMODE_UNCHANGED;
++        return true;
++    }
++    nwmode.prev_w = nwmode.want_w;
++    nwmode.prev_h = nwmode.want_h;
++    nwmode.prev_fps = nwmode.want_fps;
++    nwmode.prev_active = nwsvc.active;
++    nwmode.prev_tmode = nwsvc.tmode;
++    nwmode.want_w = width;
++    nwmode.want_h = height;
++    nwmode.want_fps = fps;
++    nwmode.fallback_ok = false;
++    nwmode.stage = NWMODE_SETTING;
++    printf("display: NWOAS-DCP-S284 set mode %ux%u@%u.%02u requested (now %ux%u@%u.%02u)\n",
++           width, height, fps >> 16, ((fps & 0xffff) * 100 + 0x7fff) >> 16, nwsvc.tmode.width,
++           nwsvc.tmode.height, nwsvc.tmode.fps >> 16,
++           ((nwsvc.tmode.fps & 0xffff) * 100 + 0x7fff) >> 16);
++    nwsvc_seq_start_on();
++    if (nwsvc.seq == NWSVC_SEQ_FAILED) {
++        nwsvc.seq = NWSVC_SEQ_IDLE;
++        nwmode.want_w = nwmode.prev_w;
++        nwmode.want_h = nwmode.prev_h;
++        nwmode.want_fps = nwmode.prev_fps;
++        nwmode.fallback_ok = true;
++        nwmode.stage = NWMODE_IDLE;
++        return false;
++    }
++    return true;
++}
++
++/* 1 = the requested mode is shown, 0 = pending, -1 = it is not (detail says what is). */
++int display_nwoas_svc_mode_poll(u64 cookie, u32 *detail, u32 *width, u32 *height, u32 *fps)
++{
++    int r;
++
++    *detail = HV_AGX_SCANOUT_MODE_RESTORED;
++    *width = *height = *fps = 0;
++    if (cookie != nwmode.cookie || nwmode.stage == NWMODE_IDLE || nwmode.stage == NWMODE_RELEASE)
++        return -1;
++    if (nwmode.stage == NWMODE_UNCHANGED) {
++        nwmode.stage = NWMODE_IDLE;
++        *detail = HV_AGX_SCANOUT_MODE_UNCHANGED;
++        *width = nwsvc.tmode.width;
++        *height = nwsvc.tmode.height;
++        *fps = nwsvc.tmode.fps;
++        return 1;
++    }
++    r = nwsvc_seq_step();
++    if (r == 0)
++        return 0;
++    nwsvc.seq = NWSVC_SEQ_IDLE;
++    if (nwmode.stage == NWMODE_SETTING) {
++        if (r > 0) {
++            nwmode.stage = NWMODE_IDLE;
++            nwmode.fallback_ok = true;
++            nwmode.sets++;
++            *detail = HV_AGX_SCANOUT_MODE_SET;
++            *width = nwsvc.tmode.width;
++            *height = nwsvc.tmode.height;
++            *fps = nwsvc.tmode.fps;
++            printf("display: NWOAS-DCP-S284 set mode %ux%u@%u.%02u done in %lu us (#%lu)\n",
++                   *width, *height, *fps >> 16, ((*fps & 0xffff) * 100 + 0x7fff) >> 16,
++                   ticks_to_usecs(get_ticks() - nwsvc.seq_start), nwmode.sets);
++            return 1;
++        }
++        printf("display: NWOAS-DCP-S284 set mode %ux%u FAILED, restoring %ux%u\n", nwmode.want_w,
++               nwmode.want_h, nwmode.prev_w, nwmode.prev_h);
++        nwmode.want_w = nwmode.prev_w;
++        nwmode.want_h = nwmode.prev_h;
++        nwmode.want_fps = nwmode.prev_fps;
++        nwmode.fallback_ok = true;
++        nwsvc.active = nwmode.prev_active;
++        nwmode.stage = NWMODE_RESTORING;
++        nwmode.restores++;
++        nwsvc_seq_start_on();
++        if (nwsvc.seq != NWSVC_SEQ_FAILED)
++            return 0;
++        nwsvc.seq = NWSVC_SEQ_IDLE;
++        r = -1;
++    }
++    /* NWMODE_RESTORING ended (r != 0) */
++    nwmode.stage = NWMODE_IDLE;
++    if (r > 0) {
++        *detail = HV_AGX_SCANOUT_MODE_RESTORED;
++        printf("display: NWOAS-DCP-S284 restored %ux%u\n", nwsvc.tmode.width, nwsvc.tmode.height);
++    } else {
++        /* DCP state unknown: report the previous mode, let the 1 s watch redo it */
++        nwsvc.tmode = nwmode.prev_tmode;
++        nwsvc.active = nwmode.prev_active;
++        nwsvc.watch_lost = true;
++        *detail = HV_AGX_SCANOUT_MODE_RESTORE_FAILED;
++        printf("display: NWOAS-DCP-S284 restoring %ux%u FAILED; the reconnect watch retries\n",
++               nwsvc.tmode.width, nwsvc.tmode.height);
++    }
++    *width = nwsvc.tmode.width;
++    *height = nwsvc.tmode.height;
++    *fps = nwsvc.tmode.fps;
++    return -1;
++}
++
++/* ---- end NWOAS g284A ---- */
+ 
+ /* ---- end NWOAS S251 ---- */
+ #endif
+diff -ruN --exclude=build a/src/display.h b/src/display.h
+--- a/src/display.h	2026-11-16 19:59:20
++++ b/src/display.h	2026-11-27 10:39:19
+@@ -64,6 +64,13 @@
+ int display_nwoas_svc_power_poll(u64 cookie);
+ /* NWOAS S254: HDMI reconnect watch, every HV tick after the service step. */
+ void display_nwoas_svc_watch_tick(void);
++/* NWOAS g284A: panel modes (CAP_DISPLAY_MODES, nwoas_display_modes.h). */
++struct nwoas_dmode_table;
++void display_nwoas_svc_enable_modes(u64 pool_bytes, bool largest_preferred);
++void display_nwoas_svc_mode_state(const struct nwoas_dmode_table **table, u32 *table_gen,
++                                  u32 *width, u32 *height, u32 *fps);
++bool display_nwoas_svc_mode_begin(u32 width, u32 height, u32 fps, u64 *cookie, u32 *detail);
++int display_nwoas_svc_mode_poll(u64 cookie, u32 *detail, u32 *width, u32 *height, u32 *fps);
+ #endif
+ 
+ #endif
+diff -ruN --exclude=build a/src/hv_agx_scanout_broker.c b/src/hv_agx_scanout_broker.c
+--- a/src/hv_agx_scanout_broker.c	2026-11-27 09:36:03
++++ b/src/hv_agx_scanout_broker.c	2026-11-27 10:39:19
+@@ -8,11 +8,36 @@
+  * CAP_DISPLAY_POWER command/register. Without that capability bit every
+  * request behaves exactly as upstream.
+  * NWOAS S253: CAP_SCALED_SOURCE (upstream rc106 ABI, REG_DEST_ORIGIN/SIZE).
+- * Without that bit only the native geometry is accepted, as before. */
++ * Without that bit only the native geometry is accepted, as before.
++ * NWOAS g284A: "native" is the panel mode (broker->panel_*), which starts as the J313
++ * (J274: 1920x1080) constants and changes only by CMD_SET_MODE or a mode sync, both
++ * reachable only with CAP_DISPLAY_MODES. */
+ 
+-#define SCANOUT_DEST_FULL_PANEL \
+-    (HV_AGX_SCANOUT_J313_WIDTH | (HV_AGX_SCANOUT_J313_HEIGHT << 16))
++static uint32_t full_panel(const struct hv_agx_scanout_broker *broker)
++{
++    return broker->panel_width | (broker->panel_height << 16);
++}
+ 
++static bool modes_on(const struct hv_agx_scanout_broker *broker)
++{
++    return (broker->capabilities & HV_AGX_SCANOUT_CAP_DISPLAY_MODES) != 0;
++}
++
++static uint32_t irq_mask(const struct hv_agx_scanout_broker *broker)
++{
++    return HV_AGX_SCANOUT_IRQ_MASK | (modes_on(broker) ? HV_AGX_SCANOUT_IRQ_MODE_CHANGED : 0u);
++}
++
++static void set_panel(struct hv_agx_scanout_broker *broker, uint32_t width, uint32_t height,
++                      uint32_t fps)
++{
++    broker->panel_width = width;
++    broker->panel_height = height;
++    broker->panel_fps = fps;
++    broker->panel_stride = width * 4u;
++    broker->panel_surface_size = (uint64_t)width * 4u * height;
++}
++
+ #define SCANOUT_V1_CAPS                                                         \
+     (HV_AGX_SCANOUT_CAP_FIXED_J313 | HV_AGX_SCANOUT_CAP_BGRA8888 |             \
+      HV_AGX_SCANOUT_CAP_REGISTERED_POOL | HV_AGX_SCANOUT_CAP_APPLIED_RECEIPT | \
+@@ -50,10 +75,10 @@
+ 
+ static bool native_geometry(const struct hv_agx_scanout_broker *broker)
+ {
+-    return broker->staging_surface_size == HV_AGX_SCANOUT_J313_SURFACE_SIZE &&
+-           broker->staging_width == HV_AGX_SCANOUT_J313_WIDTH &&
+-           broker->staging_height == HV_AGX_SCANOUT_J313_HEIGHT &&
+-           broker->staging_stride == HV_AGX_SCANOUT_J313_STRIDE;
++    return broker->staging_surface_size == broker->panel_surface_size &&
++           broker->staging_width == broker->panel_width &&
++           broker->staging_height == broker->panel_height &&
++           broker->staging_stride == broker->panel_stride;
+ }
+ 
+ /* NWOAS S253: a source smaller than the panel, scaled into the destination
+@@ -74,7 +99,7 @@
+     uint64_t bytes;
+ 
+     if (!(broker->capabilities & HV_AGX_SCANOUT_CAP_SCALED_SOURCE) || !width || !height ||
+-        width > HV_AGX_SCANOUT_J313_WIDTH || height > HV_AGX_SCANOUT_J313_HEIGHT ||
++        width > broker->panel_width || height > broker->panel_height ||
+         (width & 15u) || (height & 1u) || broker->staging_stride != width * 4u)
+         return false;
+     bytes = (uint64_t)broker->staging_stride * height;
+@@ -82,15 +107,15 @@
+         broker->staging_surface_size !=
+             ((bytes + HV_AGX_SCANOUT_ALIGNMENT - 1) & ~(HV_AGX_SCANOUT_ALIGNMENT - 1)))
+         return false;
+-    if (!dest_width || !dest_height || x > HV_AGX_SCANOUT_J313_WIDTH - dest_width ||
+-        dest_width > HV_AGX_SCANOUT_J313_WIDTH || dest_height > HV_AGX_SCANOUT_J313_HEIGHT ||
+-        y > HV_AGX_SCANOUT_J313_HEIGHT - dest_height || dest_width < width ||
++    if (!dest_width || !dest_height || x > broker->panel_width - dest_width ||
++        dest_width > broker->panel_width || dest_height > broker->panel_height ||
++        y > broker->panel_height - dest_height || dest_width < width ||
+         dest_height < height)
+         return false;
+     /* The native source only ever covers the whole panel. */
+-    if (width == HV_AGX_SCANOUT_J313_WIDTH && height == HV_AGX_SCANOUT_J313_HEIGHT)
++    if (width == broker->panel_width && height == broker->panel_height)
+         return broker->staging_dest_origin == 0 &&
+-               broker->staging_dest_size == SCANOUT_DEST_FULL_PANEL;
++               broker->staging_dest_size == full_panel(broker);
+     return true;
+ }
+ 
+@@ -104,7 +129,7 @@
+         (offset & (HV_AGX_SCANOUT_ALIGNMENT - 1)) != 0 ||
+         (native && (broker->capabilities & HV_AGX_SCANOUT_CAP_SCALED_SOURCE) &&
+          (broker->staging_dest_origin != 0 ||
+-          broker->staging_dest_size != SCANOUT_DEST_FULL_PANEL)) ||
++          broker->staging_dest_size != full_panel(broker))) ||
+         (!native && !scaled_geometry(broker)) ||
+         (broker->staging_format != HV_AGX_SCANOUT_FORMAT_BGRA8888 &&
+          (broker->staging_format != HV_AGX_SCANOUT_FORMAT_RGBA8888 ||
+@@ -177,6 +202,27 @@
+             reject(broker, HV_AGX_SCANOUT_RESULT_BUSY);
+             return true;
+         }
++    } else if (command == HV_AGX_SCANOUT_CMD_SET_MODE && modes_on(broker)) {
++        /* NWOAS g284A: SET_POWER's admission (ACTIVE only with LATCHED == APPLIED), the
++         * display on, and a SETTABLE entry of the table (exact width, height, refresh). */
++        uint32_t w = broker->staging_request_size & 0xffffu;
++        uint32_t h = broker->staging_request_size >> 16;
++        int idx = nwoas_dmode_find(&broker->modes, w, h, broker->staging_request_refresh);
++        if (idx < 0 || !(broker->modes.modes[idx].flags & NWOAS_DMODE_F_SETTABLE)) {
++            broker->mode_result = idx < 0 ? HV_AGX_SCANOUT_MODE_NOT_IN_TABLE
++                                          : HV_AGX_SCANOUT_MODE_NOT_SETTABLE;
++            reject_terminal(broker, HV_AGX_SCANOUT_RESULT_MODE_UNAVAILABLE, sequence);
++            return true;
++        }
++        /* READY/ACTIVE only: a mode lives as long as the pool registration (RELEASE
++         * resets it), so it is never set without one. */
++        if ((broker->state != HV_AGX_SCANOUT_READY && broker->state != HV_AGX_SCANOUT_ACTIVE) ||
++            (broker->state == HV_AGX_SCANOUT_ACTIVE &&
++             broker->latched_sequence != broker->applied_sequence) ||
++            broker->power_state != 1u) {
++            reject(broker, HV_AGX_SCANOUT_RESULT_BUSY);
++            return true;
++        }
+     } else {
+         reject_terminal(broker, HV_AGX_SCANOUT_RESULT_INVALID_COMMAND, sequence);
+         return true;
+@@ -196,14 +242,19 @@
+     broker->pending.Power = broker->staging_power;
+     broker->pending.DestX = 0;
+     broker->pending.DestY = 0;
+-    broker->pending.DestWidth = HV_AGX_SCANOUT_J313_WIDTH;
+-    broker->pending.DestHeight = HV_AGX_SCANOUT_J313_HEIGHT;
++    broker->pending.DestWidth = broker->panel_width;
++    broker->pending.DestHeight = broker->panel_height;
+     if (broker->capabilities & HV_AGX_SCANOUT_CAP_SCALED_SOURCE) {
+         broker->pending.DestX = broker->staging_dest_origin & 0xffffu;
+         broker->pending.DestY = broker->staging_dest_origin >> 16;
+         broker->pending.DestWidth = broker->staging_dest_size & 0xffffu;
+         broker->pending.DestHeight = broker->staging_dest_size >> 16;
+     }
++    if (command == HV_AGX_SCANOUT_CMD_SET_MODE) {
++        broker->pending.Width = broker->staging_request_size & 0xffffu;
++        broker->pending.Height = broker->staging_request_size >> 16;
++        broker->pending.Refresh = broker->staging_request_refresh;
++    }
+     broker->state_before_pending = broker->state;
+     broker->state = command == HV_AGX_SCANOUT_CMD_RELEASE ? HV_AGX_SCANOUT_QUIESCING
+                                                           : HV_AGX_SCANOUT_PENDING;
+@@ -226,8 +277,9 @@
+     broker->result = HV_AGX_SCANOUT_RESULT_OK;
+     broker->pool_size = HV_AGX_SCANOUT_J313_POOL_SIZE;
+     broker->power_state = 1u;
++    set_panel(broker, HV_AGX_SCANOUT_J313_WIDTH, HV_AGX_SCANOUT_J313_HEIGHT, 60u << 16);
+     broker->staging_dest_origin = 0;
+-    broker->staging_dest_size = SCANOUT_DEST_FULL_PANEL;
++    broker->staging_dest_size = full_panel(broker);
+ }
+ 
+ bool hv_agx_scanout_broker_set_pool_size(struct hv_agx_scanout_broker *broker,
+@@ -252,6 +304,80 @@
+         broker->capabilities |= HV_AGX_SCANOUT_V2_LATCH_CAPABILITIES;
+ }
+ 
++/* NWOAS g284A: CAP_DISPLAY_MODES registers (refused without the bit). */
++static bool read_mode_u32(const struct hv_agx_scanout_broker *broker, uint64_t offset,
++                          uint64_t *value)
++{
++    const struct nwoas_dmode *m = broker->mode_index < broker->modes.count
++                                      ? &broker->modes.modes[broker->mode_index]
++                                      : NULL;
++
++    if (!modes_on(broker))
++        return false;
++    switch (offset) {
++    case HV_AGX_SCANOUT_REG_EXT_VERSION:
++        *value = HV_AGX_SCANOUT_EXT_VERSION;
++        break;
++    case HV_AGX_SCANOUT_REG_MODE_COUNT:
++        *value = broker->modes.count;
++        break;
++    case HV_AGX_SCANOUT_REG_MODE_INDEX:
++        *value = broker->mode_index;
++        break;
++    case HV_AGX_SCANOUT_REG_MODE_SIZE:
++        *value = m ? (m->width | (m->height << 16)) : 0;
++        break;
++    case HV_AGX_SCANOUT_REG_MODE_REFRESH:
++        *value = m ? m->fps : 0;
++        break;
++    case HV_AGX_SCANOUT_REG_MODE_FLAGS:
++        *value = m ? m->flags : 0;
++        break;
++    case HV_AGX_SCANOUT_REG_MODE_TOTAL:
++        *value = m ? (m->htotal | (m->vtotal << 16)) : 0;
++        break;
++    case HV_AGX_SCANOUT_REG_MODE_PIXEL_KHZ:
++        *value = m ? m->pclk_khz : 0;
++        break;
++    case HV_AGX_SCANOUT_REG_CURRENT_SIZE:
++        *value = full_panel(broker);
++        break;
++    case HV_AGX_SCANOUT_REG_CURRENT_REFRESH:
++        *value = broker->panel_fps;
++        break;
++    case HV_AGX_SCANOUT_REG_REQUEST_SIZE:
++        *value = broker->staging_request_size;
++        break;
++    case HV_AGX_SCANOUT_REG_REQUEST_REFRESH:
++        *value = broker->staging_request_refresh;
++        break;
++    case HV_AGX_SCANOUT_REG_MODE_GENERATION:
++        *value = broker->mode_generation;
++        break;
++    case HV_AGX_SCANOUT_REG_MODE_RESULT:
++        *value = broker->mode_result;
++        break;
++    case HV_AGX_SCANOUT_REG_EDID_SIZE:
++        *value = broker->edid_size;
++        break;
++    case HV_AGX_SCANOUT_REG_EDID_OFFSET:
++        *value = broker->edid_offset;
++        break;
++    case HV_AGX_SCANOUT_REG_PHYSICAL_SIZE:
++        *value = broker->size_cm_w * 10u | ((broker->size_cm_h * 10u) << 16);
++        break;
++    case HV_AGX_SCANOUT_REG_DISPLAY_FLAGS:
++        *value = (broker->modes_valid ? HV_AGX_SCANOUT_DISPLAY_F_TABLE_VALID : 0u) |
++                 HV_AGX_SCANOUT_DISPLAY_F_EDID_SYNTHETIC |
++                 (broker->size_cm_w && broker->size_cm_h ? HV_AGX_SCANOUT_DISPLAY_F_SIZE_GIVEN
++                                                         : 0u);
++        break;
++    default:
++        return false;
++    }
++    return true;
++}
++
+ static bool read_u32(const struct hv_agx_scanout_broker *broker, uint64_t offset,
+                      uint64_t *value)
+ {
+@@ -308,7 +434,7 @@
+         *value = broker->staging_dest_size;
+         break;
+     default:
+-        return false;
++        return read_mode_u32(broker, offset, value);
+     }
+     return true;
+ }
+@@ -353,6 +479,15 @@
+     case HV_AGX_SCANOUT_REG_REQUEST_SEQUENCE:
+         *value = broker->staging_sequence;
+         break;
++    case HV_AGX_SCANOUT_REG_EDID_DATA:
++        /* NWOAS g284A */
++        if (!modes_on(broker))
++            return false;
++        *value = 0;
++        if (broker->edid_offset + 8u <= broker->edid_size)
++            for (unsigned i = 0; i < 8; i++)
++                *value |= (uint64_t)broker->edid[broker->edid_offset + i] << (8 * i);
++        break;
+     default:
+         return false;
+     }
+@@ -362,7 +497,7 @@
+ bool hv_agx_scanout_broker_mmio(struct hv_agx_scanout_broker *broker, uint64_t offset,
+                                 uint64_t *value, bool write, unsigned width)
+ {
+-    if (!broker || !value || offset >= HV_AGX_SCANOUT_MMIO_SIZE)
++    if (!broker || !value || offset >= hv_agx_scanout_broker_window(broker))
+         return false;
+     if (width == 2) {
+         if (offset & 3)
+@@ -371,12 +506,12 @@
+             return read_u32(broker, offset, value);
+         switch (offset) {
+         case HV_AGX_SCANOUT_REG_IRQ_STATUS:
+-            broker->irq_status &= ~((uint32_t)*value & HV_AGX_SCANOUT_IRQ_MASK);
++            broker->irq_status &= ~((uint32_t)*value & irq_mask(broker));
+             if ((broker->irq_status & broker->irq_enable) == 0)
+                 broker->irq_edge_taken = false;
+             return true;
+         case HV_AGX_SCANOUT_REG_IRQ_ENABLE:
+-            broker->irq_enable = (uint32_t)*value & HV_AGX_SCANOUT_IRQ_MASK;
++            broker->irq_enable = (uint32_t)*value & irq_mask(broker);
+             if ((broker->irq_status & broker->irq_enable) == 0)
+                 broker->irq_edge_taken = false;
+             return true;
+@@ -409,6 +544,27 @@
+             return true;
+         case HV_AGX_SCANOUT_REG_COMMAND:
+             return submit(broker, (uint32_t)*value);
++        /* NWOAS g284A (CAP_DISPLAY_MODES only) */
++        case HV_AGX_SCANOUT_REG_MODE_INDEX:
++            if (!modes_on(broker))
++                return false;
++            broker->mode_index = (uint32_t)*value;
++            return true;
++        case HV_AGX_SCANOUT_REG_REQUEST_SIZE:
++            if (!modes_on(broker))
++                return false;
++            broker->staging_request_size = (uint32_t)*value;
++            return true;
++        case HV_AGX_SCANOUT_REG_REQUEST_REFRESH:
++            if (!modes_on(broker))
++                return false;
++            broker->staging_request_refresh = (uint32_t)*value;
++            return true;
++        case HV_AGX_SCANOUT_REG_EDID_OFFSET:
++            if (!modes_on(broker) || (*value & 7u) || *value >= NWOAS_DMODE_EDID_BYTES)
++                return false;
++            broker->edid_offset = (uint32_t)*value;
++            return true;
+         default:
+             return false;
+         }
+@@ -610,6 +766,101 @@
+     } else {
+         broker->state = broker->state_before_pending;
+         broker->irq_status |= HV_AGX_SCANOUT_IRQ_ERROR;
++    }
++    broker->result = result;
++    broker->receipt_sequence = sequence;
++    broker->pending_taken = false;
++    return true;
++}
++
++/* ---- NWOAS g284A: CAP_DISPLAY_MODES ---- */
++
++void hv_agx_scanout_broker_enable_modes(struct hv_agx_scanout_broker *broker, uint32_t size_cm_w,
++                                        uint32_t size_cm_h)
++{
++    if (!broker)
++        return;
++    broker->capabilities |= HV_AGX_SCANOUT_CAP_DISPLAY_MODES;
++    broker->size_cm_w = size_cm_w <= 255u && size_cm_h <= 255u ? size_cm_w : 0u;
++    broker->size_cm_h = size_cm_w <= 255u && size_cm_h <= 255u ? size_cm_h : 0u;
++}
++
++uint64_t hv_agx_scanout_broker_window(const struct hv_agx_scanout_broker *broker)
++{
++    return broker && modes_on(broker) ? HV_AGX_SCANOUT_MMIO_SIZE_MODES : HV_AGX_SCANOUT_MMIO_SIZE;
++}
++
++static void modes_refresh(struct hv_agx_scanout_broker *broker)
++{
++    nwoas_dmode_mark_current(&broker->modes, broker->panel_width, broker->panel_height,
++                             broker->panel_fps);
++    broker->modes_valid = broker->modes.count != 0;
++    broker->edid_size =
++        nwoas_dmode_edid_build(&broker->modes, broker->size_cm_w, broker->size_cm_h, broker->edid);
++    if (++broker->mode_generation == 0)
++        broker->mode_generation = 1;
++}
++
++bool hv_agx_scanout_broker_sync_modes(struct hv_agx_scanout_broker *broker,
++                                      const struct nwoas_dmode_table *table, uint32_t table_gen,
++                                      uint32_t width, uint32_t height, uint32_t fps)
++{
++    bool panel_changed, table_changed;
++
++    if (!broker || !table || !modes_on(broker) || !width || !height)
++        return false;
++    /* A pending CMD_SET_MODE reports its own outcome at completion. */
++    if (broker->state == HV_AGX_SCANOUT_PENDING &&
++        broker->pending.Command == HV_AGX_SCANOUT_CMD_SET_MODE)
++        return false;
++    panel_changed = width != broker->panel_width || height != broker->panel_height ||
++                    fps != broker->panel_fps;
++    table_changed = table_gen != broker->synced_table_gen;
++    if (!panel_changed && !table_changed)
++        return false; /* every tick: two compares, no copy */
++    if (table_changed) {
++        broker->modes = *table;
++        broker->synced_table_gen = table_gen;
++    }
++    if (panel_changed)
++        set_panel(broker, width, height, fps);
++    modes_refresh(broker);
++    if (broker->irq_enable & HV_AGX_SCANOUT_IRQ_MODE_CHANGED)
++        broker->irq_status |= HV_AGX_SCANOUT_IRQ_MODE_CHANGED;
++    return true;
++}
++
++bool hv_agx_scanout_broker_complete_mode(struct hv_agx_scanout_broker *broker, uint64_t sequence,
++                                         enum hv_agx_scanout_result result, uint32_t detail,
++                                         uint32_t width, uint32_t height, uint32_t fps)
++{
++    uint32_t w, h, f;
++
++    if (!completion_matches(broker, sequence, HV_AGX_SCANOUT_CMD_SET_MODE))
++        return false;
++    broker->state = broker->state_before_pending;
++    if (result == HV_AGX_SCANOUT_RESULT_OK) {
++        w = broker->pending.Width;
++        h = broker->pending.Height;
++        f = broker->pending.Refresh;
++        broker->applied_sequence = sequence;
++        /* as CMD_SET_POWER: nothing waits to latch (admission required it) */
++        if (broker->state == HV_AGX_SCANOUT_ACTIVE)
++            broker->latched_sequence = sequence;
++    } else {
++        w = width;
++        h = height;
++        f = fps;
++        /* A refused mode that was restored is only a failed receipt; the 2787 KMD marks
++         * scanout permanently failed on IRQ_ERROR (hv-latch-g262U/README.md).  Only a
++         * failed restore (display state unknown) raises it. */
++        if (detail == HV_AGX_SCANOUT_MODE_RESTORE_FAILED)
++            broker->irq_status |= HV_AGX_SCANOUT_IRQ_ERROR;
++    }
++    broker->mode_result = detail;
++    if (w && h && (w != broker->panel_width || h != broker->panel_height || f != broker->panel_fps)) {
++        set_panel(broker, w, h, f);
++        modes_refresh(broker);
+     }
+     broker->result = result;
+     broker->receipt_sequence = sequence;
+diff -ruN --exclude=build a/src/hv_agx_scanout_broker.h b/src/hv_agx_scanout_broker.h
+--- a/src/hv_agx_scanout_broker.h	2026-11-16 19:33:55
++++ b/src/hv_agx_scanout_broker.h	2026-11-27 10:39:19
+@@ -6,11 +6,16 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
++#include "nwoas_display_modes.h"
++
+ #define HV_AGX_SCANOUT_MMIO_OFFSET UINT64_C(0x400)
+ /* NWOAS S253: the window ends after REG_DEST_SIZE (KMD apple_agx_scanout.h
+  * APPLE_AGX_SCANOUT_MMIO_SIZE 0xa8). Without CAP_SCALED_SOURCE +0xa0/+0xa4
+  * are refused exactly like any offset past the old 0xa0 window. */
+ #define HV_AGX_SCANOUT_MMIO_SIZE UINT64_C(0xa8)
++/* NWOAS g284A: with CAP_DISPLAY_MODES the window ends after REG_DISPLAY_FLAGS.  Without
++ * that bit +0xa8.. are refused exactly like any offset past the 0xa8 window. */
++#define HV_AGX_SCANOUT_MMIO_SIZE_MODES UINT64_C(0xf8)
+ #define HV_AGX_SCANOUT_MAGIC UINT32_C(0x53584741) /* "AGXS" */
+ #define HV_AGX_SCANOUT_ABI_VERSION_V1 1u
+ #define HV_AGX_SCANOUT_ABI_VERSION_V2 2u
+@@ -38,6 +43,13 @@
+  * REG_DEST_ORIGIN/REG_DEST_SIZE. The output timing stays the native mode. */
+ #define HV_AGX_SCANOUT_CAP_SCALED_SOURCE (1u << 8)
+ 
++/* NWOAS g284A (S284, "ABI v3" = ABI v2 + this bit; REG_ABI_VERSION stays 2 because the
++ * 2787 KMD refuses any other version): the monitor's mode table, CMD_SET_MODE (the panel
++ * timing changes at run time) and a synthesized EDID.  Advertised only when the launcher
++ * sets NWOAS_AGX_CFG_FLAG_DISPLAY_MODES; without it nothing below is reachable. */
++#define HV_AGX_SCANOUT_CAP_DISPLAY_MODES (1u << 10)
++#define HV_AGX_SCANOUT_EXT_VERSION 3u
++
+ #if defined(NWOAS_AGX_SCANOUT_J274) && NWOAS_AGX_SCANOUT_J274
+ /* NWOAS-J274 S251: same values as the KMD's P15 (driver-p15
+  * shared/include/apple_agx_scanout.h, APPLE_AGX_BOARD_J274): the Mac mini HDMI
+@@ -64,6 +76,10 @@
+ #define HV_AGX_SCANOUT_IRQ_ERROR (1u << 1)
+ #define HV_AGX_SCANOUT_IRQ_MASK \
+     (HV_AGX_SCANOUT_IRQ_LATCHED | HV_AGX_SCANOUT_IRQ_ERROR)
++/* NWOAS g284A (CAP_DISPLAY_MODES only): the mode table or the current panel mode changed
++ * without a CMD_SET_MODE of the guest (monitor reconnected with another list, fallback to
++ * 1920x1080).  Enable/status bit accepted only with the capability. */
++#define HV_AGX_SCANOUT_IRQ_MODE_CHANGED (1u << 2)
+ 
+ enum hv_agx_scanout_register {
+     HV_AGX_SCANOUT_REG_MAGIC = 0x00,
+@@ -99,13 +115,70 @@
+      * native panel, so a guest that never writes them presents as before. */
+     HV_AGX_SCANOUT_REG_DEST_ORIGIN = 0xa0,
+     HV_AGX_SCANOUT_REG_DEST_SIZE = 0xa4,
++    /* NWOAS g284A (CAP_DISPLAY_MODES only), all u32 except EDID_DATA (u64):
++     *   EXT_VERSION     R   3
++     *   MODE_COUNT      R   entries in the mode table (0 until DCP was taken over)
++     *   MODE_INDEX      RW  entry the MODE_* registers below show (>= COUNT: they read 0)
++     *   MODE_SIZE       R   Width | Height << 16
++     *   MODE_REFRESH    R   refresh as DCP reports it, 16.16 Hz
++     *   MODE_FLAGS      R   nwoas_display_modes.h NWOAS_DMODE_F_* (VIC in bits 8..15)
++     *   MODE_TOTAL      R   HTotal | VTotal << 16 of the standard timing assumed
++     *   MODE_PIXEL_KHZ  R   pixel clock of that timing, kHz
++     *   CURRENT_SIZE    R   panel mode now (Width | Height << 16)
++     *   CURRENT_REFRESH R   its refresh, 16.16 Hz
++     *   REQUEST_SIZE    RW  CMD_SET_MODE argument, Width | Height << 16
++     *   REQUEST_REFRESH RW  CMD_SET_MODE argument, exactly a MODE_REFRESH value
++     *   MODE_GENERATION R   +1 on every change of the table or of the current mode
++     *   MODE_RESULT     R   enum hv_agx_scanout_mode_detail of the last CMD_SET_MODE
++     *   EDID_SIZE       R   0 (no table yet) or 256
++     *   EDID_OFFSET     RW  byte offset of EDID_DATA, multiple of 8, < 256
++     *   EDID_DATA       R   8 EDID bytes at EDID_OFFSET, byte 0 in bits 0..7
++     *   PHYSICAL_SIZE   R   WidthMm | HeightMm << 16 given by the launcher (0 = unknown)
++     *   DISPLAY_FLAGS   R   HV_AGX_SCANOUT_DISPLAY_F_* */
++    HV_AGX_SCANOUT_REG_EXT_VERSION = 0xa8,
++    HV_AGX_SCANOUT_REG_MODE_COUNT = 0xac,
++    HV_AGX_SCANOUT_REG_MODE_INDEX = 0xb0,
++    HV_AGX_SCANOUT_REG_MODE_SIZE = 0xb4,
++    HV_AGX_SCANOUT_REG_MODE_REFRESH = 0xb8,
++    HV_AGX_SCANOUT_REG_MODE_FLAGS = 0xbc,
++    HV_AGX_SCANOUT_REG_MODE_TOTAL = 0xc0,
++    HV_AGX_SCANOUT_REG_MODE_PIXEL_KHZ = 0xc4,
++    HV_AGX_SCANOUT_REG_CURRENT_SIZE = 0xc8,
++    HV_AGX_SCANOUT_REG_CURRENT_REFRESH = 0xcc,
++    HV_AGX_SCANOUT_REG_REQUEST_SIZE = 0xd0,
++    HV_AGX_SCANOUT_REG_REQUEST_REFRESH = 0xd4,
++    HV_AGX_SCANOUT_REG_MODE_GENERATION = 0xd8,
++    HV_AGX_SCANOUT_REG_MODE_RESULT = 0xdc,
++    HV_AGX_SCANOUT_REG_EDID_SIZE = 0xe0,
++    HV_AGX_SCANOUT_REG_EDID_OFFSET = 0xe4,
++    HV_AGX_SCANOUT_REG_EDID_DATA = 0xe8,
++    HV_AGX_SCANOUT_REG_PHYSICAL_SIZE = 0xf0,
++    HV_AGX_SCANOUT_REG_DISPLAY_FLAGS = 0xf4,
+ };
++
++/* DISPLAY_FLAGS */
++#define HV_AGX_SCANOUT_DISPLAY_F_TABLE_VALID    (1u << 0) /* MODE_COUNT entries are DCP's */
++#define HV_AGX_SCANOUT_DISPLAY_F_EDID_SYNTHETIC (1u << 1) /* always: no EDID on the iBoot path */
++#define HV_AGX_SCANOUT_DISPLAY_F_SIZE_GIVEN     (1u << 2) /* PHYSICAL_SIZE from the launcher */
++
++/* MODE_RESULT */
++enum hv_agx_scanout_mode_detail {
++    HV_AGX_SCANOUT_MODE_NONE = 0,        /* no CMD_SET_MODE yet */
++    HV_AGX_SCANOUT_MODE_SET = 1,         /* the requested mode is the panel mode */
++    HV_AGX_SCANOUT_MODE_UNCHANGED = 2,   /* it already was (no DCP command) */
++    HV_AGX_SCANOUT_MODE_NOT_IN_TABLE = 3,
++    HV_AGX_SCANOUT_MODE_NOT_SETTABLE = 4,
++    HV_AGX_SCANOUT_MODE_RESTORED = 5,    /* DCP refused it; the previous mode is back */
++    HV_AGX_SCANOUT_MODE_RESTORE_FAILED = 6, /* and the previous one failed too: display
++                                               dark until the reconnect watch succeeds */
++};
+ enum hv_agx_scanout_command {
+     HV_AGX_SCANOUT_CMD_QUERY = 0,
+     HV_AGX_SCANOUT_CMD_REGISTER_POOL = 1,
+     HV_AGX_SCANOUT_CMD_PRESENT = 2,
+     HV_AGX_SCANOUT_CMD_RELEASE = 3,
+     HV_AGX_SCANOUT_CMD_SET_POWER = 4, /* NWOAS S251, CAP_DISPLAY_POWER only */
++    HV_AGX_SCANOUT_CMD_SET_MODE = 5,  /* NWOAS g284A, CAP_DISPLAY_MODES only */
+ };
+ 
+ enum hv_agx_scanout_state {
+@@ -130,6 +203,9 @@
+     HV_AGX_SCANOUT_RESULT_MAP_FAILED,
+     HV_AGX_SCANOUT_RESULT_PRESENT_FAILED,
+     HV_AGX_SCANOUT_RESULT_NOT_QUIESCED,
++    /* NWOAS g284A (CMD_SET_MODE only; older commands never produce them) */
++    HV_AGX_SCANOUT_RESULT_MODE_UNAVAILABLE, /* 12: not a SETTABLE entry of the table */
++    HV_AGX_SCANOUT_RESULT_MODE_FAILED,      /* 13: DCP did not take it; see MODE_RESULT */
+ };
+ 
+ struct hv_agx_scanout_request {
+@@ -147,6 +223,8 @@
+     /* NWOAS S253: PRESENT panel rectangle (full native panel unless
+      * CAP_SCALED_SOURCE admitted another one). */
+     uint32_t DestX, DestY, DestWidth, DestHeight;
++    /* NWOAS g284A: CMD_SET_MODE refresh (16.16 Hz); Width/Height carry its size. */
++    uint32_t Refresh;
+ };
+ 
+ struct hv_agx_scanout_broker {
+@@ -189,6 +267,19 @@
+     /* NWOAS S253 (CAP_SCALED_SOURCE): raw REG_DEST_ORIGIN / REG_DEST_SIZE */
+     uint32_t staging_dest_origin;
+     uint32_t staging_dest_size;
++    /* NWOAS g284A: the panel mode every geometry check uses.  Initialised to the J313
++     * (J274: 1920x1080) constants, so without CAP_DISPLAY_MODES nothing changes. */
++    uint32_t panel_width, panel_height, panel_stride, panel_fps;
++    uint64_t panel_surface_size;
++    /* NWOAS g284A (CAP_DISPLAY_MODES) */
++    struct nwoas_dmode_table modes;
++    bool modes_valid;
++    uint32_t mode_index, mode_generation, mode_result;
++    uint32_t staging_request_size, staging_request_refresh;
++    uint32_t size_cm_w, size_cm_h;
++    uint32_t synced_table_gen; /* display backend table generation last copied */
++    uint32_t edid_size, edid_offset;
++    uint8_t edid[NWOAS_DMODE_EDID_BYTES];
+ };
+ 
+ void hv_agx_scanout_broker_init(struct hv_agx_scanout_broker *broker);
+@@ -224,6 +315,24 @@
+ bool hv_agx_scanout_broker_complete_power(struct hv_agx_scanout_broker *broker,
+                                           uint64_t sequence,
+                                           enum hv_agx_scanout_result result);
++/* NWOAS g284A: turn CAP_DISPLAY_MODES on (scanout_select, after init_v2) with the
++ * launcher's physical size in cm (0, 0 = unknown). */
++void hv_agx_scanout_broker_enable_modes(struct hv_agx_scanout_broker *broker, uint32_t size_cm_w,
++                                        uint32_t size_cm_h);
++/* Window bytes the MMIO router gives this broker (0xa8, or 0xf8 with CAP_DISPLAY_MODES). */
++uint64_t hv_agx_scanout_broker_window(const struct hv_agx_scanout_broker *broker);
++/* Mode table (generation table_gen of the display backend; the table is copied only when
++ * that changes) and the panel mode the backend has now.  A change bumps MODE_GENERATION,
++ * rebuilds the EDID and raises IRQ_MODE_CHANGED if the guest enabled it.  Nothing happens
++ * while a CMD_SET_MODE is pending (its completion reports it).  True when anything changed. */
++bool hv_agx_scanout_broker_sync_modes(struct hv_agx_scanout_broker *broker,
++                                      const struct nwoas_dmode_table *table, uint32_t table_gen,
++                                      uint32_t width, uint32_t height, uint32_t fps);
++/* Completion of CMD_SET_MODE (same admission/latch rules as CMD_SET_POWER).  On OK the
++ * panel is the requested mode; otherwise it is width/height/fps (what the backend shows). */
++bool hv_agx_scanout_broker_complete_mode(struct hv_agx_scanout_broker *broker, uint64_t sequence,
++                                         enum hv_agx_scanout_result result, uint32_t detail,
++                                         uint32_t width, uint32_t height, uint32_t fps);
+ bool hv_agx_scanout_broker_complete_release(struct hv_agx_scanout_broker *broker,
+                                             uint64_t sequence,
+                                             enum hv_agx_scanout_result result,
+diff -ruN --exclude=build a/src/hv_agx_scanout_service.c b/src/hv_agx_scanout_service.c
+--- a/src/hv_agx_scanout_service.c	2026-11-16 17:52:39
++++ b/src/hv_agx_scanout_service.c	2026-11-27 10:25:15
+@@ -61,6 +61,17 @@
+     service->state = HV_AGX_SCANOUT_SERVICE_IDLE;
+ }
+ 
++/* NWOAS g284A: the panel did not change (or came back to width x height). */
++static void fail_mode(struct hv_agx_scanout_service *service,
++                      struct hv_agx_scanout_broker *broker, uint32_t detail, uint32_t width,
++                      uint32_t height, uint32_t refresh)
++{
++    hv_agx_scanout_broker_complete_mode(broker, service->request.Sequence,
++                                        HV_AGX_SCANOUT_RESULT_MODE_FAILED, detail, width,
++                                        height, refresh);
++    service->state = HV_AGX_SCANOUT_SERVICE_IDLE;
++}
++
+ void hv_agx_scanout_service_init(struct hv_agx_scanout_service *service,
+                                  const struct hv_agx_scanout_platform_ops *ops,
+                                  void *opaque)
+@@ -96,6 +107,7 @@
+         service->state = HV_AGX_SCANOUT_SERVICE_QUIESCE_BEGIN;
+         break;
+     case HV_AGX_SCANOUT_CMD_SET_POWER:
++    case HV_AGX_SCANOUT_CMD_SET_MODE: /* NWOAS g284A */
+         service->state = HV_AGX_SCANOUT_SERVICE_OWNER_POLL;
+         break;
+     default:
+@@ -111,9 +123,17 @@
+         service->ops && service->ops->owner_poll ? service->ops->owner_poll(service->opaque)
+                                                  : HV_AGX_SCANOUT_ASYNC_FAILED;
+     bool power = service->request.Command == HV_AGX_SCANOUT_CMD_SET_POWER;
++    bool mode = service->request.Command == HV_AGX_SCANOUT_CMD_SET_MODE;
+ 
+     if (result == HV_AGX_SCANOUT_ASYNC_PENDING)
+         return HV_AGX_SCANOUT_SERVICE_WAITING;
++    if (mode) { /* NWOAS g284A */
++        if (result != HV_AGX_SCANOUT_ASYNC_APPLIED)
++            fail_mode(service, broker, HV_AGX_SCANOUT_MODE_RESTORED, 0, 0, 0);
++        else
++            service->state = HV_AGX_SCANOUT_SERVICE_MODE_BEGIN;
++        return HV_AGX_SCANOUT_SERVICE_PROGRESSED;
++    }
+     if (result != HV_AGX_SCANOUT_ASYNC_APPLIED) {
+         if (power) {
+             fail_power(service, broker);
+@@ -461,6 +481,33 @@
+                                              HV_AGX_SCANOUT_RESULT_OK);
+         service->state = HV_AGX_SCANOUT_SERVICE_IDLE;
+         break;
++    case HV_AGX_SCANOUT_SERVICE_MODE_BEGIN: { /* NWOAS g284A */
++        uint32_t detail = HV_AGX_SCANOUT_MODE_RESTORED;
++        if (!service->ops || !service->ops->mode_begin || !service->ops->mode_poll ||
++            !service->ops->mode_begin(service->opaque, service->request.Width,
++                                      service->request.Height, service->request.Refresh,
++                                      &service->async_cookie, &detail)) {
++            fail_mode(service, broker, detail, 0, 0, 0);
++            break;
++        }
++        service->state = HV_AGX_SCANOUT_SERVICE_MODE_POLL;
++        break;
++    }
++    case HV_AGX_SCANOUT_SERVICE_MODE_POLL: {
++        uint32_t detail = HV_AGX_SCANOUT_MODE_RESTORED, w = 0, h = 0, f = 0;
++        async_result = service->ops->mode_poll(service->opaque, service->async_cookie, &detail,
++                                               &w, &h, &f);
++        if (async_result == HV_AGX_SCANOUT_ASYNC_PENDING)
++            return HV_AGX_SCANOUT_SERVICE_WAITING;
++        if (async_result != HV_AGX_SCANOUT_ASYNC_APPLIED) {
++            fail_mode(service, broker, detail, w, h, f);
++            break;
++        }
++        hv_agx_scanout_broker_complete_mode(broker, service->request.Sequence,
++                                            HV_AGX_SCANOUT_RESULT_OK, detail, w, h, f);
++        service->state = HV_AGX_SCANOUT_SERVICE_IDLE;
++        break;
++    }
+     }
+     return HV_AGX_SCANOUT_SERVICE_PROGRESSED;
+ }
+diff -ruN --exclude=build a/src/hv_agx_scanout_service.h b/src/hv_agx_scanout_service.h
+--- a/src/hv_agx_scanout_service.h	2026-11-16 17:51:37
++++ b/src/hv_agx_scanout_service.h	2026-11-27 10:25:15
+@@ -11,6 +11,7 @@
+  *   - SET_POWER (CAP_DISPLAY_POWER) runs power_begin/power_poll;
+  *   - present_begin also receives the surface PA (the J274 platform cleans the
+  *     CPU caches over the surface before the swap).
++ *   - NWOAS g284A: SET_MODE (CAP_DISPLAY_MODES) runs mode_begin/mode_poll.
+  */
+ 
+ #ifndef HV_AGX_SCANOUT_SERVICE_H
+@@ -78,6 +79,14 @@
+     /* NWOAS: display power (CMD_SET_POWER). */
+     bool (*power_begin)(void *opaque, bool on, uint64_t *cookie);
+     enum hv_agx_scanout_async_result (*power_poll)(void *opaque, uint64_t cookie);
++    /* NWOAS g284A: panel mode (CMD_SET_MODE).  begin false = refused at once (*detail
++     * set).  poll's FAILED/APPLIED also report the detail (enum
++     * hv_agx_scanout_mode_detail) and the mode the panel shows afterwards. */
++    bool (*mode_begin)(void *opaque, uint32_t width, uint32_t height, uint32_t refresh,
++                       uint64_t *cookie, uint32_t *detail);
++    enum hv_agx_scanout_async_result (*mode_poll)(void *opaque, uint64_t cookie,
++                                                  uint32_t *detail, uint32_t *width,
++                                                  uint32_t *height, uint32_t *refresh);
+ };
+ 
+ enum hv_agx_scanout_service_state {
+@@ -102,6 +111,9 @@
+     HV_AGX_SCANOUT_SERVICE_OWNER_POLL,
+     HV_AGX_SCANOUT_SERVICE_POWER_BEGIN,
+     HV_AGX_SCANOUT_SERVICE_POWER_POLL,
++    /* NWOAS g284A */
++    HV_AGX_SCANOUT_SERVICE_MODE_BEGIN,
++    HV_AGX_SCANOUT_SERVICE_MODE_POLL,
+ };
+ 
+ enum hv_agx_scanout_service_step_result {
+diff -ruN --exclude=build a/src/nwoas_agx.h b/src/nwoas_agx.h
+--- a/src/nwoas_agx.h	2026-11-16 17:56:19
++++ b/src/nwoas_agx.h	2026-11-27 10:39:19
+@@ -75,6 +75,17 @@
+ #define NWOAS_AGX_CFG_FLAGS_KNOWN                                                  \
+     (NWOAS_AGX_CFG_FLAG_NO_POOL_WINDOW | NWOAS_AGX_CFG_FLAG_DCP_SERVICE |          \
+      NWOAS_AGX_CFG_FLAG_DCP_NO_CLEAN)
++/* NWOAS g284A (needs FLAG_DCP_SERVICE): the scanout service advertises
++ * CAP_DISPLAY_MODES (mode table, CMD_SET_MODE, synthesized EDID).  Bits 16..23 / 24..31:
++ * physical width / height of the monitor in cm for the EDID (user-supplied; 0 = unknown;
++ * only with this flag).  g283A and older refuse the config with any of these bits. */
++#define NWOAS_AGX_CFG_FLAG_DISPLAY_MODES  0x8u
++/* NWOAS g284A (needs FLAG_DISPLAY_MODES): the EDID declares the largest settable mode
++ * native (Windows then switches to it on its own).  Unset: 1920x1080@60 is native. */
++#define NWOAS_AGX_CFG_FLAG_DISPLAY_LARGEST_NATIVE 0x10u
++#define NWOAS_AGX_CFG_SIZE_CM_W_SHIFT     16u
++#define NWOAS_AGX_CFG_SIZE_CM_H_SHIFT     24u
++#define NWOAS_AGX_CFG_SIZE_CM_MASK        0xffff0000u
+ #define NWOAS_AGX_DCP_LATCH_US_DEFAULT 17000u  /* one 60 Hz frame (16.67 ms), rounded up */
+ #define NWOAS_AGX_DCP_LATCH_US_MAX     100000u
+ 
+diff -ruN --exclude=build a/src/nwoas_agx_broker.c b/src/nwoas_agx_broker.c
+--- a/src/nwoas_agx_broker.c	2026-11-27 10:19:27
++++ b/src/nwoas_agx_broker.c	2026-11-27 10:39:19
+@@ -150,7 +150,14 @@
+         return false;
+     }
+     /* NWOAS S251: dcp_latch_us was "reserved" (must stay 0 without the service). */
+-    if ((c.flags & ~(NWOAS_AGX_CFG_FLAGS_KNOWN | NWOAS_AGX_CFG_POOL_UNITS_MASK)) ||
++    if ((c.flags & ~(NWOAS_AGX_CFG_FLAGS_KNOWN | NWOAS_AGX_CFG_POOL_UNITS_MASK |
++                     NWOAS_AGX_CFG_FLAG_DISPLAY_MODES | NWOAS_AGX_CFG_FLAG_DISPLAY_LARGEST_NATIVE |
++                     NWOAS_AGX_CFG_SIZE_CM_MASK)) ||
++        /* NWOAS g284A: modes need the service, a size needs modes */
++        ((c.flags & NWOAS_AGX_CFG_FLAG_DISPLAY_MODES) &&
++         !(c.flags & NWOAS_AGX_CFG_FLAG_DCP_SERVICE)) ||
++        ((c.flags & (NWOAS_AGX_CFG_SIZE_CM_MASK | NWOAS_AGX_CFG_FLAG_DISPLAY_LARGEST_NATIVE)) &&
++         !(c.flags & NWOAS_AGX_CFG_FLAG_DISPLAY_MODES)) ||
+         (!(c.flags & NWOAS_AGX_CFG_FLAG_DCP_SERVICE) &&
+          (c.dcp_latch_us || (c.flags & NWOAS_AGX_CFG_FLAG_DCP_NO_CLEAN))) ||
+         c.dcp_latch_us > NWOAS_AGX_DCP_LATCH_US_MAX) {
+@@ -200,6 +207,12 @@
+         printf(PFX "config: DCP scanout service requested (latch %u us, cache clean %u)\n",
+                c.dcp_latch_us ? c.dcp_latch_us : NWOAS_AGX_DCP_LATCH_US_DEFAULT,
+                !(c.flags & NWOAS_AGX_CFG_FLAG_DCP_NO_CLEAN));
++    if (c.flags & NWOAS_AGX_CFG_FLAG_DISPLAY_MODES)
++        printf(PFX "config: G284A display modes requested (monitor size %u x %u cm, "
++                   "0 = unknown; native mode %s)\n",
++               (c.flags >> NWOAS_AGX_CFG_SIZE_CM_W_SHIFT) & 0xff,
++               (c.flags >> NWOAS_AGX_CFG_SIZE_CM_H_SHIFT) & 0xff,
++               (c.flags & NWOAS_AGX_CFG_FLAG_DISPLAY_LARGEST_NATIVE) ? "largest" : "1920x1080");
+     return true;
+ }
+ 
+@@ -603,6 +616,22 @@
+     return svc_result(display_nwoas_svc_power_poll(cookie));
+ }
+ 
++/* NWOAS g284A: CMD_SET_MODE */
++static bool svc_mode_begin(void *opaque, uint32_t width, uint32_t height, uint32_t refresh,
++                           uint64_t *cookie, uint32_t *detail)
++{
++    (void)opaque;
++    return display_nwoas_svc_mode_begin(width, height, refresh, cookie, detail);
++}
++
++static enum hv_agx_scanout_async_result svc_mode_poll(void *opaque, uint64_t cookie,
++                                                      uint32_t *detail, uint32_t *width,
++                                                      uint32_t *height, uint32_t *refresh)
++{
++    (void)opaque;
++    return svc_result(display_nwoas_svc_mode_poll(cookie, detail, width, height, refresh));
++}
++
+ static const struct hv_agx_scanout_platform_ops scanout_service_ops = {
+     .translate = svc_translate,
+     .is_ram = svc_is_ram,
+@@ -618,6 +647,8 @@
+     .quiesce_poll = svc_quiesce_poll,
+     .power_begin = svc_power_begin,
+     .power_poll = svc_power_poll,
++    .mode_begin = svc_mode_begin,
++    .mode_poll = svc_mode_poll,
+ };
+ 
+ /* Install-time choice of the scanout sub-window (after local_reserve_select()). */
+@@ -653,6 +684,18 @@
+         scanout_broker.capabilities = 0;
+         return;
+     }
++    /* NWOAS g284A: mode table, CMD_SET_MODE and EDID only when the launcher asked */
++    if (cfg.flags & NWOAS_AGX_CFG_FLAG_DISPLAY_MODES) {
++        hv_agx_scanout_broker_enable_modes(&scanout_broker,
++                                           (cfg.flags >> NWOAS_AGX_CFG_SIZE_CM_W_SHIFT) & 0xff,
++                                           (cfg.flags >> NWOAS_AGX_CFG_SIZE_CM_H_SHIFT) & 0xff);
++        display_nwoas_svc_enable_modes(bytes,
++                                       cfg.flags & NWOAS_AGX_CFG_FLAG_DISPLAY_LARGEST_NATIVE);
++        printf(PFX "G284A display modes armed: CAP_DISPLAY_MODES, window 0x%lx, monitor size "
++                   "%u x %u mm (launcher-given, 0 = unknown), EDID synthesized\n",
++               hv_agx_scanout_broker_window(&scanout_broker), scanout_broker.size_cm_w * 10,
++               scanout_broker.size_cm_h * 10);
++    }
+     latch_us = cfg.dcp_latch_us ? cfg.dcp_latch_us : NWOAS_AGX_DCP_LATCH_US_DEFAULT;
+     display_nwoas_svc_configure(latch_us, !(cfg.flags & NWOAS_AGX_CFG_FLAG_DCP_NO_CLEAN));
+     hv_agx_scanout_service_init(&scanout_service, &scanout_service_ops, NULL);
+@@ -688,6 +731,12 @@
+             break;
+     }
+     display_nwoas_svc_watch_tick();
++    if (scanout_broker.capabilities & HV_AGX_SCANOUT_CAP_DISPLAY_MODES) { /* NWOAS g284A */
++        const struct nwoas_dmode_table *table;
++        u32 gen, w, h, f;
++        display_nwoas_svc_mode_state(&table, &gen, &w, &h, &f);
++        hv_agx_scanout_broker_sync_modes(&scanout_broker, table, gen, w, h, f);
++    }
+     /* S252I: same guest ESR 0xbf40100b as S6-D49 (2026-09-07), whose cause was a
+      * synthetic SPI taken while another LR was ACTIVE (two ACTIVE LRs -> guest SEI).
+      * Never raise the synthetic scanout line while this vCPU has an ACTIVE LR;
+@@ -814,7 +863,7 @@
+         return true;
+     }
+     if (offset >= HV_AGX_SCANOUT_MMIO_OFFSET &&
+-        offset < HV_AGX_SCANOUT_MMIO_OFFSET + HV_AGX_SCANOUT_MMIO_SIZE)
++        offset < HV_AGX_SCANOUT_MMIO_OFFSET + hv_agx_scanout_broker_window(&scanout_broker))
+         return hv_agx_scanout_broker_mmio(&scanout_broker, offset - HV_AGX_SCANOUT_MMIO_OFFSET,
+                                           value, write, (unsigned)width);
+     if (offset >= HV_AGX_CONFIG_MMIO_OFFSET &&
+diff -ruN --exclude=build a/src/nwoas_display_modes.h b/src/nwoas_display_modes.h
+--- a/src/nwoas_display_modes.h	1970-01-01 09:00:00
++++ b/src/nwoas_display_modes.h	2026-11-27 10:39:19
+@@ -0,0 +1,564 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * NWOAS g284A (S284): monitor mode table, mode choice and a synthesized EDID for the
++ * hypervisor scanout service (ABI v2 + CAP_DISPLAY_MODES, "v3").
++ *
++ * Source of the data: the iBoot DCP endpoint (dcp_iboot.c) only answers GET_TIMING_MODES
++ * with {valid, width, height, fps 16.16, 8 unparsed bytes} per mode.  It has no EDID, no
++ * monitor name and no physical size (the nine known iBoot ops; AsahiLinux/m1n1, the
++ * Asahi Linux ibootep.c and LiberNT dcp.c use the same nine).  Everything below is
++ * therefore built from that list:
++ *   - the blanking/pixel clock of a mode is the standard timing for its size and rate
++ *     (CEA-861 / VESA DMT / CVT-RB tables below), NOT what DCP actually sends;
++ *   - the EDID is synthesized (manufacturer "NWO", name "NWOAS DCP"); its physical size
++ *     is the one the launcher passes (user-supplied, 0 = unknown), never monitor-reported.
++ *
++ * Pure functions, no hardware access, no m1n1 headers: the broker (hv_agx_scanout_broker.c)
++ * and display.c include it, and nwoas_scripts/display-s284/hosttest compiles it unchanged.
++ * HARDWARE-UNVERIFIED.
++ */
++#ifndef NWOAS_DISPLAY_MODES_H
++#define NWOAS_DISPLAY_MODES_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#define NWOAS_DMODE_MAX           32u
++#define NWOAS_DMODE_EDID_BYTES    256u
++/* The mode the hypervisor sets at takeover (g251F..g283A: always this one). */
++#define NWOAS_DMODE_DEFAULT_W     1920u
++#define NWOAS_DMODE_DEFAULT_H     1080u
++#define NWOAS_DMODE_DEFAULT_FPS   (60u << 16)
++/* Limits of a mode the hypervisor will set (SETTABLE): never smaller than the POST
++ * framebuffer (1920x1080, so it is never downscaled), the KMD's linear-geometry rules
++ * (width % 16, even height), at least four surfaces of that size in the registered pool,
++ * and a ~60 Hz rate (59.9 .. 60.01 Hz: 60, 59.94, 59.95): LATCHED is APPLIED + a fixed
++ * delay chosen for one 60 Hz frame (NWOAS_AGX_DCP_LATCH_US_DEFAULT 17000 us), which a
++ * 50/30/25/24 Hz frame (20..42 ms) would outlast.  HDMI 2.0 caps 4K at 60 Hz anyway. */
++#define NWOAS_DMODE_MAX_W         4096u
++#define NWOAS_DMODE_MAX_H         2304u
++#define NWOAS_DMODE_MIN_FPS       ((59u << 16) + 0xe666u) /* 59.90 Hz */
++#define NWOAS_DMODE_MAX_FPS       ((60u << 16) + 0x290u)  /* 60.01 Hz */
++#define NWOAS_DMODE_POOL_SURFACES 4u
++
++/* MODE_FLAGS register bits (see hv_agx_scanout_broker.h) */
++#define NWOAS_DMODE_F_SETTABLE    (1u << 0)
++#define NWOAS_DMODE_F_CURRENT     (1u << 1)
++#define NWOAS_DMODE_F_DEFAULT     (1u << 2)
++#define NWOAS_DMODE_F_PREFERRED   (1u << 3)
++#define NWOAS_DMODE_F_CEA         (1u << 4) /* VIC in bits 8..15 */
++#define NWOAS_DMODE_F_GUESSED     (1u << 5) /* no table timing: CVT-RB-like estimate */
++#define NWOAS_DMODE_F_VIC_SHIFT   8u
++
++struct nwoas_dmode_raw {
++    uint32_t valid, width, height, fps; /* fps: 16.16 Hz as DCP reports it */
++};
++
++struct nwoas_dmode_timing {
++    uint32_t hfp, hsync, hbp, vfp, vsync, vbp; /* front porch, sync, back porch */
++    uint32_t pclk_khz;
++    uint8_t vic;     /* CEA-861 VIC, 0 = none */
++    bool hpos, vpos; /* sync polarity positive */
++    bool guessed;
++};
++
++struct nwoas_dmode {
++    uint32_t width, height, fps, flags;
++    uint32_t htotal, vtotal, pclk_khz;
++    struct nwoas_dmode_timing t;
++};
++
++struct nwoas_dmode_table {
++    uint32_t count;
++    struct nwoas_dmode modes[NWOAS_DMODE_MAX];
++};
++
++/* fps 16.16 -> millihertz, rounded */
++static inline uint32_t nwoas_dmode_mhz(uint32_t fps)
++{
++    return (uint32_t)(((uint64_t)fps * 1000u + 0x8000u) >> 16);
++}
++
++/* ------------------------------------------------------------------------------------- */
++/* Standard timings.  rate_mhz is the nominal rate; the 1000/1001 variants (59.94 etc.)  */
++/* use the same blanking with pclk * 1000 / 1001.                                        */
++/* ------------------------------------------------------------------------------------- */
++struct nwoas_dmode_std {
++    uint16_t w, h;
++    uint32_t rate_mhz;
++    uint16_t hfp, hsync, hbp;
++    uint16_t vfp, vsync, vbp;
++    uint32_t pclk_khz;
++    uint8_t vic;
++    uint8_t pol; /* bit0 hsync +, bit1 vsync + */
++};
++
++static const struct nwoas_dmode_std nwoas_dmode_std_table[] = {
++    /* CEA-861-G */
++    {640, 480, 60000, 16, 96, 48, 10, 2, 33, 25200, 1, 0},
++    {720, 480, 60000, 16, 62, 60, 9, 6, 30, 27027, 2, 0},
++    {720, 576, 50000, 12, 64, 68, 5, 5, 39, 27000, 17, 0},
++    {1280, 720, 60000, 110, 40, 220, 5, 5, 20, 74250, 4, 3},
++    {1280, 720, 50000, 440, 40, 220, 5, 5, 20, 74250, 19, 3},
++    {1920, 1080, 60000, 88, 44, 148, 4, 5, 36, 148500, 16, 3},
++    {1920, 1080, 50000, 528, 44, 148, 4, 5, 36, 148500, 31, 3},
++    {1920, 1080, 30000, 88, 44, 148, 4, 5, 36, 74250, 34, 3},
++    {1920, 1080, 25000, 528, 44, 148, 4, 5, 36, 74250, 33, 3},
++    {1920, 1080, 24000, 638, 44, 148, 4, 5, 36, 74250, 32, 3},
++    {3840, 2160, 60000, 176, 88, 296, 8, 10, 72, 594000, 97, 3},
++    {3840, 2160, 50000, 1056, 88, 296, 8, 10, 72, 594000, 96, 3},
++    {3840, 2160, 30000, 176, 88, 296, 8, 10, 72, 297000, 95, 3},
++    {3840, 2160, 25000, 1056, 88, 296, 8, 10, 72, 297000, 94, 3},
++    {3840, 2160, 24000, 1276, 88, 296, 8, 10, 72, 297000, 93, 3},
++    /* VESA DMT 1.13 */
++    {800, 600, 60000, 40, 128, 88, 1, 4, 23, 40000, 0, 3},
++    {1024, 768, 60000, 24, 136, 160, 3, 6, 29, 65000, 0, 0},
++    {1280, 1024, 60000, 48, 112, 248, 1, 3, 38, 108000, 0, 3},
++    {1600, 900, 60000, 24, 80, 96, 1, 3, 96, 108000, 0, 3},
++    {1280, 800, 60000, 48, 32, 80, 3, 6, 14, 71000, 0, 1},
++    /* CVT reduced blanking (2560x1440 is CVT-RB at 59.951 Hz) */
++    {2560, 1440, 59951, 48, 32, 80, 3, 5, 33, 241500, 0, 1},
++};
++
++static inline bool nwoas_dmode_near(uint32_t a, uint32_t b, uint32_t tol)
++{
++    return a > b ? a - b <= tol : b - a <= tol;
++}
++
++/* Standard timing of WxH at fps (16.16).  Falls back to a CVT-RB-like estimate. */
++static inline void nwoas_dmode_timing(uint32_t w, uint32_t h, uint32_t fps,
++                                      struct nwoas_dmode_timing *t)
++{
++    uint32_t mhz = nwoas_dmode_mhz(fps);
++
++    memset(t, 0, sizeof(*t));
++    for (size_t i = 0; i < sizeof(nwoas_dmode_std_table) / sizeof(nwoas_dmode_std_table[0]); i++) {
++        const struct nwoas_dmode_std *s = &nwoas_dmode_std_table[i];
++        uint64_t pclk;
++        if (s->w != w || s->h != h)
++            continue;
++        if (nwoas_dmode_near(mhz, s->rate_mhz, 20))
++            pclk = s->pclk_khz;
++        else if (nwoas_dmode_near(mhz, (uint32_t)((uint64_t)s->rate_mhz * 1000u / 1001u), 20))
++            pclk = ((uint64_t)s->pclk_khz * 1000u + 500u) / 1001u;
++        else
++            continue;
++        t->hfp = s->hfp;
++        t->hsync = s->hsync;
++        t->hbp = s->hbp;
++        t->vfp = s->vfp;
++        t->vsync = s->vsync;
++        t->vbp = s->vbp;
++        t->pclk_khz = (uint32_t)pclk;
++        t->vic = s->vic;
++        t->hpos = s->pol & 1u;
++        t->vpos = (s->pol >> 1) & 1u;
++        return;
++    }
++    /* CVT-RB v1 shape: 160 pixels of horizontal blanking (48/32/80), 3 lines of front
++     * porch, 6 of sync, the back porch filling >= 460 us of vertical blanking. */
++    {
++        uint32_t htotal = w + 160u;
++        uint64_t rate = mhz ? mhz : 60000u;
++        /* line time ~ 1 / (rate * (h + vblank)); first estimate with h + 3 % */
++        uint64_t vt = h + h / 32u + 9u;
++        uint64_t vblank = (460u * rate * vt + 999999999u) / 1000000000u; /* lines in 460 us */
++        if (vblank < 3u + 6u + 6u)
++            vblank = 3u + 6u + 6u;
++        t->hfp = 48u;
++        t->hsync = 32u;
++        t->hbp = 80u;
++        t->vfp = 3u;
++        t->vsync = 6u;
++        t->vbp = (uint32_t)vblank - 9u;
++        t->pclk_khz = (uint32_t)(((uint64_t)htotal * (h + vblank) * rate + 500000u) / 1000000u);
++        t->hpos = true;
++        t->vpos = false;
++        t->guessed = true;
++    }
++}
++
++static inline uint64_t nwoas_dmode_surface_bytes(uint32_t w, uint32_t h)
++{
++    return (uint64_t)w * 4u * h;
++}
++
++static inline bool nwoas_dmode_settable(uint32_t w, uint32_t h, uint32_t fps, uint64_t pool_bytes)
++{
++    return w >= NWOAS_DMODE_DEFAULT_W && h >= NWOAS_DMODE_DEFAULT_H && w <= NWOAS_DMODE_MAX_W &&
++           h <= NWOAS_DMODE_MAX_H && !(w & 15u) && !(h & 1u) && fps >= NWOAS_DMODE_MIN_FPS &&
++           fps <= NWOAS_DMODE_MAX_FPS &&
++           nwoas_dmode_surface_bytes(w, h) * NWOAS_DMODE_POOL_SURFACES <= pool_bytes;
++}
++
++static inline bool nwoas_dmode_is_default(uint32_t w, uint32_t h, uint32_t fps)
++{
++    return w == NWOAS_DMODE_DEFAULT_W && h == NWOAS_DMODE_DEFAULT_H &&
++           fps == NWOAS_DMODE_DEFAULT_FPS;
++}
++
++/* Order: larger area first, then wider, then higher rate (deterministic, independent of
++ * the order DCP lists them in). */
++static inline bool nwoas_dmode_before(const struct nwoas_dmode *a, const struct nwoas_dmode *b)
++{
++    uint64_t aa = (uint64_t)a->width * a->height, ba = (uint64_t)b->width * b->height;
++    if (aa != ba)
++        return aa > ba;
++    if (a->width != b->width)
++        return a->width > b->width;
++    return a->fps > b->fps;
++}
++
++/* Build the table from DCP's list: valid entries only, duplicates (same width, height and
++ * fps word) dropped (the first one is kept), at most NWOAS_DMODE_MAX (largest kept).
++ * Flags: SETTABLE, DEFAULT, CEA/VIC, GUESSED, and PREFERRED (the EDID's native mode):
++ *   largest_preferred false (default): 1920x1080@60 if it is settable, else the first
++ *       settable entry.  DCP's list is not the monitor's native size: an FHD portable
++ *       monitor listed 3840x2160 too (port-j274/gpu/hv/README-dcp-s251.md 11.1), and a
++ *       native 4K makes Windows switch to it unasked on the first start of the driver.
++ *   largest_preferred true (launcher opt-in): the largest settable size at its highest
++ *       ~60 Hz rate (sorted: the first settable entry).
++ * CURRENT is left to nwoas_dmode_mark_current(). */
++static inline uint32_t nwoas_dmode_table_build(const struct nwoas_dmode_raw *raw, uint32_t cnt,
++                                               uint64_t pool_bytes, bool largest_preferred,
++                                               struct nwoas_dmode_table *out)
++{
++    memset(out, 0, sizeof(*out));
++    for (uint32_t i = 0; i < cnt; i++) {
++        const struct nwoas_dmode_raw *r = &raw[i];
++        struct nwoas_dmode m;
++        bool dup = false;
++        if (!r->valid || !r->width || !r->height || !r->fps || r->width > 0xffffu ||
++            r->height > 0xffffu)
++            continue;
++        for (uint32_t j = 0; j < out->count; j++)
++            if (out->modes[j].width == r->width && out->modes[j].height == r->height &&
++                out->modes[j].fps == r->fps)
++                dup = true;
++        if (dup)
++            continue;
++        memset(&m, 0, sizeof(m));
++        m.width = r->width;
++        m.height = r->height;
++        m.fps = r->fps;
++        nwoas_dmode_timing(m.width, m.height, m.fps, &m.t);
++        m.htotal = m.width + m.t.hfp + m.t.hsync + m.t.hbp;
++        m.vtotal = m.height + m.t.vfp + m.t.vsync + m.t.vbp;
++        m.pclk_khz = m.t.pclk_khz;
++        if (nwoas_dmode_settable(m.width, m.height, m.fps, pool_bytes))
++            m.flags |= NWOAS_DMODE_F_SETTABLE;
++        if (nwoas_dmode_is_default(m.width, m.height, m.fps))
++            m.flags |= NWOAS_DMODE_F_DEFAULT;
++        if (m.t.vic)
++            m.flags |= NWOAS_DMODE_F_CEA | ((uint32_t)m.t.vic << NWOAS_DMODE_F_VIC_SHIFT);
++        if (m.t.guessed)
++            m.flags |= NWOAS_DMODE_F_GUESSED;
++        /* sorted insert; when full, the new one replaces the last if it sorts before it */
++        uint32_t pos = out->count;
++        while (pos > 0 && nwoas_dmode_before(&m, &out->modes[pos - 1]))
++            pos--;
++        if (out->count == NWOAS_DMODE_MAX) {
++            if (pos == NWOAS_DMODE_MAX)
++                continue;
++            out->count--;
++        }
++        memmove(&out->modes[pos + 1], &out->modes[pos],
++                (out->count - pos) * sizeof(out->modes[0]));
++        out->modes[pos] = m;
++        out->count++;
++    }
++    int pref = -1;
++    for (uint32_t i = 0; i < out->count; i++) {
++        uint32_t f = out->modes[i].flags;
++        if (!(f & NWOAS_DMODE_F_SETTABLE))
++            continue;
++        if (pref < 0 || (!largest_preferred && (f & NWOAS_DMODE_F_DEFAULT)))
++            pref = (int)i;
++        if (largest_preferred)
++            break;
++    }
++    if (pref >= 0)
++        out->modes[pref].flags |= NWOAS_DMODE_F_PREFERRED;
++    return out->count;
++}
++
++static inline int nwoas_dmode_find(const struct nwoas_dmode_table *t, uint32_t w, uint32_t h,
++                                   uint32_t fps)
++{
++    for (uint32_t i = 0; i < t->count; i++)
++        if (t->modes[i].width == w && t->modes[i].height == h && t->modes[i].fps == fps)
++            return (int)i;
++    return -1;
++}
++
++static inline void nwoas_dmode_mark_current(struct nwoas_dmode_table *t, uint32_t w, uint32_t h,
++                                            uint32_t fps)
++{
++    for (uint32_t i = 0; i < t->count; i++) {
++        t->modes[i].flags &= ~NWOAS_DMODE_F_CURRENT;
++        if (t->modes[i].width == w && t->modes[i].height == h && t->modes[i].fps == fps)
++            t->modes[i].flags |= NWOAS_DMODE_F_CURRENT;
++    }
++}
++
++/* Same entries in the same order (flags included). */
++static inline bool nwoas_dmode_table_equal(const struct nwoas_dmode_table *a,
++                                           const struct nwoas_dmode_table *b)
++{
++    if (a->count != b->count)
++        return false;
++    for (uint32_t i = 0; i < a->count; i++)
++        if (a->modes[i].width != b->modes[i].width || a->modes[i].height != b->modes[i].height ||
++            a->modes[i].fps != b->modes[i].fps || a->modes[i].flags != b->modes[i].flags)
++            return false;
++    return true;
++}
++
++/* ------------------------------------------------------------------------------------- */
++/* What to show while a new panel mode is applied.  The rule the broker already enforces  */
++/* (hv_agx_scanout_broker.c scaled_geometry): a source is never larger than the panel     */
++/* (DCP downscaling is untested).  src = the surface shown now, fb = the POST framebuffer.*/
++/* ------------------------------------------------------------------------------------- */
++struct nwoas_dmode_rect {
++    uint32_t x, y, w, h; /* w == 0: the source 1:1 at 0,0 */
++};
++
++enum nwoas_dmode_pick {
++    NWOAS_DMODE_PICK_SOURCE = 0, /* keep the current surface */
++    NWOAS_DMODE_PICK_FB,         /* show the POST framebuffer instead */
++    NWOAS_DMODE_PICK_NONE,       /* neither fits (panel smaller than the POST fb) */
++};
++
++static inline bool nwoas_dmode_rect_fits(const struct nwoas_dmode_rect *r, uint32_t sw,
++                                         uint32_t sh, uint32_t pw, uint32_t ph)
++{
++    if (!r->w || !r->h)
++        return sw <= pw && sh <= ph;
++    return r->w >= sw && r->h >= sh && r->w <= pw && r->h <= ph && r->x <= pw - r->w &&
++           r->y <= ph - r->h;
++}
++
++/* Decide the surface and its panel rectangle for a panel of pw x ph (it was opw x oph).
++ * On an unchanged panel a surface whose rectangle fits keeps it, so the panel shows
++ * exactly what it showed (g283A: the panel never changes, so this is the only case).
++ * Otherwise the surface is shown 1:1 if it is exactly the panel size, else stretched over
++ * the whole panel; a surface larger than the panel is replaced by the POST framebuffer. */
++static inline enum nwoas_dmode_pick nwoas_dmode_fit(uint32_t sw, uint32_t sh,
++                                                    const struct nwoas_dmode_rect *cur,
++                                                    uint32_t fbw, uint32_t fbh, uint32_t opw,
++                                                    uint32_t oph, uint32_t pw, uint32_t ph,
++                                                    struct nwoas_dmode_rect *out)
++{
++    enum nwoas_dmode_pick pick = NWOAS_DMODE_PICK_SOURCE;
++    uint32_t w = sw, h = sh;
++
++    if (!pw || !ph)
++        return NWOAS_DMODE_PICK_NONE;
++    if (opw == pw && oph == ph && sw && sh && cur && nwoas_dmode_rect_fits(cur, sw, sh, pw, ph)) {
++        *out = *cur;
++        return NWOAS_DMODE_PICK_SOURCE;
++    }
++    if (!sw || !sh || sw > pw || sh > ph) {
++        pick = NWOAS_DMODE_PICK_FB;
++        w = fbw;
++        h = fbh;
++        if (!w || !h || w > pw || h > ph)
++            return NWOAS_DMODE_PICK_NONE;
++    }
++    if (w == pw && h == ph)
++        *out = (struct nwoas_dmode_rect){0, 0, 0, 0};
++    else
++        *out = (struct nwoas_dmode_rect){0, 0, pw, ph};
++    return pick;
++}
++
++/* ------------------------------------------------------------------------------------- */
++/* Synthesized EDID 1.4 + CTA-861-G extension (256 bytes) from the SETTABLE modes.        */
++/* size_cm_w/h: physical size the launcher passed (0, 0 = unknown).                       */
++/* Returns the size (256), or 0 when there is no settable mode.                           */
++/* ------------------------------------------------------------------------------------- */
++#define NWOAS_DMODE_EDID_MFG     0x3aefu /* "NWO" packed: (N=14)<<10 | (W=23)<<5 | (O=15) */
++#define NWOAS_DMODE_EDID_PRODUCT 0x0284u
++#define NWOAS_DMODE_EDID_NAME    "NWOAS DCP"
++
++static inline void nwoas_dmode_edid_dtd(uint8_t *d, const struct nwoas_dmode *m, uint32_t mm_w,
++                                        uint32_t mm_h)
++{
++    uint32_t hb = m->t.hfp + m->t.hsync + m->t.hbp, vb = m->t.vfp + m->t.vsync + m->t.vbp;
++    uint32_t pc = (m->pclk_khz + 5u) / 10u; /* 10 kHz units */
++
++    memset(d, 0, 18);
++    d[0] = pc & 0xff;
++    d[1] = (pc >> 8) & 0xff;
++    d[2] = m->width & 0xff;
++    d[3] = hb & 0xff;
++    d[4] = (uint8_t)(((m->width >> 8) & 0xf) << 4 | ((hb >> 8) & 0xf));
++    d[5] = m->height & 0xff;
++    d[6] = vb & 0xff;
++    d[7] = (uint8_t)(((m->height >> 8) & 0xf) << 4 | ((vb >> 8) & 0xf));
++    d[8] = m->t.hfp & 0xff;
++    d[9] = m->t.hsync & 0xff;
++    d[10] = (uint8_t)((m->t.vfp & 0xf) << 4 | (m->t.vsync & 0xf));
++    d[11] = (uint8_t)(((m->t.hfp >> 8) & 3) << 6 | ((m->t.hsync >> 8) & 3) << 4 |
++                      ((m->t.vfp >> 4) & 3) << 2 | ((m->t.vsync >> 4) & 3));
++    d[12] = mm_w & 0xff;
++    d[13] = mm_h & 0xff;
++    d[14] = (uint8_t)(((mm_w >> 8) & 0xf) << 4 | ((mm_h >> 8) & 0xf));
++    d[17] = (uint8_t)(0x18u | (m->t.vpos ? 0x04u : 0) | (m->t.hpos ? 0x02u : 0));
++}
++
++static inline void nwoas_dmode_edid_checksum(uint8_t *block)
++{
++    uint8_t s = 0;
++    for (int i = 0; i < 127; i++)
++        s = (uint8_t)(s + block[i]);
++    block[127] = (uint8_t)(0x100u - s);
++}
++
++static inline bool nwoas_dmode_dtd_fits(const struct nwoas_dmode *m)
++{
++    uint32_t hb = m->t.hfp + m->t.hsync + m->t.hbp, vb = m->t.vfp + m->t.vsync + m->t.vbp;
++    return m->width < 4096u && m->height < 4096u && hb < 4096u && vb < 4096u &&
++           m->t.hfp < 1024u && m->t.hsync < 1024u && m->t.vfp < 64u && m->t.vsync < 64u &&
++           (m->pclk_khz + 5u) / 10u <= 0xffffu;
++}
++
++static inline uint32_t nwoas_dmode_edid_build(const struct nwoas_dmode_table *t, uint32_t size_cm_w,
++                                              uint32_t size_cm_h, uint8_t *e)
++{
++    const struct nwoas_dmode *pref = NULL;
++    uint32_t mm_w = size_cm_w * 10u, mm_h = size_cm_h * 10u;
++    uint32_t min_v = 0xffffffffu, max_v = 0, min_h = 0xffffffffu, max_h = 0, max_pc = 0;
++    uint8_t *x = e + 128;
++
++    memset(e, 0, NWOAS_DMODE_EDID_BYTES);
++    for (uint32_t i = 0; i < t->count; i++) {
++        const struct nwoas_dmode *m = &t->modes[i];
++        uint32_t hz, khz;
++        if (!(m->flags & NWOAS_DMODE_F_SETTABLE) || !nwoas_dmode_dtd_fits(m))
++            continue;
++        if (!pref ||
++            ((m->flags & NWOAS_DMODE_F_PREFERRED) && !(pref->flags & NWOAS_DMODE_F_PREFERRED)))
++            pref = m;
++        hz = m->fps >> 16;
++        khz = m->htotal ? m->pclk_khz / m->htotal : 0;
++        if (hz < min_v)
++            min_v = hz;
++        if (hz + 1 > max_v)
++            max_v = hz + 1;
++        if (khz < min_h)
++            min_h = khz;
++        if (khz + 1 > max_h)
++            max_h = khz + 1;
++        if (m->pclk_khz > max_pc)
++            max_pc = m->pclk_khz;
++    }
++    if (!pref)
++        return 0;
++    if (size_cm_w > 255u || size_cm_h > 255u)
++        mm_w = mm_h = size_cm_w = size_cm_h = 0;
++
++    /* ---- base block ---- */
++    static const uint8_t header[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
++    static const uint8_t srgb[10] = {0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54};
++    memcpy(e, header, 8);
++    e[8] = NWOAS_DMODE_EDID_MFG >> 8;
++    e[9] = NWOAS_DMODE_EDID_MFG & 0xff;
++    e[10] = NWOAS_DMODE_EDID_PRODUCT & 0xff;
++    e[11] = NWOAS_DMODE_EDID_PRODUCT >> 8;
++    e[16] = 0;              /* week unknown */
++    e[17] = 2026 - 1990;    /* year of this table */
++    e[18] = 1;
++    e[19] = 4;              /* EDID 1.4 */
++    e[20] = 0x80 | 0x20 | 0x02; /* digital, 8 bits per colour, HDMI-a */
++    e[21] = (uint8_t)size_cm_w;
++    e[22] = (uint8_t)size_cm_h;
++    e[23] = 120;            /* gamma 2.2 */
++    e[24] = 0x06;           /* RGB 4:4:4, sRGB default, preferred timing is native */
++    memcpy(e + 25, srgb, 10);
++    for (int i = 38; i < 54; i++)
++        e[i] = 0x01;        /* no standard timings */
++    nwoas_dmode_edid_dtd(e + 54, pref, mm_w, mm_h);
++    {   /* range limits (0xFD), EDID 1.4: "range limits only" */
++        uint8_t *d = e + 72;
++        d[3] = 0xfd;
++        d[5] = (uint8_t)(min_v < 1 ? 1 : min_v > 255 ? 255 : min_v);
++        d[6] = (uint8_t)(max_v > 255 ? 255 : max_v);
++        d[7] = (uint8_t)(min_h < 1 ? 1 : min_h > 255 ? 255 : min_h);
++        d[8] = (uint8_t)(max_h > 255 ? 255 : max_h);
++        d[9] = (uint8_t)((max_pc + 9999u) / 10000u); /* 10 MHz units, rounded up */
++        d[10] = 0x01;
++        d[11] = 0x0a;
++        for (int i = 12; i < 18; i++)
++            d[i] = 0x20;
++    }
++    {   /* monitor name (0xFC): synthesized, not the monitor's */
++        uint8_t *d = e + 90;
++        const char *n = NWOAS_DMODE_EDID_NAME;
++        size_t len = strlen(n);
++        d[3] = 0xfc;
++        for (size_t i = 0; i < 13; i++)
++            d[5 + i] = i < len ? (uint8_t)n[i] : i == len ? 0x0a : 0x20;
++    }
++    {   /* dummy descriptor (0x10) */
++        uint8_t *d = e + 108;
++        d[3] = 0x10;
++    }
++    e[126] = 1;
++    nwoas_dmode_edid_checksum(e);
++
++    /* ---- CTA-861 extension ---- */
++    x[0] = 0x02;
++    x[1] = 0x03;
++    x[3] = 0x00; /* no underscan, no audio, RGB only, no native DTD count */
++    uint32_t p = 4;
++    {   /* Video Data Block: VICs of the settable modes, preferred first */
++        uint8_t vics[NWOAS_DMODE_MAX];
++        uint32_t nv = 0;
++        if (pref->t.vic)
++            vics[nv++] = pref->t.vic;
++        for (uint32_t i = 0; i < t->count; i++) {
++            const struct nwoas_dmode *m = &t->modes[i];
++            bool seen = false;
++            if (!(m->flags & NWOAS_DMODE_F_SETTABLE) || !m->t.vic)
++                continue;
++            for (uint32_t j = 0; j < nv; j++)
++                seen |= vics[j] == m->t.vic;
++            if (!seen && nv < 31)
++                vics[nv++] = m->t.vic;
++        }
++        if (nv) {
++            x[p++] = (uint8_t)(2u << 5 | nv);
++            memcpy(x + p, vics, nv);
++            p += nv;
++        }
++    }
++    {   /* HDMI 1.4 VSDB (OUI 00-0C-03), physical address 1.0.0.0, max TMDS 340 MHz */
++        static const uint8_t vsdb[] = {3u << 5 | 7, 0x03, 0x0c, 0x00, 0x10, 0x00, 0x00, 68};
++        memcpy(x + p, vsdb, sizeof(vsdb));
++        p += sizeof(vsdb);
++    }
++    if (max_pc > 340000u) {
++        /* HDMI Forum VSDB (OUI C4-5D-D8), version 1, max TMDS character rate 600 MHz,
++         * SCDC present + LTE_340Mcsc_scramble: needed for >340 MHz (4K 60 Hz) modes. */
++        static const uint8_t hf[] = {3u << 5 | 7, 0xd8, 0x5d, 0xc4, 0x01, 120, 0x88, 0x00};
++        memcpy(x + p, hf, sizeof(hf));
++        p += sizeof(hf);
++    }
++    x[2] = (uint8_t)p; /* DTDs start here */
++    /* DTDs for settable modes without a VIC (the preferred one is in the base block) */
++    for (uint32_t i = 0; i < t->count && p + 18 <= 127; i++) {
++        const struct nwoas_dmode *m = &t->modes[i];
++        if (!(m->flags & NWOAS_DMODE_F_SETTABLE) || m->t.vic || m == pref ||
++            !nwoas_dmode_dtd_fits(m))
++            continue;
++        nwoas_dmode_edid_dtd(x + p, m, mm_w, mm_h);
++        p += 18;
++    }
++    nwoas_dmode_edid_checksum(x);
++    return NWOAS_DMODE_EDID_BYTES;
++}
++
++#endif

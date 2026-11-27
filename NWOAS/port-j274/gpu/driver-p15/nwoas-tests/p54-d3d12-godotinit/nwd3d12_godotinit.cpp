@@ -28,7 +28,13 @@
 //   placed-msaa4-rgba8, msaa4-clear  last: a 4x RGBA8 render target in a 4 MiB-aligned RT/DS heap, cleared (skipped
 //                when 4x is not reported; the VM's Parallels driver removes the device here, so it runs after the rest)
 // The last line is "NWGI summary passed=N failed=M removed=0x... result=PASS|FAIL".
-// Build: build.ps1 (ARM64 and x64 with the VM's MSVC). Run: nwd3d12_godotinit.exe [--warp] [--skip-big] [--timeout 120]
+//   oom-rt       only with --oom-rt (hardware, its own run, after everything else): committed 16384x16384 RGBA8 render
+//                targets (1 GiB each, at most 12) held until the first refusal, which must be E_OUTOFMEMORY with the device
+//                kept; all released, then a small texture is made and cleared. It fills the GPU pool for a moment.
+// The draw step's PSO is made as Godot makes it, through a pipeline state stream (ID3D12Device2::CreatePipelineState,
+// rendering_device_driver_d3d12.cpp 5347-5355); "pso=stream" (or "pso=desc" when ID3D12Device2 is absent).
+// Build: build.ps1 (ARM64 and x64 with the VM's MSVC). Run: nwd3d12_godotinit.exe [--warp] [--skip-big] [--oom-rt]
+//   [--timeout 120]
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
@@ -40,6 +46,8 @@
 #include <stdint.h>
 #include <vector>
 
+// the pipeline state stream's alignas(void *) subobjects pad (as d3dx12.h, which disables the same warning)
+#pragma warning(disable : 4324)
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
@@ -242,15 +250,16 @@ static const char kComputeHlsl[] =
 static UINT Texel3D(UINT x, UINT y, UINT z) { return 0xff000000u | (z * 60u + 10u) << 16 | (y * 60u + 10u) << 8 | (x * 60u + 10u); }
 
 int main(int argc, char **argv) {
-  bool warp = false, skipBig = false;
+  bool warp = false, skipBig = false, oomRt = false;
   UINT timeout = 120;
   for (int i = 1; i < argc; ++i) {
     if (!strcmp(argv[i], "--warp")) warp = true;
     else if (!strcmp(argv[i], "--skip-big")) skipBig = true;
+    else if (!strcmp(argv[i], "--oom-rt")) oomRt = true;
     else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) timeout = (UINT)atoi(argv[++i]);
   }
   CreateThread(nullptr, 0, Watchdog, (void *)(uintptr_t)timeout, 0, nullptr);
-  Out("NWGI start warp=%d skip_big=%d arch=%s\n", warp ? 1 : 0, skipBig ? 1 : 0,
+  Out("NWGI start warp=%d skip_big=%d oom_rt=%d arch=%s\n", warp ? 1 : 0, skipBig ? 1 : 0, oomRt ? 1 : 0,
 #if defined(_M_ARM64)
       "arm64"
 #elif defined(_M_X64)
@@ -641,6 +650,7 @@ int main(int argc, char **argv) {
     ID3DBlob *vs = nullptr, *ps = nullptr, *sig = nullptr, *err = nullptr;
     ID3D12RootSignature *root = nullptr;
     ID3D12PipelineState *pso = nullptr;
+    bool psoStream = false;
     if (SUCCEEDED(h)) vs = Compile(kDrawHlsl, "vs", "vs_5_1", &h);
     if (SUCCEEDED(h)) ps = Compile(kDrawHlsl, "ps", "ps_5_1", &h);
     if (SUCCEEDED(h)) {
@@ -688,7 +698,41 @@ int main(int argc, char **argv) {
       pd.NumRenderTargets = 1;
       pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
       pd.SampleDesc.Count = 1;
-      h = g_dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
+      ID3D12Device2 *d2 = nullptr;
+      if (SUCCEEDED(g_dev->QueryInterface(IID_PPV_ARGS(&d2)))) {
+        // Godot: a pipeline state stream (one alignas(void *) subobject per state)
+        struct alignas(void *) SubRoot { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t; ID3D12RootSignature *v; };
+        struct alignas(void *) SubCode { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t; D3D12_SHADER_BYTECODE v; };
+        struct alignas(void *) SubBlend { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t; D3D12_BLEND_DESC v; };
+        struct alignas(void *) SubUint { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t; UINT v; };
+        struct alignas(void *) SubRaster { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t; D3D12_RASTERIZER_DESC v; };
+        struct alignas(void *) SubDepth { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t; D3D12_DEPTH_STENCIL_DESC v; };
+        struct alignas(void *) SubTopo { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t; D3D12_PRIMITIVE_TOPOLOGY_TYPE v; };
+        struct alignas(void *) SubRtv { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t; D3D12_RT_FORMAT_ARRAY v; };
+        struct alignas(void *) SubSample { D3D12_PIPELINE_STATE_SUBOBJECT_TYPE t; DXGI_SAMPLE_DESC v; };
+        struct Stream {
+          SubRoot root; SubCode vs, ps; SubBlend blend; SubUint mask; SubRaster raster; SubDepth depth; SubTopo topo;
+          SubRtv rtv; SubSample sample;
+        } st = {};
+        st.root = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root};
+        st.vs = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, pd.VS};
+        st.ps = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, pd.PS};
+        st.blend = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, pd.BlendState};
+        st.mask = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, pd.SampleMask};
+        st.raster = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, pd.RasterizerState};
+        st.depth = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, pd.DepthStencilState};
+        st.topo = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, pd.PrimitiveTopologyType};
+        st.rtv.t = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
+        st.rtv.v.NumRenderTargets = 1;
+        st.rtv.v.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        st.sample = {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, pd.SampleDesc};
+        D3D12_PIPELINE_STATE_STREAM_DESC sd = {sizeof(st), &st};
+        h = d2->CreatePipelineState(&sd, IID_PPV_ARGS(&pso));
+        psoStream = true;
+        Release(d2);
+      } else {
+        h = g_dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso));
+      }
     }
     UINT bad = 0, firstGot = 0, firstWant = 0;
     D3D12_RESOURCE_STATES rtState = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -735,7 +779,8 @@ int main(int argc, char **argv) {
         }
       readback->Unmap(0, &none);
     }
-    Step("draw", SUCCEEDED(h) && !bad, h, "bad=%u first_got=0x%08x first_want=0x%08x", bad, firstGot, firstWant);
+    Step("draw", SUCCEEDED(h) && !bad, h, "pso=%s bad=%u first_got=0x%08x first_want=0x%08x", psoStream ? "stream" : "desc",
+         bad, firstGot, firstWant);
     Release(pso);
     Release(root);
     Release(sig);
@@ -861,6 +906,45 @@ int main(int argc, char **argv) {
     Step("msaa4-clear", SUCCEEDED(hm), hm);
   } else {
     Step("msaa4-clear", !msaaOk, S_OK, "skipped=1");
+  }
+
+  // oom-rt (opt-in): hold 1 GiB render targets until the first refusal; it must be E_OUTOFMEMORY with the device kept
+  if (oomRt) {
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d = TexDesc(T2, DXGI_FORMAT_R8G8B8A8_UNORM, 16384, 16384, 1, 1, RTF);
+    D3D12_CLEAR_VALUE cv = {};
+    cv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    ID3D12Resource *held[12] = {};
+    UINT made = 0;
+    HRESULT refused = S_OK;
+    for (UINT i = 0; i < 12; ++i) {
+      HRESULT h = g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv,
+                                                 IID_PPV_ARGS(&held[i]));
+      if (FAILED(h)) {
+        refused = h;
+        break;
+      }
+      ++made;
+    }
+    const HRESULT removedAtRefusal = Removed();
+    for (ID3D12Resource *&r : held) Release(r);
+    ID3D12Resource *after = nullptr;
+    D3D12_RESOURCE_DESC tiny = TexDesc(T2, DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 1, 1, RTF);
+    HRESULT ha = g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &tiny, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                &cv, IID_PPV_ARGS(&after));
+    if (SUCCEEDED(ha) && rtvHeap) {
+      D3D12_CPU_DESCRIPTOR_HANDLE h = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+      h.ptr += (SIZE_T)5 * rtvInc;
+      g_dev->CreateRenderTargetView(after, nullptr, h);
+      const float one[4] = {1, 1, 1, 1};
+      g.list->ClearRenderTargetView(h, one, 0, nullptr);
+      ha = Submit(g);
+    }
+    Release(after);
+    Step("oom-rt", (refused == E_OUTOFMEMORY || SUCCEEDED(refused)) && SUCCEEDED(removedAtRefusal) && SUCCEEDED(ha),
+         refused, "made_gib=%u refused=%d removed_at_refusal=0x%08lx after=0x%08lx", made, FAILED(refused) ? 1 : 0,
+         (unsigned long)removedAtRefusal, (unsigned long)ha);
   }
 
   for (Item &it : items) Release(it.res);
