@@ -14,6 +14,7 @@ for d in nwoas_scripts/pmu-cyc nwoas_scripts/gpupool-s274 nwoas_scripts/gpupool-
   nwoas_scripts/wifi-s258/jobs nwoas_scripts/wifi-s259 nwoas_scripts/sound-s256 nwoas_scripts/fw-power-s260 nwoas_scripts/fw-bt-s261 nwoas_scripts/fw-smbios-s262 nwoas_scripts/smbios-s262 nwoas_scripts/publish-s263 \
   port-j274/gpu/hv port-j274/wifi/bcm4378-wificx port-j274/bt/bcm4378-bthx port-j274/sound/nwoas-audio/Source research-20261118; do r $d; done
 r nwoas_scripts/apps-s282
+r nwoas_scripts/gpupool-s283
 # GPU driver fork: our patch series and notes only (upstream source is public windows-on-m1)
 mkdir -p $D/port-j274/gpu/driver-p15
 rsync -a "${EX[@]}" --exclude='drivers/' --exclude='upstream-acpi-reference/' "$S/port-j274/gpu/driver-p15/" "$D/port-j274/gpu/driver-p15/"

@@ -1,0 +1,165 @@
+File src-g262U/data/bootlogo_128.png is a unknown type while file src-g283A/data/bootlogo_128.png is a unknown type
+File src-g262U/data/bootlogo_256.png is a unknown type while file src-g283A/data/bootlogo_256.png is a unknown type
+File src-g262U/data/bootlogo_48.png is a unknown type while file src-g283A/data/bootlogo_48.png is a unknown type
+diff -ruN --exclude=build src-g262U/src/nwoas_agx_broker.c src-g283A/src/nwoas_agx_broker.c
+--- src-g262U/src/nwoas_agx_broker.c	2026-11-16 19:59:20
++++ src-g283A/src/nwoas_agx_broker.c	2026-11-27 09:41:32
+@@ -56,6 +56,7 @@
+ #include "hv_agx_gpuva_v5.h"
+ #include "hv_agx_local_reserve.h"
+ #include "hv_agx_pool_window.h"
++#include "nwoas_agx_pool_size.h" /* NWOAS g283A */
+ #include "hv_agx_power_broker.h"
+ #include "hv_agx_retained_backing.h"
+ #include "hv_agx_retained_mmio.h"
+@@ -113,8 +114,11 @@
+ 
+ static u32 log_access_n, log_hvc_n, log_refused_n;
+ 
+-#define HV_AGX_POOL_WINDOW_CAPACITY UINT64_C(0x100000000)
+-#define HV_AGX_BROKER_EXTRA_BYTES   UINT64_C(0x20000000)
++/* NWOAS g283A: the window size comes from flags bits 8..15 (nwoas_agx_pool_size.h);
++ * flags without them = UINT64_C(0x100000000), the g262U constant. cfg is the accepted config. */
++#define HV_AGX_POOL_WINDOW_CAPACITY nwoas_agx_pool_bytes(cfg.flags)
++#define HV_AGX_BROKER_EXTRA_BYTES   NWOAS_AGX_BROKER_EXTRA_BYTES_S283
++extern uint64_t vaddr_bits; /* hv_vm.c, set by hv_init() before any launcher module runs */
+ 
+ static bool overlaps(u64 a, u64 an, u64 b, u64 bn)
+ {
+@@ -146,7 +150,7 @@
+         return false;
+     }
+     /* NWOAS S251: dcp_latch_us was "reserved" (must stay 0 without the service). */
+-    if ((c.flags & ~NWOAS_AGX_CFG_FLAGS_KNOWN) ||
++    if ((c.flags & ~(NWOAS_AGX_CFG_FLAGS_KNOWN | NWOAS_AGX_CFG_POOL_UNITS_MASK)) ||
+         (!(c.flags & NWOAS_AGX_CFG_FLAG_DCP_SERVICE) &&
+          (c.dcp_latch_us || (c.flags & NWOAS_AGX_CFG_FLAG_DCP_NO_CLEAN))) ||
+         c.dcp_latch_us > NWOAS_AGX_DCP_LATCH_US_MAX) {
+@@ -169,6 +173,22 @@
+             printf(PFX "config REFUSED: scanout vINTID %u aliases an AGX hardware line\n", irq);
+             return false;
+         }
++    }
++    {   /* NWOAS g283A: launcher-chosen pool window size (no check at all for 0 units) */
++        enum nwoas_agx_pool_size_result r =
++            nwoas_agx_pool_size_check(c.flags, c.pool_window_ipa, vaddr_bits);
++        if (r != NWOAS_AGX_POOL_SIZE_OK) {
++            printf(PFX "config REFUSED: pool window size %u x 64 MiB at 0x%lx (reason %u, "
++                       "%lu-bit IPA)\n",
++                   nwoas_agx_pool_units(c.flags), c.pool_window_ipa, (unsigned)r, vaddr_bits);
++            return false;
++        }
++        if (nwoas_agx_pool_units(c.flags))
++            printf(PFX "config: G283A pool window size %lu MiB, GPU broker table wanted %lu "
++                       "system pages\n",
++                   nwoas_agx_pool_bytes(c.flags) >> 20,
++                   nwoas_agx_pool_broker_pages(nwoas_agx_pool_bytes(c.flags),
++                                               c.memory.boot.ram_size));
+     }
+     cfg = c;
+     cfg_valid = true;
+diff -ruN --exclude=build src-g262U/src/nwoas_agx_pool_size.h src-g283A/src/nwoas_agx_pool_size.h
+--- src-g262U/src/nwoas_agx_pool_size.h	1970-01-01 09:00:00
++++ src-g283A/src/nwoas_agx_pool_size.h	2026-11-27 09:40:48
+@@ -0,0 +1,101 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * NWOAS g283A: size of the AGX pool window (KMD segment 3) chosen by the launcher.
++ *
++ * Carrier: bits 8..15 of struct nwoas_agx_config.flags = window size in 64 MiB units.
++ * 0 (every launcher before S283) = 4096 MiB, the fixed g248C..g262U size, and then the
++ * hypervisor does exactly what g262U does (no new check, no new log line).  A non-zero
++ * value is refused by g262U (unknown flag bits, nwoas_agx_broker.c), so a big-window
++ * launcher can never silently get a 4 GiB window from an old hypervisor.
++ *
++ * The GPU broker table follows the window: (window + 512 MiB) / 16 KiB system pages,
++ * capped by guest RAM, as g262U computes it for its fixed 4 GiB window.
++ *
++ * Pure functions, no hardware access (host test: nwoas_scripts/gpupool-s283/hosttest).
++ * Included only by nwoas_agx_broker.c.
++ */
++#ifndef NWOAS_AGX_POOL_SIZE_H
++#define NWOAS_AGX_POOL_SIZE_H
++
++#include <stdint.h>
++
++#define NWOAS_AGX_CFG_POOL_UNITS_SHIFT 8u
++#define NWOAS_AGX_CFG_POOL_UNITS_MASK  (0xffu << NWOAS_AGX_CFG_POOL_UNITS_SHIFT)
++#define NWOAS_AGX_POOL_UNIT_BYTES      UINT64_C(0x4000000)   /* 64 MiB (KMD segment granule) */
++#define NWOAS_AGX_POOL_DEFAULT_BYTES   UINT64_C(0x100000000) /* 4096 MiB = g262U */
++#define NWOAS_AGX_POOL_MIN_BYTES       NWOAS_AGX_POOL_DEFAULT_BYTES
++#define NWOAS_AGX_BROKER_EXTRA_BYTES_S283 UINT64_C(0x20000000) /* 512 MiB = g262U */
++#define NWOAS_AGX_POOL_SYSTEM_PAGE     UINT64_C(0x4000)      /* HV_AGX_GPUVA_V5_PAGE */
++#define NWOAS_AGX_POOL_L2_BLOCK        UINT64_C(0x2000000)   /* 32 MiB: one stage-2 L3 table */
++/* vGIC frames the hypervisor emulates (hv_vgic.c DIST/REDIST/ITS for 36- and 42-bit PA). */
++#define NWOAS_AGX_POOL_VGIC36_BASE     UINT64_C(0xF00000000)
++#define NWOAS_AGX_POOL_VGIC36_END      UINT64_C(0xF20010000)
++#define NWOAS_AGX_POOL_VGIC42_BASE     UINT64_C(0x5000000000)
++#define NWOAS_AGX_POOL_VGIC42_END      UINT64_C(0x5200010000)
++
++enum nwoas_agx_pool_size_result {
++    NWOAS_AGX_POOL_SIZE_OK = 0,
++    NWOAS_AGX_POOL_SIZE_NO_IPA,    /* size given but no pool window IPA */
++    NWOAS_AGX_POOL_SIZE_TOO_SMALL, /* below 4096 MiB */
++    NWOAS_AGX_POOL_SIZE_ALIGN,     /* IPA not 32 MiB aligned */
++    NWOAS_AGX_POOL_SIZE_IPA_TOP,   /* past the stage-2 IPA range */
++    NWOAS_AGX_POOL_SIZE_VGIC,      /* overlaps the emulated GIC frames */
++};
++
++static inline uint32_t nwoas_agx_pool_units(uint32_t flags)
++{
++    return (flags & NWOAS_AGX_CFG_POOL_UNITS_MASK) >> NWOAS_AGX_CFG_POOL_UNITS_SHIFT;
++}
++
++/* Window bytes the flags ask for (0 units = the g262U default). */
++static inline uint64_t nwoas_agx_pool_bytes(uint32_t flags)
++{
++    uint32_t units = nwoas_agx_pool_units(flags);
++    return units ? (uint64_t)units * NWOAS_AGX_POOL_UNIT_BYTES : NWOAS_AGX_POOL_DEFAULT_BYTES;
++}
++
++static inline int nwoas_agx_pool_overlaps(uint64_t a, uint64_t an, uint64_t b, uint64_t bend)
++{
++    return an && bend > b && a < bend && b < a + an;
++}
++
++/* Checks only made when the launcher gave a size (units != 0); the default path stays g262U's.
++ * The overlap with guest RAM and the broker page is checked later by pool_window_select(),
++ * and an occupied stage-2 range by hv_window_prepare(), for every size. */
++static inline enum nwoas_agx_pool_size_result
++nwoas_agx_pool_size_check(uint32_t flags, uint64_t ipa, uint64_t vaddr_bits)
++{
++    uint64_t bytes = nwoas_agx_pool_bytes(flags);
++
++    if (!nwoas_agx_pool_units(flags))
++        return NWOAS_AGX_POOL_SIZE_OK;
++    if (!ipa)
++        return NWOAS_AGX_POOL_SIZE_NO_IPA;
++    if (bytes < NWOAS_AGX_POOL_MIN_BYTES)
++        return NWOAS_AGX_POOL_SIZE_TOO_SMALL;
++    if (ipa & (NWOAS_AGX_POOL_L2_BLOCK - 1))
++        return NWOAS_AGX_POOL_SIZE_ALIGN;
++    if (!vaddr_bits || vaddr_bits >= 64 || ipa >= (UINT64_C(1) << vaddr_bits) ||
++        bytes > (UINT64_C(1) << vaddr_bits) - ipa)
++        return NWOAS_AGX_POOL_SIZE_IPA_TOP;
++    if (nwoas_agx_pool_overlaps(ipa, bytes, NWOAS_AGX_POOL_VGIC36_BASE, NWOAS_AGX_POOL_VGIC36_END) ||
++        nwoas_agx_pool_overlaps(ipa, bytes, NWOAS_AGX_POOL_VGIC42_BASE, NWOAS_AGX_POOL_VGIC42_END))
++        return NWOAS_AGX_POOL_SIZE_VGIC;
++    return NWOAS_AGX_POOL_SIZE_OK;
++}
++
++/* System pages of the GPU broker table for a window (g262U: 294912 for 4 GiB). */
++static inline uint64_t nwoas_agx_pool_broker_pages(uint64_t window_bytes, uint64_t ram_bytes)
++{
++    uint64_t wanted = (window_bytes + NWOAS_AGX_BROKER_EXTRA_BYTES_S283) / NWOAS_AGX_POOL_SYSTEM_PAGE;
++    uint64_t ram_pages = ram_bytes / NWOAS_AGX_POOL_SYSTEM_PAGE;
++    return wanted < ram_pages ? wanted : ram_pages;
++}
++
++/* Stage-2 L3 tables hv_window_prepare() allocates for the window. */
++static inline uint64_t nwoas_agx_pool_l3_tables(uint64_t window_bytes)
++{
++    return window_bytes / NWOAS_AGX_POOL_L2_BLOCK;
++}
++
++#endif
