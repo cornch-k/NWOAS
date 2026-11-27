@@ -1,0 +1,82 @@
+diff -ru m1n1-gpu-hv2-s287/src-g287B/src/display.c m1n1-gpu-hv2-s288/src-g288A/src/display.c
+--- m1n1-gpu-hv2-s287/src-g287B/src/display.c	2026-11-27 23:13:53
++++ m1n1-gpu-hv2-s288/src-g288A/src/display.c	2026-11-27 23:23:31
+@@ -1200,6 +1200,7 @@
+     bool fail_no_display; /* the last power-on sequence ended at "no display reported" */
+     u64 headless_enters, headless_leaves;
+     u32 refuse_logs; /* NWOAS g286B */
++    u64 dpalt_work_next; /* NWOAS g288A */
+ } nwsvc;
+ 
+ /* NWOAS g286A: enter the no-monitor state (only called with headless_ok). */
+@@ -1346,7 +1347,9 @@
+ 
+ bool display_nwoas_svc_available(void)
+ {
+-    return has_dcp && display_is_external && !display_is_dptx;
++    /* NWOAS g288A: the USB-C DP alt mode output (dcpext + ATC PHY 1, brought up before the
++     * guest starts by P_HV_NWOAS_USBC op 1) is served like the HDMI one */
++    return has_dcp && display_is_external && (!display_is_dptx || nwoas_dpalt_on);
+ }
+ 
+ void display_nwoas_svc_configure(u32 latch_us, bool clean)
+@@ -1961,6 +1964,16 @@
+ {
+     if (nwsvc_owner != 2 || !iboot || !nwsvc.cmd)
+         return;
++    /* NWOAS g288A: with the USB-C output DCP calls the AP on the DP port endpoint (link
++     * retraining).  While an iBoot command is polled those calls are served by the poll
++     * itself (afk_epic_poll runs the other endpoints' handlers); while the endpoint is idle
++     * nothing reads the mailbox, so do it here every 10 ms. */
++    if (nwoas_dpalt_on && dcp && !nwsvc.watch_active && !nwsvc.reconnecting && !nwsvc_seq_busy() &&
++        !nwsvc.present_active && !nwsvc.quiescing &&
++        (!nwsvc.dpalt_work_next || timeout_expired(nwsvc.dpalt_work_next))) {
++        nwsvc.dpalt_work_next = timeout_calculate(10000);
++        dcp_work(dcp);
++    }
+     if (nwsvc.reconnecting) {
+         int r = nwsvc_seq_step();
+         if (r == 0)
+@@ -2541,7 +2554,8 @@
+ /* ---- NWOAS g287A (S287): USB-C DisplayPort alt mode probe, proxy request P_HV_NWOAS_USBC ----
+  * Only meant for the idle proxy (no guest running).  op:
+  *   0  print the ATC PHY 1 state (read only)
+- *   1  a0 bit 0 = plug upside down.  Select the dcpext + ATC PHY 1 output and run the stock
++ *   1  a0 bit 0 = plug upside down, bit 1 (g288A) = ask for 1920x1080@60 instead of the
++ *      monitor's preferred mode (what the guest's surfaces are).  Select the dcpext + ATC PHY 1 output and run the stock
+  *      display_configure(): PHY in DP mode, dcpext started, DP port service connected (link rate
+  *      callbacks go to nwoas_atcphy.c, the crossbar is selected at "did change link config"),
+  *      HPD / mode list, mode set, the m1n1 framebuffer shown.  Returns (hpd << 32) | (timing
+@@ -2567,7 +2581,15 @@
+             }
+             nwoas_dpalt_flipped = a0 & 1;
+             nwoas_dpalt_on = true;
+-            ret = display_configure(NULL);
++#if defined(NWOAS_AGX) && NWOAS_AGX
++            /* NWOAS g288A: the display service keeps this DCP, and its takeover would have
++             * raised the DVA window for the 952 MiB pool before starting DCP (dcp.c) */
++            if (a0 & 2) {
++                extern u64 nwoas_dcp_iova_end;
++                nwoas_dcp_iova_end = 0x60000000;
++            }
++#endif
++            ret = display_configure((a0 & 2) ? "1920x1080@60" : NULL);
+             printf("NWOAS-USBC S287 display_configure() = %d (dcp %s, iboot %s, dptx %d)\n", ret,
+                    dcp ? "up" : "DOWN", iboot ? "up" : "DOWN", display_is_dptx);
+             if (!iboot) {
+@@ -2582,6 +2604,15 @@
+                    (hpd > 0 && timing_cnt > 0 && ret >= 0) ? "PASS (monitor seen by dcpext)"
+                                                          : "FAIL (no monitor reported)",
+                    hpd, timing_cnt, color_cnt, ret);
++            if (hpd > 0 && timing_cnt > 0) { /* NWOAS g288A: the whole mode list, once */
++                dcp_timing_mode_t *tm;
++                int n = dcp_ib_get_timing_modes(iboot, &tm);
++                if (n > 0)
++                    nwsvc_log_timing_modes(tm, n);
++                printf("NWOAS-USBC S288 mode now %lux%lu stride %lu (boot args), asked 1080p=%lu\n",
++                       cur_boot_args.video.width, cur_boot_args.video.height,
++                       cur_boot_args.video.stride, (a0 >> 1) & 1);
++            }
+             if (hpd < 0)
+                 return (u64)(s64)hpd;
+             return ((u64)(hpd > 0) << 32) | ((u64)(timing_cnt & 0xffff) << 16) | (color_cnt & 0xffff);

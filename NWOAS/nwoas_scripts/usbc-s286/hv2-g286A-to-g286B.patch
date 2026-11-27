@@ -1,0 +1,47 @@
+diff -ru m1n1-gpu-hv2-s286/src-g286A/src/display.c m1n1-gpu-hv2-s286/src-g286B/src/display.c
+--- m1n1-gpu-hv2-s286/src-g286A/src/display.c	2026-11-27 23:01:02
++++ m1n1-gpu-hv2-s286/src-g286B/src/display.c	2026-11-27 23:12:10
+@@ -1181,6 +1181,7 @@
+     bool headless_ok, headless;
+     bool fail_no_display; /* the last power-on sequence ended at "no display reported" */
+     u64 headless_enters, headless_leaves;
++    u32 refuse_logs; /* NWOAS g286B */
+ } nwsvc;
+ 
+ /* NWOAS g286A: enter the no-monitor state (only called with headless_ok). */
+@@ -1751,6 +1752,17 @@
+                                           .width = NWOAS_DMODE_DEFAULT_W,
+                                           .height = NWOAS_DMODE_DEFAULT_H,
+                                           .fps = NWOAS_DMODE_DEFAULT_FPS};
++        /* NWOAS g286B: the launcher (usbc-s286/headless_fb_module.py) tells the guest a
++         * 1920x1080 framebuffer at the same base when /vram is large enough, so that Windows
++         * starts with the panel size the service stands with (g286A: Windows saw the
++         * 640x1136 placeholder, its presents did not fit the virtual panel and were refused).
++         * Describe the POST framebuffer the same way here. */
++        if (fb_size >= (u64)NWOAS_DMODE_DEFAULT_W * 4 * NWOAS_DMODE_DEFAULT_H) {
++            nwsvc.fb.width = NWOAS_DMODE_DEFAULT_W;
++            nwsvc.fb.height = NWOAS_DMODE_DEFAULT_H;
++            nwsvc.fb.stride = NWOAS_DMODE_DEFAULT_W * 4;
++            nwsvc.fb.bytes = (u64)nwsvc.fb.stride * nwsvc.fb.height;
++        }
+         if (nwsvc.fb.width > NWOAS_DMODE_DEFAULT_W)
+             nwsvc.fb.width = NWOAS_DMODE_DEFAULT_W;
+         if (nwsvc.fb.height > NWOAS_DMODE_DEFAULT_H)
+@@ -2048,8 +2060,16 @@
+      * broker already checked it against the native 1920x1080). */
+     if (!nwsvc.tmode.width || !nwsvc.tmode.height || dst_w > nwsvc.tmode.width ||
+         dst_h > nwsvc.tmode.height || dst_x > nwsvc.tmode.width - dst_w ||
+-        dst_y > nwsvc.tmode.height - dst_h)
++        dst_y > nwsvc.tmode.height - dst_h) {
++        /* NWOAS g286B (log only): this refusal was silent in g286A */
++        if (nwsvc.refuse_logs < 8) {
++            nwsvc.refuse_logs++;
++            printf("display: NWOAS-DCP-S286 present REFUSED: %ux%u at %u,%u does not fit the "
++                   "%ux%u panel (source %ux%u)\n",
++                   dst_w, dst_h, dst_x, dst_y, nwsvc.tmode.width, nwsvc.tmode.height, width, height);
++        }
+         return false;
++    }
+     nwsvc.pending = (struct nwsvc_surface){.iova = iova,
+                                            .pa = pa,
+                                            .bytes = bytes,

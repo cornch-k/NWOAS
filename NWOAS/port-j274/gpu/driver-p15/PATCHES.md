@@ -1793,3 +1793,1484 @@ WARP에서 `caps`: FL 12_1, SM 6.6, 바인딩 3·타일 3·힙 2단계, Enhanced
 - typeless로 만든 RGBA16F 렌더 버퍼(저장 `R16G16B16A16_UNORM`)에 FLOAT 뷰로 그린 결과가 맞는지 [가설: Mesa d3d10umd와 같은 방식이라 맞을 것].
 - 16384² 렌더 타깃이 풀(승인 한도 3,840 MiB)에 들어가는지, 아니면 `E_OUTOFMEMORY`인지(둘 다 과제 C를 채움).
 - x64(에뮬레이션)의 2786 실패(`0xC0000005`)가 같은 원인이었는지(같은 UMD 코드가 x64 DLL에도 있음).
+
+## P54 차례 2 (판 2789) — Godot D3D12 그림이 비는 자리를 가르는 시험·영수증·스위치, 배치 1D 크기, 그리기 영수증 줄이기
+
+결론: **Godot D3D12 그림이 배경색만 나오는 원인은 아직 확정하지 못했습니다(원인 미확정).** 코드와 2788 추적으로 갈래를 좁혔지만, 남은 갈래 가운데 어느 것인지 가를 실기 자료가 없어서 동작을 바꾸는 고침은 넣지 않았습니다(추측으로 고치지 않음). 대신 이번 판은 한 번의 실기로 그 갈래를 가르도록 세 가지를 넣었습니다.
+- 시험 프로그램에 Godot와 같은 상태로 그리고 다시 읽는 단계 22개(`g-*`, `godot_stages.inc`). 단계마다 읽은 화소 값을 찍고, 그리기가 보이지 않으면 FAIL입니다.
+- Godot 실행이 실제로 쓴 상태를 남기는 영수증 둘: `measure-d3d12-pso-state`(처음 64개 PSO), `measure-d3d12-draw-state`(셰이더·RTV 수·DSV 형식 조합마다 첫 그리기, 최대 64줄).
+- 상태를 하나씩 바꿔 보는 진단 스위치 `APPLE_AGX_D3D12_DIAG`(기본 0 = 바꾸지 않음).
+
+확정한 것은 두 가지이고 고쳤습니다.
+- **배치 1D 텍스처의 크기(2788 G1 `placed-1d`):** 원인은 1D 배치 형식 목록이 `R32_UINT`·`R8G8B8A8_UNORM` 둘뿐이었던 것입니다(아래 B). WARP에서 `size_sane=1`, 55/55입니다.
+- **추적 폭주:** 받아들인 그리기마다 한 줄씩이던 `measure-d3d12-draw`를 처음 64개와 65536번째마다로 줄였습니다(아래 C).
+
+[빌드만, 실기 전]
+
+### A. 그림이 비는 원인 — 지금 아는 것과 남은 갈래
+
+2788 forward_plus 추적(`P54-HW-RESULTS.md` 2차, `apps-s282/runs/D8-godot-draw-receipts-*.txt`)에서 코드로 읽은 것:
+
+| 관찰 | 뜻 | 근거 |
+|---|---|---|
+| `measure-d3d12-draw` 앞 6칸 `0 00003000 1 0 4 2` 등 | 거절 사유 0, 인덱스 12288개, 인스턴스 1, **RTV 0개**, 삼각형 목록, 16비트 인덱스 | 영수증 칸: `agx_d3d12_ddi.cpp` `RecordDraw`(2788 트리 6300) |
+| RTV 0개 그리기(약 42만)의 PS 태그는 모두 `38203963` | 깊이만 쓰는 패스(그림자·깊이 선행 패스) | 같은 칸 7 |
+| RTV 3개 그리기(약 5.9만, 프레임당 약 370)의 PS 태그 `eb0d061f` | Godot 불투명 색 패스: `blend_state_color_opaque = create_disabled(3)` | Godot `scene_shader_forward_clustered.cpp` 350 |
+| 성능 사유 `submit ####x### dmany ca lZ zy` | 1280×720에 그리기가 100개 넘게 든 배치, 색 0 지우기, 깊이 불러오기 | 사유 문자열: `mesa/scripts/native-asahi-batch-lifecycle.py` 568~593 |
+| `submit ####x### dmany cZS l- zy` | 깊이·스텐실을 지우고 많이 그리는 배치(깊이 선행 패스) | 같음 |
+| `0 00000003 1 1 4 0`(프레임당 1) | 인덱스 없는 3정점 그리기 = 전체 화면 톤매핑 | |
+| 캡처 색 #334d73 | 시험 장면의 배경색 Color(0.2, 0.3, 0.45)를 0~255로 그대로 옮긴 값. Godot는 3D 버퍼를 선형 값으로 지우고 톤매핑이 sRGB로 되돌리므로, **톤매핑 패스는 그려졌고 그것이 읽은 3D 버퍼에 지우기 색만 있었다**고 봅니다 [추론: 톤매핑 패스의 출력 지우기 값은 확인하지 않음] | Godot `main.gd` 배경색 |
+
+그래서 톤매핑이 쓰는 것(DXIL 셰이더, 루트 상수, 텍스처 SRV 표, 인덱스 없는 그리기, RGBA16F 읽기)은 용의선상에서 내려갑니다. 남은 갈래는 3D 그리기만 쓰는 것이고, 갈래마다 가르는 것을 넣었습니다.
+
+| 갈래 | 왜 의심하는가 (코드) | 가르는 것 |
+|---|---|---|
+| Forward+ 색 패스의 깊이 EQUAL | Godot는 깊이 선행 패스 뒤 불투명 색 패스를 **EQUAL**로 그림(`scene_shader_forward_clustered.cpp` 451~457). 두 패스는 다른 VS 변형이라 위치가 조금만 달라도 전부 탈락. 우리 쪽은 비교 함수를 그대로 넘김(`mesa/winsys/agx_d3d12_windows.cpp` 3872~3879, 4145). Mobile도 비었으므로 이것 하나로 둘 다 설명되지는 않음 | `g-prepass-equal`, DIAG `0x2` |
+| 역방향 깊이(지우기 0, GREATER_EQUAL) | Godot 깊이 기본 비교(같은 파일 359) | `g-depth-reverse-d32/-d24s8/-d32s8`, `g-mobile`, DIAG `0x1` |
+| 깊이 형식 | Forward+는 D32S8, Mobile은 D24S8(`render_scene_buffers_rd.cpp` 816~817). Asahi는 Z24를 Z32F로 옮겨 다룸(Mesa `agx_pipe.c` 2496~2497 `U_TRANSFER_HELPER_Z24_IN_Z32F`) | 같은 세 단계 |
+| **동적 지속 버퍼** | Godot 4.7은 장면 데이터·인스턴스 데이터를 UPLOAD 힙 버퍼에 두고 **만들 때 한 번만 Map한 채** 프레임마다 쓰며(`rendering_device_driver_d3d12.cpp` 903~911, 946~955), 루트 CBV·SRV로 `주소 + 크기 × 프레임`을 묶음(4851~4862). 톤매핑은 이것을 쓰지 않음. 우리 UMD는 CPU가 보는 힙을 사설 사본 + 쓰기 감시로 두고 **제출이 묶은(`CopyHeld`) 칸만** 제출 때 올림(`render-admission/umd/src/umd_gpuva_windows.c` 1388~1500, 1934~1990) | **`g-dynamic-persistent`**(한 번 Map, 프레임 셋, 두 프레임이 동시에 GPU에 있음) |
+| 컬링·앞면 | `rast.front_ccw = desc->FrontCounterClockwise`(4161), 뷰포트 y 뒤집기(5118) | `g-cull`, DIAG `0x4` |
+| 시저 | `rast.scissor = 1`, 시저는 목록 상태(`RSSetScissorRects`) | `g-viewport-scissor`, DIAG `0x10` |
+| 렌더 타깃 3개, 빈 RTV | 위 표 | `g-mrt3`, `g-mrt3-null` |
+| 정점 입력 | Godot는 요소마다 `TEXCOORD` + 위치 번호, 없는 속성은 기본 버퍼(`rendering_device_driver_d3d12.cpp` 1987~2003, 4991~5001) | `g-index16`, `g-index32-base`, `g-stride0`, `g-instanced`, `g-vs-structured` |
+| 샘플 마스크·쓰기 마스크 | Godot `SampleMask`(5229~5231) | DIAG `0x8`, `pso-state` 칸 3·9 |
+| 표 안의 CBV | Godot 균일 집합의 UBO(3503~3514) | `g-dynamic-persistent`의 표 CBV |
+
+남는 틈: Godot의 3D 셰이더는 DXIL(SM 6)이고 시험 프로그램은 DXBC(SM 5.1)입니다. 시험 단계가 모두 PASS인데 Godot만 비면, `pso-state`·`draw-state` 영수증과 DIAG 실행이 다음 차례의 자료입니다.
+
+### B. 배치 1D 텍스처 크기 (확정, 고침)
+
+| 단계 | 코드 (이번 트리) | 2788에서 |
+|---|---|---|
+| 앱의 `GetResourceAllocationInfo`(64×1, `R8G8B8A8_TYPELESS`) | DDI `CheckResourceAllocationInfo`의 1D 갈래 `agx_d3d12_ddi.cpp` 2097~2105 → `LineLayoutInfo` 1963~1975 → `AgxD3d12QueryTexture1DArrayLayout` → `texture1d_template` | |
+| `texture1d_template` | 2788까지 `format != R32_UINT && format != R8G8B8A8_UNORM`이면 거절 | typeless 형식이라 거절 → `ResourceDataSize = ~0`, 배치 `UNDEFINED` |
+| 런타임 | 그 값을 64 KiB로 내림한 `0xffffffffffff0000`을 앱에 돌려주고, 그 크기의 배치를 `E_INVALIDARG`로 거절 | G1 `placed-1d size=18446744073709486080 align=65536 hr=0x80070057` |
+
+고침: `mesa/winsys/agx_d3d12_windows.cpp` 2150~2163. 형식 목록을 없앴습니다. 같은 함수의 남은 검사(한 텍셀 4바이트 비압축, `block_bytes(physical) != 4`이면 거절)와 뒤의 단계별 길이 검사(`4ull * w`)가 이미 4바이트 텍셀을 전제로 하므로, 4바이트 형식이면 모두 같은 배치를 받습니다(typeless는 Mesa `FormatTranslate`가 UNORM 저장으로 바꿈).
+
+남은 것: 1D 텍스처의 SRV·UAV는 뷰 형식이 자원 형식과 다르면 여전히 빈 칸입니다(`agx_d3d12_ddi.cpp` 3284~3293, 3430~3442의 reason 6). 그래서 typeless 1D는 **생성만 됩니다**. Godot 시작 때는 1D 텍스처가 없어서 이번에는 바꾸지 않았습니다.
+
+시험 프로그램: `Place()`가 크기 0 또는 1 GiB 초과를 시험 프로그램 자신의 코드 `0xa0540001`로 거절하고, 줄에 `size_sane=0|1`을 찍습니다. 2788 실기의 1/33 실패는 이제 `size_sane=0`으로 바로 보입니다.
+
+### C. 그리기 영수증 줄이기
+
+`agx_d3d12_ddi.cpp` 6422~6433: 받아들인 그리기의 `measure-d3d12-draw`는 프로세스마다 처음 64개와 65536번째마다만 씁니다. 여덟째 칸이 몇 번째인지입니다(칸 수 7 → 8). 거절한 그리기는 모두 씁니다. `APPLE_AGX_D3D12_DRAW_RECEIPTS=all`이면 예전처럼 하나씩 씁니다(6328~6335). 다른 `reject-*` 줄은 바꾸지 않았습니다. 2788 Godot 추적 563,747줄 가운데 494,784줄이 이 줄이었으므로, 같은 실행이면 약 7만 줄 남짓이 남아야 합니다 [계산].
+
+### D. 새 영수증과 진단 스위치
+
+| 무엇 | 파일:줄 | 내용 |
+|---|---|---|
+| `measure-d3d12-pso-state` | `agx_d3d12_ddi.cpp` 5498~5545 (`CompileGraphics`) | 처음 64개 그래픽 PSO: PS 태그, 깊이 켬·쓰기·스텐실·깊이 자르기·앞면 CCW·컬링·채우기, 깊이 비교, 샘플 마스크, RT 수·표본·스트립 끊기, RTV0~2·DSV 형식, 쓰기 마스크·섞기, 입력 요소 수와 요소 0~3의 형식·슬롯·오프셋·인스턴스, DIAG 값 |
+| `measure-d3d12-draw-state` | 같은 파일 6316~6383 | (PS 태그, RTV 수, DSV 형식) 조합마다 첫 그리기: 뷰포트, 깊이 범위, 시저, RTV0~2 형식, DSV, VB0·VB1 보폭·오프셋, 인덱스 크기·오프셋, 시작 인덱스, base vertex, 인스턴스, 정점 수, VS·PS에 실제로 묶인 CBV·SRV·UAV·샘플러 수(`ResolveRoot` 뒤) |
+| `APPLE_AGX_D3D12_DIAG` | 119~126(읽기), 5498~5512(PSO), 7296(재생의 시저) | `0x1` 깊이 시험 끔, `0x2` EQUAL → GREATER_EQUAL, `0x4` 컬링 끔, `0x8` 샘플 마스크·RT 쓰기 마스크 모두 켬, `0x10` 시저 없음. 진단 전용이며 기본 0 |
+
+칸의 뜻은 `P54-HW-REQUEST.md` 3장의 표에 있습니다.
+
+### E. 시험 프로그램 `g-*` 단계 (`nwoas-tests/p54-d3d12-godotinit/godot_stages.inc`)
+
+모두 64×64 렌더 타깃에 그리고 화소를 다시 읽어 비교합니다. 정점·인덱스·기본 속성·인스턴스 버퍼는 Godot(D3D12MA)처럼 `ALLOW_ONLY_BUFFERS` 힙에 배치하고 복사로 채웁니다. 렌더 타깃·깊이는 typeless로 RT/DS 힙에 배치합니다. 루트 시그니처는 1.1이고 `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`입니다(Godot 컨테이너 751).
+
+| 단계 | 하는 일 | 통과 |
+|---|---|---|
+| `g-setup` | 힙·셰이더·루트 시그니처·버퍼 | PASS |
+| `g-index16`, `g-index32-base` | 정점 버퍼 + 입력 배치, 16비트 / 32비트 인덱스(start index 6, base vertex 4) | 가운데 녹색, 모서리 지우기 색 |
+| `g-stride0` | 없는 속성을 보폭 0 버퍼로(Godot 기본 버퍼) | 빨강 |
+| `g-instanced` / `g-vs-structured` | 인스턴스 정점 데이터 4개 / VS의 `StructuredBuffer` 인스턴스 2개 | 사분면 넷 / 좌우 |
+| `g-rgba16f`, `g-r11g11b10` | Godot 색 형식(typeless + FLOAT 뷰), 1/64 오차 | 지정 색 |
+| `g-depth-less` | 지우기 1, LESS | 녹색 |
+| `g-depth-reverse-d32/-d24s8/-d32s8` | 지우기 0(+스텐실), GREATER_EQUAL, 쓰기 | 녹색 |
+| `g-prepass-equal` | RTV 0개 깊이 선행 패스(GREATER_EQUAL, 쓰기, D32S8) 뒤 다른 VS 변형으로 EQUAL·쓰기 없음 | 가까운 것 녹색, 먼 것 파랑 |
+| `g-mobile` | D24S8 한 패스, 지우기 0, GREATER_EQUAL 쓰기 | 녹색 |
+| `g-mrt3`, `g-mrt3-null` | 렌더 타깃 3개 / RTV 1·2가 빈 칸(Godot의 빈 RTV) | 각 색 |
+| `g-viewport-scissor` | 뷰포트 (16,16,32,32), 시저 (20,20)-(40,40) | 안만 빨강 |
+| `g-blend` | SRC_ALPHA / INV_SRC_ALPHA | 섞인 색 |
+| `g-cull` | 시계 방향 + BACK(보임), CCW 앞면 + BACK(안 보임), CCW 앞면 + FRONT(보임) | 셋 다 맞음 |
+| `g-tonemap` | RGBA16F에 (3, 1, .25) → 전체 화면 패스가 SRV 표로 읽어 x/(1+x) | (.75, .5, .2) |
+| `g-dynamic-persistent` | UPLOAD 버퍼 한 번 Map, 프레임 k가 `k × 256`(장면 데이터)·`768 + k × 256`(인스턴스)에 써서 루트 CBV·루트 raw SRV로 묶고 표 CBV(DEFAULT 버퍼)가 위치를 더함. 프레임 0·1은 연달아 제출(1의 데이터는 0을 제출한 뒤 씀), 2는 둘이 끝난 뒤 | 빨강·녹색·파랑 |
+| `g-msaa-resolve` | 4x 그리기 → 해결 | 녹색(4x를 알리지 않으면 건너뜀) |
+
+처음 짠 판은 사각형 감기 방향을 반대로 적어 WARP에서 그리기 단계가 모두 FAIL이었습니다(`build-logs/p54t2-probe-dev-run1.txt`, `g-cull`의 `ccw-back`만 보임). D3D의 앞면은 렌더 타깃(y가 아래로)에서 시계 방향이라 인덱스를 `0,2,1,0,3,2`로 고친 뒤 모두 PASS입니다. 시험 프로그램의 오류였고 드라이버와는 상관없습니다.
+
+### Godot 요구 표 (차례 1의 C에 더함)
+
+| Godot가 쓰는 것 | 2788 | 2789 |
+|---|---|---|
+| 배치 1D 텍스처(typeless) | 할당 정보 거절 → 배치 실패 | 생성됨(B). 다른 형식의 뷰는 아직 빈 칸 = **생성만 됨** |
+| 동적 지속 버퍼(UPLOAD 힙 한 번 Map, 루트 CBV·SRV, 프레임 오프셋) | 실기 미확인 | 시험 `g-dynamic-persistent` |
+| Forward+ 깊이 선행 패스 + EQUAL, D32S8 | 실기 미확인 | `g-prepass-equal`, DIAG `0x2` |
+| Mobile D24S8 역방향 깊이 | 실기 미확인 | `g-mobile`, `g-depth-reverse-d24s8` |
+| 불투명 색 패스의 렌더 타깃 3개 | 실기 미확인 | `g-mrt3`, `g-mrt3-null` |
+| 받아들인 그리기의 추적 줄 | 그리기마다 1줄 | 처음 64 + 65536번째마다 |
+
+### 빌드 기록
+
+`build-p54.sh`(기본 판 2789)를 처음부터 한 번(실행 이름 `j274p54-11271217`, 2026-11-27 12:17~12:28): 16단계 모두 rc=0, prlctl 재시도 없음. DriverVer 30.0.2789.0, KMD `warning C` 92 · `error C` 0, STAMPINF/INF2CAT/SIGN 0, `Package versions coherent: 30.0.2789.0`, INFVERIF_RC 1627·`ERROR(1322)` 넷(2788과 같음), ICD `screen=78 context=148`·`COMPILE_PASS 26 warnings=69`·`EXPORTS_DRV 19/19`·내보내기 51개. UMD 셋(ARM64·x64·x86)에 `measure-d3d12-pso-state`, `measure-d3d12-draw-state`, `APPLE_AGX_D3D12_DIAG`, `APPLE_AGX_D3D12_DRAW_RECEIPTS` 문자열이 있음(`strings`). 결과물 `vm-share/media/nwoas/out/j274-full-20261127-1217-p54`, 단계 기록 `build-logs/p54-20261127-1217-p54-step*.log`, 전체 출력 `build-logs/p54t2-full-run.txt`.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18406400 | `ad57a6518fb7a1b2fab3d155ce9ab27807168b9f2316a0ce974d91a1a4eac656` |
+| AppleAgxRenderAdmission.sys | 654096 | `35cdf55ba2a81e5d311d82c97fc72328bbc0774641509b35c7ea3db1b8aab8fa` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `1c39f3090bdf198df4d9367693477e31a4fa07098aad0f5f8728652426e6cfa9` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13541888 | `a20915d40df5ff76079ad5138c5ee12f4d39da0b9f6ad328e4353c3effbc9bcf` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14110208 | `b187092e213b820f551c989d2cba5349d16913b19a6e362e3ac8157433b2264c` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13754368 | `fe9f1df19bc83106ef85033d2b1c5640caf8f29009c1199d39294bb650a7ae57` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `fe842690b165b93d4dbc353120483446cd73a41af9306559a493b20b0a9dcf57` |
+| appleagxrenderadmission.cat | 5101 | `dc530a5236345f3f275bb5d35bdf09ebca978220ea871058cb72761626e91154` |
+| nwd3d12_godotinit-arm64.exe (결과물 폴더 맨 위, 패키지 밖) | 203264 | `0cc588262475ef1c90746f31bf970a048dad529512f224be822bf7f7f949839b` |
+| nwd3d12_godotinit-x64.exe | 208896 | `a313020166fa0c28bb000bc27f278436de6d69d0d9c742872c9d53efd5bbc412` |
+| nwgl_probe.exe (P53, 소스 그대로) | 292352 | `703877c609e8e60da061ed9821b12c24c5e3448317bcee29e125884b3e46678e` |
+| nwd3d11_copy-arm64.exe (P49) | 165376 | `eb11cf56c9e97bfcab59f0200b735fea79624cb9a00d51d94366fe61ef192d69` |
+| nwd3d11_copy-x64.exe (P49) | 179712 | `785524b2f59c9054ab3a3b81010fff2018a01085618717ab7ffe09ab39b863b1` |
+
+`P54-driver.diff`는 바탕 2787(커밋 777bb6a의 `drivers/`) 대비 차례 1·2를 합한 차이입니다(`git diff 777bb6a -- drivers/`).
+
+### 시험 프로그램 (VM에서 돈 것만 확인)
+
+패키지의 시험 프로그램을 VM 로그인 사용자 세션에서 `--warp --timeout 240`으로 돌렸습니다(전문 `build-logs/p54t2-probe-vm-warp.txt`). arm64·x64 모두 `passed=55 failed=0 removed=0x00000000 result=PASS`이고, `placed-1d size_sane=1 size=4096`, `g-dynamic-persistent` 세 프레임이 모두 제 색이었습니다. **VM에는 우리 드라이버가 없으므로 이것은 시험 프로그램이 맞게 짜였다는 확인일 뿐입니다.** 2789 UMD의 새 코드(1D 형식, 영수증, 스위치)는 한 번도 돌지 않았습니다.
+
+### VM에서 일어난 일
+
+`build.ps1 -Hardware`(VM의 Parallels D3D12 어댑터로도 실행)를 `g-*` 단계가 든 판으로 돌리자 Parallels가 VM을 두 번 일시 중지했습니다. VM 기록(`parallels.log` 2026-11-27 12:00:09)은 `Suspend on host graphics crash`입니다. 두 번 모두 `prlctl resume`으로 다시 켰고, 그 뒤로는 WARP로만 돌렸습니다. `build.ps1` 머리 주석에 "Parallels 빌더에서는 `-Hardware`를 쓰지 말 것"을 적었습니다. 개발 중 VM 폴더 `C:\agx\p54-godotinit-dev4`, `-dev5`는 출력을 `build-logs/p54t2-probe-vm-dev4-runs.txt`·`-dev5-runs.txt`로 옮긴 뒤 지웠습니다(이번에 만든 빌드 중간물). dev4 기록에 든 `run-*-hw.txt`의 실패는 감기 방향을 고치기 전 판의 Parallels 실행입니다.
+
+### 아직 모르는 것 (`P54-HW-REQUEST.md`)
+
+- 실기에서 처음 FAIL인 `g-*` 단계가 무엇인지. 그것이 고칠 자리를 정합니다.
+- Godot의 `pso-state`·`draw-state` 값(깊이 비교, DSV 형식, 시저, 묶인 칸 수).
+- DIAG `0x1`·`0x2`·`0x4`·`0x8`·`0x10` 가운데 Godot 캡처를 4,334바이트가 아니게 만드는 값이 있는지.
+- 시험 단계가 모두 PASS인데 Godot만 빈다면, DXIL 경로(Godot의 SM 6 셰이더)와 시험 프로그램(DXBC)의 차이가 남은 갈래입니다.
+
+## P54 차례 3 (판 2790) — Godot의 실제 셰이더를 받는 진단 스위치, DXIL(SM 6) 시험 단계, 3D 버퍼 뒤의 경로 시험
+
+결론: **원인은 아직 미확정이고, 그래서 동작을 바꾸는 고침은 이번에도 넣지 않았습니다.** 2789 실기(`P54-HW-RESULTS.md` 3차)가 갈래를 크게 줄였습니다.
+- 깊이 시험을 끄거나(DIAG `0x1`) EQUAL을 바꾸고(`0x2`) 컬링·마스크·시저를 풀어도(`0x4`·`0x8`·`0x10`) Godot 캡처는 그대로 4,334바이트였습니다. **그래서 깊이·컬링·마스크·시저는 원인이 아닌 것으로 봅니다. 다만 스위치가 Godot 프로세스에 실제로 들어갔는지는 아직 확인 전입니다**(결과 파일의 `pso-state`는 DIAG=0 실행 것뿐; 들어갔다면 그 실행의 `pso-state` 끝 칸이 그 값이고, `0x2`에서 `eb0d061f`의 깊이 비교 칸이 7이어야 함 — 요청서 3장).
+- 시험 프로그램의 DXBC(SM 5.1) 단계 55개는 실기에서 모두 통과했습니다.
+- 그래서 남은 것은 **Godot 색 패스의 그리기가 RT0에 화소를 하나도 쓰지 않는 경로**이고, 후보는 DXIL 셰이더(정점 입력, VS의 위치 계산, PS 출력 대응)입니다. 같은 DXIL이라도 톤매핑 패스는 보입니다.
+
+이번 판이 넣은 것:
+- **DIAG `0x20`:** UMD가 PSO를 만들 때 받은 셰이더 코드를 파일로 떨굽니다. Godot의 실제 DXIL을 받기 위해서입니다(B).
+- **DXIL 단계 5개(`x-sm6-*`):** Windows SDK의 dxc로 빌드 때 컴파일해 exe에 넣었습니다(C).
+- **3D 버퍼 뒤의 경로 단계 4개(`c-*`):** R11G11B10·RGBA16F의 샘플링 SRV 읽기, 자원 상태 전환과 복사, 스왑체인 뒤 버퍼(D).
+
+시험 프로그램은 VM의 WARP에서 arm64·x64 모두 65/65입니다. 우리 드라이버가 아니므로 [빌드만, 실기 전]입니다.
+
+### A. 2789 영수증 풀이 — 그리기가 화면 밖·면적 0·깊이 범위 밖인가
+
+**아닙니다.** 칸 정의(`agx_d3d12_ddi.cpp` 차례 2의 `DrawStateReceipt`·`CompileGraphics` 영수증, 칸 순서는 `P54-HW-REQUEST.md` 3장)대로 풀면, 색 패스의 상태는 정상 범위 안입니다.
+
+색 패스 `draw-state`(PS 태그 `eb0d061f`, 2789 실기 원문):
+
+| 칸 | 값 | 뜻 | 판정 |
+|---|---|---|---|
+| 1~4 뷰포트 | 0, 0, 0x500, 0x2d0 | 0, 0, 1280, 720 | RT와 같은 크기 |
+| 5·6 깊이 범위×1000 | 0, 0x3e8 | MinDepth 0, MaxDepth 1.0 | 정상(×1000으로 적는 칸이라 1000) |
+| 7~10 시저 | 0, 0, 0x500, 0x2d0 | 화면 전체 | 정상 |
+| 11~14 RTV | 3; 0x0a, 빈 칸, 빈 칸 | RT0 = R16G16B16A16_FLOAT, RT1·RT2는 Godot의 빈 RTV | |
+| 15 DSV | 0x1407 | 종류 7(DSV) \| 형식 0x14 = D32_FLOAT_S8X24_UINT | Forward+의 깊이 형식(`render_scene_buffers_rd.cpp` 816) |
+| 16·17 VB0 | 보폭 0xc, 오프셋 0x470000 | 위치 R32G32B32, 12바이트 | PSO 요소 0 형식 6과 맞음 |
+| 18 VB1 보폭 | 8 | R16G16B16A16_UNORM 8바이트 | 요소 1 형식 0x0b와 맞음 |
+| 19·20 인덱스 | 크기 2, 오프셋 0x490000 | 16비트 | |
+| 21~25 | 시작 0, base vertex 0, 인스턴스 1, 시작 인스턴스 0, 인덱스 6 | 첫 그리기(바닥 평면, 6 인덱스) | 면적 있음 |
+| 26 VS에 묶인 칸 | 0xb07 | CBV 7, SRV 11 | 거절 없음 = 셰이더의 묶음이 모두 대응됨(`ResolveMappedRoot`는 대응 못 한 묶음을 거절함: `agx_d3d12_ddi.cpp` 6268) |
+| 27 PS에 묶인 칸 | 0x0a002a07 | CBV 7, SRV 42, 샘플러 10 | 같음 |
+
+색 패스 `pso-state`(`eb0d061f`):
+
+| 칸 | 값 | 뜻 |
+|---|---|---|
+| 1 | 0x3109 | 깊이 켬, 쓰기 끔, 깊이 자르기 켬, 앞면 CW, 컬링 1(NONE), 채우기 3(SOLID) |
+| 2 | 3 | EQUAL (선행 패스 뒤, Godot 451~457) |
+| 3·4 | 0xffffffff, 0x103 | 샘플 마스크 전부, RT 3개, 표본 1 |
+| 5~8 | 0x0a, 0, 0, 0x14 | RTV0 RGBA16F, RTV1·2는 **UNKNOWN**, DSV D32S8 |
+| 9 | 0x000f000f | RT0·RT1 쓰기 마스크 전부 |
+| 10~18 | 3개; 6, 0x0b, 0x10; 슬롯 0, 1, 2 | R32G32B32_FLOAT, R16G16B16A16_UNORM, R32G32_FLOAT |
+
+다른 그리기(그림자 2048·512·256, 선행 패스 1280×720 D32S8, 아틀라스 칸 (2048, 0, 1024, 1024)의 D16, 톤매핑 `0f61f582` RGBA8 1280×720, 마지막 복사 `b5bda082`, RTV·DSV가 없는 320×180 UAV 그리기 `80934bd0`)도 모두 뷰포트가 대상 크기 안이고 시저가 뷰포트와 같으며 깊이 범위가 0~1입니다. **영수증 값으로 보이는 이상은 없습니다.**
+
+영수증이 말하지 못하는 것은 셰이더 안에서 계산되는 값(정점 위치, PS 출력)입니다. 그래서 B·C를 넣었습니다.
+
+### B. DIAG `0x20` — PSO의 셰이더 코드를 파일로 (`agx_d3d12_ddi.cpp` 5397~5452, 부르는 곳 5556)
+
+| 무엇 | 내용 |
+|---|---|
+| 언제 | 그래픽 PSO가 처음 컴파일될 때(첫 그리기). 프로세스마다 처음 256개 |
+| 어디로 | `APPLE_AGX_D3D12_SHADER_DUMP_DIR`이 있으면 그 폴더, 없으면 `%TEMP%\agx-d3d12-shaders` |
+| 파일 | `pso-<pid>-<번호>-<PS 태그>-<vs\|ps\|gs\|hs\|ds>.bin`: `StoreShader`가 보관한 단계 프로그램 그대로. SM 6이면 DXIL 프로그램 부분(프로그램 머리 {판 \| 종류<<16, DWORD 수}, `DXIL` 비트코드 머리, LLVM 비트코드), SM 5면 DXBC 토큰 |
+| 목록 | `index.txt`에 파일마다 한 줄 {파일, 단계, DWORD 수, 앞 DWORD 셋, DXIL 0/1} |
+| 영수증 | `measure-d3d12-shader-dump` {번호, PS 태그, VS DWORD 수, PS DWORD 수, 쓴 파일 수} |
+
+진단 전용이고 PSO는 바꾸지 않습니다. PS 태그가 `draw-state`·`pso-state`의 칸 0과 같아서, 색 패스(`eb0d061f`)와 톤매핑(`0f61f582`)의 셰이더를 이름으로 찾을 수 있습니다.
+
+winsys에는 같은 목적의 덤프가 이미 있었습니다(`mesa/winsys/agx_d3d12_windows.cpp` 1679~1714, `dump_shader_input` 1685). `APPLE_AGX_D3D12_SHADER_DUMP_DIR`과 `APPLE_AGX_D3D12_SHADER_DUMP_ALL=1`이면 변환기에 들어가는 모든 입력을 `<fnv64>-s<단계>-r<사유>.bin`으로 씁니다. 다만 PSO·PS 태그와 이어지지 않아서 이번 스위치를 더했습니다. 두 덤프는 같은 폴더 변수를 쓰므로 G7에서 함께 켭니다. NIR 텍스트 덤프(`APPLE_AGX_D3D12_SHADER_DUMP_NIR`, 1716~1740)는 패키지 UMD에 `nir_print`가 없어 빈 파일이 됩니다(그 함수의 주석).
+
+파일의 형태는 컨테이너(`DXBC` 머리, 시그니처, 해시)가 없는 **DXIL 프로그램 부분**입니다. 이 형태 그대로 PSO를 만들 수는 없습니다. 대신 우리 변환기가 받는 입력과 같은 형태입니다(`translate_shader` 1747~1757이 `agx_dxil_to_nir(tokens, tokens[1] * 4, …)`에 넘김). 그래서 다음 차례에 이것을 읽어 보거나 우리 변환 경로(dxil-spirv → NIR)에 넣어 따라갈 수 있습니다.
+
+### C. DXIL 시험 단계 (`nwoas-tests/p54-d3d12-godotinit/godot_sm6.hlsl`, `godot_stages_dxil.inc`)
+
+VM에 Windows SDK의 dxc가 있습니다(`C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\arm64\dxc.exe`, 같은 폴더의 `dxil.dll`이 서명). `build.ps1`이 빌드 때 **`vs_6_2`/`ps_6_2`**로 7개 셰이더를 컴파일해 `dxil_shaders.h`를 만들고 exe에 넣습니다. SM 6.2로 한 까닭: 2789 추적의 `measure-d3d12-shader … 00000005 00000062 …`는 `StoreShader` 영수증 {단계, 판 토큰, DWORD 수}이고, Godot 셰이더의 판 토큰이 0x62(SM 6.2)입니다(그 줄들의 단계 5는 컴퓨트). 시험 프로그램의 `caps` 줄에 OPTIONS4의 `native16`(Godot가 읽는 `Native16BitShaderOpsSupported`, Godot 6195~6199)도 찍습니다. dxc가 없거나 실패하면 이 단계들은 `skipped=1`이 됩니다.
+
+셰이더는 Godot의 모양을 따랐습니다.
+- VS: 루트 상수(Godot의 푸시 상수), 루트 raw SRV(`ByteAddressBuffer`, 인스턴스마다 3×4 변환 행렬 48바이트 — Godot의 동적 저장 버퍼), 표 안의 CBV(장면 행렬)와 구조체 SRV(색표)를 읽습니다. `SV_InstanceID`·`SV_VertexID`를 쓰고, Godot 역방향 깊이처럼 z를 정합니다.
+- PS: 텍스처 배열을 `NonUniformResourceIndex`로 동적 색인해 읽고 RTV 3개에 씁니다.
+- 정점 입력: Godot 색 패스와 같은 세 형식을 슬롯 0~2에 둡니다.
+
+| 단계 | 하는 일 | 통과 |
+|---|---|---|
+| `x-sm6-setup` | 텍스처 2개, 장면 CBV, 색표, 인스턴스 버퍼(UPLOAD, 계속 Map), 루트 시그니처 둘 | PASS |
+| `x-sm6-small` | 작은 레지스터 번호, RGBA8 RT 하나, 깊이 없음 | `inst0` 빨강, `inst1` 녹색 |
+| `x-sm6-godot-regs` | Godot의 레지스터 번호(루트 상수 `b1700000000`, set×1e8 + binding×1e5: 컨테이너 668·헤더 78) | 같음 |
+| `x-sm6-mrt3-null` | PSO의 RTV 형식 {RGBA16F, UNKNOWN, UNKNOWN}(2789 `pso-state` 그대로), RTV 1·2 빈 칸 | RT0에 같음 |
+| `x-sm6-prepass-equal` | SM 6 선행 패스(다른 VS 변형, 빈 PS, RTV 0, D32S8, GREATER_EQUAL + 쓰기) 뒤 EQUAL 색 패스, RTV 3 | 같음 |
+| `x-sm6-mobile` | D24S8, GREATER_EQUAL + 쓰기 한 패스 | 같음 |
+
+### D. 3D 버퍼 뒤의 경로 (`godot_stages_dxil.inc` `CopyStages`)
+
+| 단계 | 하는 일 | 통과 |
+|---|---|---|
+| `c-r11g11b10-sample` | R11G11B10 RT에 사각형 → PIXEL_SHADER_RESOURCE → 전체 화면 패스가 점 샘플러로 읽어 RGBA8에 | 색 (.25, .5, 1) |
+| `c-rgba16f-sample` | 같은 것을 RGBA16F(typeless + FLOAT SRV)로 | (.25, .5, .75) |
+| `c-state-copy` | RGBA16F RT → NON_PIXEL\|PIXEL_SHADER_RESOURCE → COPY_SOURCE → `CopyResource` | 복사본이 같은 색 |
+| `c-swapchain` | 숨긴 창의 flip-discard 스왑체인(RGBA8, 64×64) 뒤 버퍼를 전체 화면 패스로 그리고 Present 전에 읽음, 그 뒤 Present | 같은 색 |
+
+처음 짠 판은 기록한 목록이 실행되기 전에 PSO를 놓아서, WARP에서 `c-*` 첫 단계에 장치가 제거됐습니다(`build-logs/p54t3-probe-dev-run3.txt`). 목록이 끝난 뒤에 놓게 고쳐(`Keep`) 65/65가 됐습니다. 시험 프로그램의 오류였습니다. 같은 이유로 창 함수용 `user32.lib`도 연결에 더했습니다.
+
+### E. GPU 쪽 영수증 — 색 패스의 도형이 타일까지 갔는지 볼 수 있는 줄
+
+2789 추적에는 KMD 완료 기록에서 나온 줄이 있는데, 아직 값을 읽지 않았습니다. 칸 정의(코드에서 확인):
+
+| 줄 | 칸 (`qpc=` 뒤, 0부터) | 정의한 곳 |
+|---|---|---|
+| `measure-umd-submit` | 0 판, 1 RenderCB 순번, **2·3 명령 버퍼 VA**, 4 DMA 바이트, 5 사설 바이트, 6·7 사설 머리, 8 쓴 개수, 9 결과, 10~13 QPC 전후, 14·15 이 제출이 올릴 펜스, 16~23 기다림 | `render-admission/umd/src/umd_gpuva_windows.c` 2735~2762 |
+| `measure-gpu-completion` | **0·1 순번**, **2·3 명령 버퍼 VA**, 4 펜스, 5 종류, 6 상태, 7~10 제출·완료 QPC, 11·12 주파수 | 같은 파일 3047~3051 |
+| `measure-gpu-stages` | **0·1 순번**, 2~5 시작·끝 GPU 시각, **6~9 TA(정점·타일링) 시작·끝** | 3052~3056 |
+| `measure-gpu-tvb` | 0·1 순번, 2 TVB 넘침 수, 3 최대 페이지 | 3064~3068 (렌더 제출이고 상태 0일 때만) |
+| `measure-render-tile-layout` | 표본 바이트, 표본 수, utile 너비·높이, 렌더 너비·높이 | `mesa/winsys/agx_d3d12_windows.cpp` 590~596 (렌더 배치 모양마다 한 번) |
+
+잇는 열쇠: `measure-umd-submit`의 명령 버퍼 VA(칸 2·3) = `measure-gpu-completion`의 칸 2·3 → 순번 → 같은 순번의 `measure-gpu-stages`·`-tvb`. 어느 제출이 색 패스인지는 바로 앞에 찍힌 `measure-perf-reason`의 `submit 1280x720 dmany ca lZ zy`(제출 직전, `native-asahi-batch-lifecycle.py` 588)로 고릅니다. TA 구간(칸 6~9)이 선행 패스 제출과 비슷한 길이면 색 패스의 정점은 처리된 것이고(그러면 픽셀 쪽), 0에 가까우면 정점·도형 쪽입니다. 요청서 4장에 받을 줄을 적었습니다.
+
+### 이번에 고친 것 / 고치지 않은 것
+
+| 무엇 | 상태 |
+|---|---|
+| UMD | DIAG `0x20`(B)만 더함. 기본 동작은 2789와 같음 |
+| winsys·KMD | 바뀌지 않음 |
+| 원인 고침 | **넣지 않음.** 2789 실기로 깊이·컬링·마스크·시저·DXBC 경로는 배제됐고, 남은 DXIL 경로의 어느 지점인지는 C의 단계와 B의 덤프가 실기에서 가릅니다 |
+
+`P54-driver.diff`는 바탕 2787(커밋 777bb6a) 대비 차례 1~3을 합한 차이입니다.
+
+### 빌드 기록 (차례 3)
+
+`build-p54.sh`(기본 판 2790)를 처음부터 한 번(실행 이름 `j274p54-11271305`, 2026-11-27 13:05~13:14): 16단계 모두 rc=0, prlctl 재시도 없음. DriverVer 30.0.2790.0, KMD `warning C` 92 · `error C` 0, STAMPINF/INF2CAT/SIGN 0, `Package versions coherent: 30.0.2790.0`, INFVERIF_RC 1627·`ERROR(1322)` 넷(2789와 같음), ICD `COMPILE_PASS 26 warnings=69`·`EXPORTS_DRV 19/19`. 16단계에서 dxc 7개 모두 0, `DXIL_HEADER_OK=True`. UMD 셋(ARM64·x64·x86)에 `measure-d3d12-shader-dump`와 넓은 문자열 `APPLE_AGX_D3D12_SHADER_DUMP_DIR`·`agx-d3d12-shaders`가 있습니다. 결과물은 `vm-share/media/nwoas/out/j274-full-20261127-1305-p54`, 전체 출력은 `build-logs/p54t3-full-run-attempt2.txt`입니다.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18406400 | `dc869383de5928367c4f9ea30bace790ddd61f1821797587afb36f549ebd8442` |
+| AppleAgxRenderAdmission.sys | 654096 | `1251d82733efe6dc5ff3608565a89be26e82b1a72f88890e5428e3aa70ad7499` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `91a1b7f205b44fdaea23ff5fd2ab775169349a815045502996fdac74ec9b7f5f` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13543424 | `917d7287b22e5f07384ef604cc3fa6d3f974ad0ac1232416c35df905691b83d3` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14111744 | `ccd983870a65e85f8cbead52e0316c0a2c6dcf566415c85f0323ccd0b6488cc0` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13755904 | `8d67d411a3384f7acd0e046e20781a842c5c070b7b1b435a1161be4f2ca51fe4` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `40e0a6a71a5bb3f99f454302ee2b38ecdef8519347cb245b0c2a7e688e2336e0` |
+| appleagxrenderadmission.cat | 5101 | `c6f32ff197a876457d6913b31d579bee8703ee64377d77c0e6fe7dd45c284a4c` |
+| nwd3d12_godotinit-arm64.exe (결과물 폴더 맨 위, 패키지 밖) | 260096 | `508d76c0ce2175662f1968b998b0eff295369d8c60329d06579d36579544afcb` |
+| nwd3d12_godotinit-x64.exe | 270336 | `0d9c6d9b16bdf8251e3eeef5007f69b73445d96cabfc02da15448bc215737a4a` |
+| nwgl_probe.exe (P53) | 292352 | `cdf30e4cbbc330fe4ee619023e6ceed7b99c7f1d552c9abc7d48a1b67eac80bc` |
+| nwd3d11_copy-arm64.exe (P49) | 165376 | `a2972822f381ddc61685155da07481dceb7c68e14018dad0d3cfba3a989dc065` |
+| nwd3d11_copy-x64.exe (P49) | 179712 | `e457b1f7974d0a2cbffdd8de019d22860f66dff87be5b1f9103f58425bca8bb7` |
+
+앞선 시도 하나(`j274p54-11271251`, 결과물 `out/j274-full-20261127-1251-p54`, 기록 `build-logs/p54t3-full-run.txt`·`p54t3-probe-vm-warp-attempt1.txt`)도 16단계 모두 rc=0이었습니다(5단계에서 prlctl 작업 오류로 한 번 다시 돎). 다만 그 판의 시험 프로그램은 SM 6.0이고 `caps` 줄에 `native16`이 없습니다. 드라이버 소스는 같지만 **실기에 쓰지 마십시오**. 결과물 폴더는 기록으로 남겼습니다.
+
+시험 프로그램(VM의 로그인 사용자 세션, `--warp --timeout 240`, 전문 `build-logs/p54t3-probe-vm-warp.txt`): arm64·x64 모두 `passed=65 failed=0 removed=0x00000000 result=PASS`. DXIL 바이트는 VS 6,620·PS 4,668이고, WARP의 `native16=1`입니다. x64 첫 실행은 prlctl이 출력 없이 rc=255로 끝나 한 번 더 돌렸습니다(같은 파일에 둘 다 남김). **VM에는 우리 드라이버가 없으므로 이것은 시험 프로그램이 맞게 짜였다는 확인뿐이고, 2790 UMD의 새 코드(셰이더 덤프)는 한 번도 돌지 않았습니다.** 개발 중 VM 폴더 `C:\agx\p54-godotinit-dev6`는 출력과 dxc 기록을 `build-logs/p54t3-probe-vm-dev6-runs.txt`로 옮긴 뒤 지웠습니다.
+
+### 아직 모르는 것 (`P54-HW-REQUEST.md`)
+
+- 실기에서 `x-sm6-*`·`c-*` 가운데 처음 FAIL인 단계. 모두 통과하면 dxc의 DXIL과 Godot(Mesa nir_to_dxil)의 DXIL 차이가 남습니다.
+- G7로 받는 Godot의 실제 색 패스 DXIL(`eb0d061f`)과 톤매핑 DXIL(`0f61f582`). 다음 차례에 이것을 시험 프로그램에 그대로 넣어 가릅니다.
+
+## P54 차례 4 (판 2791) — Godot 색 패스 셰이더 풀이, 실기 한 번에 가르는 진단 스위치 셋, 시험 단계 6개
+
+결론: **원인은 아직 확정하지 못했습니다. 그래서 동작을 바꾸는 고침은 넣지 않았습니다.** 대신 Godot의 실제 셰이더를 풀어, 색 패스 PS가 지금까지 실기에서 통과한 시험 셰이더와 다른 점 셋을 찾았습니다. 그 셋을 시험 단계로 넣고, 정점 쪽·픽셀 쪽·복사 쪽을 실기 한 번에 가르는 진단 스위치 셋을 UMD에 넣었습니다.
+- **후보 1, 면 제거 흉내 (확인 전):** 우버셰이더 색 패스 PS(`eb0d061f`)와 깊이 선행 패스 PS(`38203963`)는 **셰이더 안에서 면 제거를 흉내 냅니다.** 푸시 상수 마지막 dword의 `& 3`이 2이면 `SV_IsFrontFace`가 거짓인 화소를, 1이면 참인 화소를 discard합니다. PSO의 컬링은 NONE입니다. 우리 변환에서 앞면 값이나 그 dword가 틀리면, 두 패스가 모든 화소를 버립니다. 지금까지의 시험 단계는 이 둘(셰이더 안의 앞면 판정, 8 dword 루트 상수의 뒤 절반)을 한 번도 쓰지 않았습니다.
+- **그러나 이 후보만으로는 설명이 안 됩니다.** 같은 색 패스의 다른 PS `2c296d4b`(특수화된 파이프라인으로 보임)에는 discard도 `SV_IsFrontFace`도 푸시 상수도 없습니다. 이 PS도 2789 실기에서 RT0(RGBA16F)에 바닥 평면(인덱스 6개)을 그렸습니다(`P54-HW-RESULTS.md` 3차 `draw-state`, 상태는 `eb0d061f`와 같음). 깊이를 끈 DIAG `0x1`에서도 그림은 비었습니다. 따라서 면 제거 흉내가 틀려도, 그것 하나가 원인일 수는 없습니다. 다만 2789 DIAG 실행에서 `2c296d4b`가 실제로 그려졌는지는 그 실행의 `draw-state`를 받지 않아 확인 전입니다.
+- **후보 2·3:** 두 색 패스 PS(`eb0d061f`, `2c296d4b`)에 공통이고, 실기에서 통과한 다른 셰이더에는 없는 **wave 연산**(WaveActiveMin·Max·BitOr, WaveReadLaneFirst)과 **반정밀도 변환**(f32tof16·f16tof32). 이 둘은 이제 후보 1보다 앞섭니다.
+- 이 셋은 새 시험 단계 6개(`x-sm6-face-*`, `x-sm6-cull-*`, `x-sm6-wave`, `x-sm6-half`)가 실기에서 가릅니다. 진단 스위치(DIAG `0x40`·`0x80`·`0x100`)는 셋 다 아닐 때 어느 쪽인지 가릅니다.
+
+모든 것은 [빌드만, 실기 전]입니다. 시험 프로그램은 VM의 WARP에서 arm64·x64 모두 71/71입니다. WARP는 우리 드라이버가 아니므로, 시험 프로그램이 맞게 짜였다는 확인뿐입니다.
+
+### A. Godot 셰이더 풀이 (`nwoas_scripts/apps-s282/runs/G7-shaders/`)
+
+**한 일:** 받은 DXIL 프로그램 부분에 `DXBC` 컨테이너 머리(`DXIL` 부분 하나)를 씌웠습니다. 그다음 VM의 dxc(`10.0.26100.0\arm64\dxc.exe -dumpbin`)로 LLVM 어셈블리로 풀었습니다. 결과는 `vm-share/media/nwoas/p54t4-shaders/*.ll`이고, 풀이 명령은 같은 폴더의 `dis.cmd`입니다. **우리 변환 경로(dxil-spirv → NIR → AGX)에 실제로 넣어 돌리지는 못했습니다.** VM의 dxil-spirv 빌드(`C:\agx\c49-dxspv-*`)는 라이브러리뿐이라 명령행 도구가 없고(`-DDXIL_SPIRV_CLI=OFF`), 우리 변환기는 UMD 안에서만 돕니다. 대신 변환기 코드(`mesa/dxil/agx_dxil_to_nir.c`)와 VM의 Mesa(`C:\agx\AD04-d3d10-frontend-build\mesa`)에서, 아래 기능이 어디서 처리되는지 읽었습니다.
+
+| 기능 | 색 패스 `eb0d061f` PS | 색 패스 다른 재질 `2c296d4b` PS | 깊이 선행 패스 `38203963` PS | 톤매핑 `0f61f582` PS | 지금까지 실기에서 통과한 시험 셰이더 |
+|---|---|---|---|---|---|
+| RT0 쓰기 (`storeOutput` SV_Target0) | 4성분(15024~15027줄) | 4성분 | 없음(RT 없음) | 4성분 | 있음 |
+| RT1·RT2 쓰기 | 없음(PSO에는 RTV 3개) | 없음 | — | — | `x-sm6-mrt3-null`은 셋 다 씀 |
+| discard | 2곳(190·199줄), 둘 다 **면 제거 흉내** | **없음** | 2곳 = **면 제거 흉내뿐** | 없음 | 없음 |
+| `SV_IsFrontFace` 입력 | 읽음(5행) | **없음**(입력은 TEXCOORD0~3, SV_Position) | 읽음(2행) | 없음 | **없음** |
+| 푸시 상수 `cb1700000000` | 8 dword, 1행 .w(`& 3`)를 읽음 | **읽지 않음** | 1행 .w를 읽음 | — | 4 dword, 0행만 |
+| wave 연산 (호출 수) | WaveActiveMin 5, Max 5, BitOr 5, ReadLaneFirst 15 | 같음 | 없음 | 없음 | **없음** |
+| 반정밀도 변환 (호출 수) | `legacyF32ToF16` 4, `legacyF16ToF32` 4 | 같음 | 없음 | 없음 | **없음** |
+| 16비트 연산(`half`·`i16`) | 없음(`i16`은 datalayout 줄뿐) | 없음 | 없음 | 없음 | — |
+| 클립·컬 거리, 뷰 ID, SV_Coverage, SV_Depth | 없음 | 없음 | 없음 | 없음 | — |
+
+면 제거 흉내(색 패스 PS 161~200줄, 선행 패스 PS 전체):
+
+```
+%15 = loadInput.i32(SV_IsFrontFace)          ; 앞면이면 참
+%20 = cbufferLoadLegacy.i32(push_constants, 1) ; dword 4~7
+%22 = and %20.w, 3                            ; Godot 우버셰이더의 uc_packed_0 (컬 모드)
+if (%22 == 2 && !front) discard               ; 뒷면 버림
+if (%22 == 1 &&  front) discard               ; 앞면 버림
+```
+
+Godot의 우버셰이더(파이프라인을 특수화하기 전의 셰이더)는 PSO에서 컬링을 하지 않습니다(`pso-state` 플래그 `0x3109`·`0x310b`의 컬 칸 1 = NONE). 대신 셰이더가 푸시 상수로 컬 모드를 받아 이렇게 버립니다.
+
+**우리 쪽 처리 (코드에서 확인한 것):**
+- `SV_IsFrontFace`: dxil-spirv가 SPIR-V `FrontFacing`으로 바꾸고, spirv_to_nir가 `load_front_face`로 받습니다. Asahi는 그것을 `!load_back_face_agx`로 낮추고(`agx_compile.c` 2767~2779), 하드웨어 `AGX_SR_BACKFACING`을 읽습니다(1426). 앞면 방향은 PSO의 `FrontCounterClockwise` 그대로입니다(`rast.front_ccw`, `agx_d3d12_windows.cpp` 4226). 하드웨어 컬링(`g-cull` 단계)은 2790 실기에서 통과했습니다. **하지만 셰이더가 읽는 앞면 값은 시험한 적이 없습니다.**
+- wave 연산: 변환기가 subgroup 크기 32를 dxil-spirv와 spirv_to_nir에 줍니다(`agx_dxil_to_nir.c` 691, 1001~1003). Asahi는 `reduce`를 `agx_simd_reduce`로 내고(`agx_compile.c` 1630~1645), ReadFirstLane은 `agx_nir_lower_subgroups`에서 낮춥니다(`lower_read_first_invocation`). 거절 영수증이 없었으니 컴파일은 됐습니다. **화소 셰이더에서 맞는 값이 나오는지는 시험한 적이 없습니다.**
+- 푸시 상수 8 dword: DXIL 경로의 CBV는 (공간, 레지스터) 순서의 조밀한 슬롯이고(`remap_cbv` 250), 루트 상수는 UMD가 그 슬롯에 올립니다. 8 dword는 DXBC 단계(`g-*`, `Constants`)에서만 썼습니다. **DXIL에서 뒤 절반(1행)을 읽은 적은 없습니다.**
+
+VS(`eb0d061f`)의 위치 계산은 평범합니다. 위치는 TEXCOORD0.xyz(R32G32B32, 슬롯 0)에 인스턴스 버퍼(`t100200000`, 보폭 176바이트)의 +48·+64(압축된 AABB 위치·크기)를 곱하고 더한 값입니다. 여기에 변환 행렬을 곱하고, 장면 CBV로 투영합니다. 인스턴스 번호는 푸시 상수 0 + `SV_InstanceID`입니다. 시험 단계 `x-sm6-*`도 같은 종류의 읽기(루트 raw SRV, 인스턴스 번호)를 쓰고 통과했습니다.
+
+### B. `g7-frame100.txt` — 정점 쪽인가 픽셀 쪽인가 (차례 3 E의 방법)
+
+**결론: 이 기록으로는 가를 수 없습니다.** 렌더 제출의 시작 시각 칸이 쓸 수 없는 값이기 때문입니다.
+- `measure-gpu-stages`의 칸 2(시작)와 칸 6(TA 시작)은 렌더 제출 96개 내내 두 값만 번갈아 나옵니다(`41238828`/`41237f73`와 `4123dd06`/`4123d478`). 커널이 채우는 `Start`·`TaStart`(`umd_gpuva_windows.c` 3052~3054)가 렌더에서는 갱신되지 않는 것으로 보입니다. 그래서 "끝 − 시작"(약 2.49×10⁹ 틱)은 의미가 없습니다. 컴퓨트 제출(종류 2)의 구간은 정상(129~9,905틱)입니다.
+- 쓸 수 있는 것은 끝 시각 둘(칸 4 끝, 칸 8 TA 끝)입니다. **"TA 끝 → 픽셀 끝"** 구간은 아래와 같습니다. 주파수는 칸 11의 `016e3600` = 24 MHz입니다.
+
+| 제출 (이 프레임의 순서) | 렌더 크기 (바로 앞 `render-tile-layout`) | TA 끝 → 끝 (틱) | (µs) |
+|---|---|---|---|
+| 12번째 | 4096×4096 (그림자 아틀라스) | 16,186 | 674 |
+| 13번째 (DMA 304바이트) | 1280×720 | 2,646 | 110 |
+| 15번째 | 320×180 | 3,326 | 139 |
+| 16번째 | 4096×4096 | 9,095 | 379 |
+| 표시 없는 작은 렌더 30여 개 | — | 1,160~2,016 | 48~84 |
+
+- 1280×720 제출의 TA 끝 뒤 시간(110 µs)은 가장 작은 렌더들의 시간(48~84 µs)과 같은 자릿수입니다. 화소 셰이더가 화면 전체에서 돌았다면 이보다 훨씬 길 것으로 봅니다. 이것은 "화소가 거의 그려지지 않는다"와 맞습니다. 다만 **어느 제출이 색 패스인지 확정할 수 없습니다.** `render-tile-layout`은 배치 모양이 바뀔 때만 찍히고, Forward+의 선행 패스와 색 패스는 둘 다 1280×720입니다. 그리고 `measure-perf-reason`의 크기 숫자는 `#`로 가려져 있습니다(`submit ####x### done c- la zn`).
+- `measure-gpu-coverage` 6줄: 잃은 수(칸 4·5) 0, 초기화(칸 6) 0, 시각 없는 수(칸 7·8) 0입니다. 즉 이 프레임의 모든 제출이 완료 기록을 남겼습니다. 102개 완료 모두 상태(칸 6) 0이고, TVB 넘침도 0입니다. **GPU 오류·멈춤은 없습니다.**
+
+### C. 시험 단계 6개 (`godot_sm6.hlsl` 끝, `godot_stages_dxil.inc` 6번 블록)
+
+루트 상수를 Godot처럼 **8 dword**로 둔 루트 시그니처(`root8`)와 `PUSH8=1`로 컴파일한 VS(`g_sm6_vs_p8`)를 씁니다. RGBA8 64×64 RT 하나, 깊이 없음, PSO 컬링 NONE입니다. 판정은 차례 3과 같은 두 인스턴스 화소와 구석 화소입니다.
+
+| 단계 | PS | 기대 (`inst0`, `inst1`) | FAIL이면 |
+|---|---|---|---|
+| `x-sm6-face-cw` | `SV_IsFrontFace`를 색으로(앞면 녹색, 뒷면 빨강), 시계 방향이 앞면 | 녹색, 녹색 | 셰이더가 읽는 앞면 값이 틀림 |
+| `x-sm6-face-ccw` | 같은 PS, `FrontCounterClockwise` TRUE | 빨강, 빨강 | 같음(방향 설정 반영) |
+| `x-sm6-cull-back` | Godot의 면 제거 흉내, `uc_packed_0` = 2(뒷면 버림) | 빨강, 녹색 | **Godot이 빈 그림인 원인 후보 1** |
+| `x-sm6-cull-front` | 같은 PS, `uc_packed_0` = 1(앞면 버림) | 구석색, 구석색 | 같음 |
+| `x-sm6-wave` | Godot 광원 묶음 반복문 모양(WaveActiveMin·Max → 범위, WaveActiveBitOr → 비트, 모두 WaveReadLaneFirst). 자기 칸의 비트가 없으면 자홍. 반복은 8번까지로 묶어 GPU가 멈추지 않게 함. **한계:** 자기 비트가 빠질 때만 FAIL이고, 다른 레인의 비트가 더 들어오거나 범위가 넓어지는 잘못은 잡지 못함 | 빨강, 녹색 | 후보 2 |
+| `x-sm6-half` | f32tof16 / f16tof32로 색을 한 번 오감 | 빨강, 녹색 | 후보 3 |
+
+기존 71단계 가운데 앞 65단계는 바뀌지 않았습니다. `Sm6Root`·`Sm6Pso`·`Sm6Draw`·`Sm6Check`에는 기본값이 있는 인자만 더했습니다.
+
+### D. DIAG `0x40`·`0x80`·`0x100`과 `APPLE_AGX_D3D12_DIAG_TAG`
+
+**대상 PSO**(`D3d12DiagTarget`, `agx_d3d12_ddi.cpp` 5471~5491): `APPLE_AGX_D3D12_DIAG_TAG`(16진, 예 `eb0d061f`)가 있으면 PS 태그가 그 값인 PSO입니다. 없으면 깊이 시험이 켜져 있고 RT가 하나 이상인 PSO 전부입니다(Godot의 장면 그리기; 그림자·선행 패스는 RT가 없고, 후처리 패스는 깊이 시험이 없음). 기본 규칙은 하늘·반투명 그리기도 잡을 수 있으므로, Forward+는 태그를 주는 편이 정확합니다.
+
+| 비트 | 하는 일 | 곳 |
+|---|---|---|
+| `0x40` | 대상 PSO의 PS를 **자홍(1, 0, 1, 1)만 내는 DXBC PS**(입력 없음)로 바꿈. 깊이·블렌드 등 다른 상태는 그대로이므로 `0x45`(깊이 끔, 컬링 NONE)와 함께 씀 | `CompileGraphics` 5620~5633, 토큰 `kDiagSolidPs` 132 |
+| `0x80` | `0x40`에 더해 VS를 **정점 3개마다 뷰포트 전체를 덮는 DXBC VS**(`SV_VertexID % 3`, z 0.5)로 바꾸고 그 PSO의 깊이 시험을 끔(z 0.5는 EQUAL을 못 넘음). 바뀐 PS는 varying을 읽지 않음. **삼각형 (-1,-1)·(3,-1)·(-1,3)은 D3D 기본 방향에서 뒷면**이므로, 컬링이 BACK인 PSO에서는 버려짐. 그래서 `0x4`(컬링 NONE)와 함께 씀 | 같은 곳, 토큰 `kDiagTriangleVs` 135 |
+| `0x100` | 대상 PSO로 그린 RT0를, 그 패스가 끝난 뒤(대상이 아닌 다음 그리기, 또는 다른 RT0로 가는 그리기 직전) UMD가 읽어 평균색을 찍음 | `DiagRtAverage` 7353(`ReplayDraw`가 7394에서 부름), winsys `AgxD3d12OwnerTextureAverage` 3127 |
+
+- 토큰은 VM의 fxc(10.0.26100)로 컴파일한 `SHEX` 부분을 그대로 옮긴 것입니다. 원문은 `p54t4-shaders/diag.hlsl`, 풀이는 `diag-ps.asm`·`diag-vs.asm`입니다. owner는 단계마다 따로 번역하므로(`AgxD3d12OwnerCreateGraphics`의 `create_shader`), DXIL VS와 DXBC PS를 섞어도 됩니다. 입력 요소 3개에 입력 없는 VS도 받습니다(요소는 VS와 따로 검사).
+- PS를 바꾼 PSO는 `pso-state` 마지막 칸에 `0x40000000`이 더해집니다(PS 태그 칸은 원래 값).
+- `measure-d3d12-rt-average` {PS 태그, RTV 형식, 패스 번호, hr, pipe 형식, 너비, 높이, 평균 R·G·B·A ×1000, (0,0) 화소와 다른 화소 수, (0,0) 화소 R·G·B·A ×1000}. NaN·무한대는 `80000000`입니다. 패스 1~4와 32번째마다 찍고, 프로세스마다 최대 40줄입니다. 읽기는 Asahi `texture_map`(그 RT를 쓰는 배치를 내보내고 기다림)이라, 켜면 느려집니다. 압축·깊이·정수 형식은 `E_NOTIMPL`(0x80004001)입니다.
+
+**가르는 표 (실기에서 기대하는 읽기):**
+
+| 실행 | `rt-average` 평균색 | 뜻 |
+|---|---|---|
+| `0x100` (+ TAG) | 맑은 색 그대로, 다른 화소 0 | 색 패스가 RT0에 아무것도 쓰지 않음 (정점 또는 픽셀) |
+| `0x100` | 장면처럼 여러 색, 다른 화소 많음 | 색 패스는 그렸음 → **복사·톤매핑·표시 쪽** |
+| `0x145` | 자홍이 섞임 | 정점·래스터는 됨 → **원래 PS 쪽**(면 제거 흉내·wave 등, C의 단계가 가림) |
+| `0x145` | 맑은 색 그대로 | PS가 아님 → 정점 위치·도형 쪽 |
+| `0x1c5` | 자홍으로 가득 | RT0·뷰포트·출력 병합은 됨 → 원래 VS 쪽 |
+| `0x1c5` | 맑은 색 그대로 | 그 PSO의 RT 묶음·출력 병합 쪽 |
+| `0x145`·`0x1c5` | 대상 PSO에 `reject-` 줄(PSO 만들기 실패) | 바꿔 넣은 셰이더 자체가 거절된 것. 빈 그림의 뜻으로 읽지 않음 |
+
+`0x145`·`0x1c5`의 `0x4`는 컬링 NONE, `0x1`은 깊이 시험 끔입니다. 이 값은 빌드에 넣은 것이 아니고 요청서에서 고른 조합이라, 다시 빌드하지 않아도 됩니다.
+
+### E. x64 시험 프로그램을 배달 목록에
+
+2790 실기에서 x64 시험 프로그램을 돌리지 못한 까닭: 지휘 쪽 배달 목록(`file-delivery-s243/manifests/agx-j274-2790.json`)과 작업 파일(`apps-s282/jobs/D12-godotinit-2790.cmd`)이 arm64 exe만 복사했습니다. exe 자체는 2790 결과물 폴더 맨 위에 있었습니다. 그 두 파일은 지휘 쪽 것이라 고치지 않았습니다. 대신 `build-p54.sh`가 빌드 끝에 결과물 폴더에 **`delivery-p54.json`**을 씁니다. 같은 형식의 목록이고, 패키지 8개 파일과 시험 프로그램 arm64·x64 둘의 경로·바이트·sha256이 들어 있습니다. 요청서 0장에 적었습니다.
+
+### 이번에 고친 것 / 고치지 않은 것
+
+| 무엇 | 상태 |
+|---|---|
+| UMD | DIAG `0x40`·`0x80`·`0x100`, `APPLE_AGX_D3D12_DIAG_TAG`. DIAG가 0이면 동작은 2790과 같음 |
+| winsys | `AgxD3d12OwnerTextureAverage` 하나 더함(DIAG `0x100`에서만 부름) |
+| KMD·ICD | 바뀌지 않음 |
+| 원인 고침 | **넣지 않음.** 후보(wave, 반정밀도, 면 제거 흉내의 앞면 값과 8 dword 루트 상수)를 C의 단계가 실기에서 가립니다. 확인 전에 바꾸면, 맞는 값을 틀리게 만들 수 있습니다 |
+
+`P54-driver.diff`는 바탕 2787(커밋 777bb6a) 대비 차례 1~4를 합한 차이입니다.
+
+### 빌드 기록 (차례 4)
+
+`build-p54.sh`(기본 판 2791)를 처음부터 세 번 돌렸습니다. 셋째가 16단계 모두 rc=0입니다.
+
+| 시도 (실행 이름) | 결과 | 원인과 고침 |
+|---|---|---|
+| `j274p54-11271344` | 9단계(ARM64 UMD) 실패 | `agx_d3d12_windows.cpp(3143)` C4244 → `/WX`로 C2220. `pipe_box.z`가 16비트. `static_cast<int16_t>`로 고침 |
+| `j274p54-11271351` | 9단계 실패: `Mesa package assertion gate failed` | UMD 컴파일은 경고 0·오류 0. 그러나 `assert-gate-result.json`에 `u_format.h` 경로 하나가 잡힘. `util_format_is_compressed`·`_is_depth_or_stencil`·`util_format_unpack_rgba`의 인라인 `assert`가 원인. 형식 설명(`util_format_description`의 layout·colorspace)과 `unpack_description()->unpack_rgba`를 직접 쓰게 고침 |
+| **`j274p54-11271400`** (2026-11-27 14:00~14:09) | **16단계 모두 rc=0, prlctl 재시도 없음** | |
+
+셋째 시도의 확인 사항:
+- 패키지: DriverVer 30.0.2791.0, `Package versions coherent: 30.0.2791.0`, STAMPINF/INF2CAT/SIGN 0, INFVERIF_RC 1627.
+- ICD: `COMPILE_PASS 26 warnings=69`, `EXPORTS_DRV 19/19`.
+- 16단계: dxc 12개 모두 0, `DXIL_HEADER_OK=True`.
+- UMD 셋(ARM64·x64·x86)에 문자열 `measure-d3d12-rt-average`와 `APPLE_AGX_D3D12_DIAG_TAG`가 있고, `u_format` 경로는 없습니다.
+- 결과물은 `vm-share/media/nwoas/out/j274-full-20261127-1400-p54`이고, 전체 출력은 `build-logs/p54t4-build-2791-1400.txt`입니다. 배달 목록은 같은 폴더의 `delivery-p54.json`(10개 파일)입니다.
+- 앞의 두 시도는 9단계에서 멈춰 결과물 폴더가 없습니다. 기록은 `build-logs/p54t4-build-2791-1344.txt`·`-1351.txt`입니다.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18406400 | `d7dbcd11c8c2276952af429a4fb78e48905ad3b4836e967299b17e595d673fe6` |
+| AppleAgxRenderAdmission.sys | 654096 | `450a53a6c6a86973efa6a442a5a00edc26d48634602b3be626be3c0941ee60bd` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `6a3ef0d52fb386d555e97514a95f09e47e19075b765f9e67d8904b096e81accd` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13545472 | `1f1017e8cfd807c952c2c6077d336775176e88e577cf00b8525326bcf3d1b800` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14114304 | `2341ba231f63ff8bada0a0f7c016d590a3dd4c8dcfbdea4a5b8d6eeef0798e22` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13757952 | `38a3864c7f7f33f17b04caf0443987a6da1420c7490c537f40141b9f0bc23940` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `be8fbbf4b40201cd0b73536b4d6d497dfee3726ec5b1b2f64d61ed06f92240d1` |
+| appleagxrenderadmission.cat | 5101 | `f98d46f56c375a8367d37557f2c13e837ae3d4c684dad8daf6aeed756b42808a` |
+| nwd3d12_godotinit-arm64.exe (결과물 폴더 맨 위, 패키지 밖) | 287744 | `b1e015968472fb8f3bbe0a17feaf09b2a02504cba5937b0977d2d119bee60f1d` |
+| nwd3d12_godotinit-x64.exe | 296448 | `f38342e2e9f97f55176ab25478368a368cb4eab3bbf74fc8ea2f4f82b431e838` |
+| nwgl_probe.exe (P53) | 292352 | `347452842fa91f9e91d7ae7bbfa0742bb85a52e7054792b6a104004cc9c22036` |
+| nwd3d11_copy-arm64.exe (P49) | 165376 | `1592674d780a794f5bf4776b836a039268e6fa07b5f2e3c41eb7ee879b6f849e` |
+| nwd3d11_copy-x64.exe (P49) | 179712 | `f358aa4297abf1b7e7edd4c736d0f74abbb12b54a17397c925dc3f8d548d4e7e` |
+
+시험 프로그램은 결과물 폴더의 exe 둘을 VM의 로그인 사용자 세션에서 `--warp --timeout 240`으로 돌렸습니다(전문 `build-logs/p54t4-probe-vm-warp.txt`). arm64·x64 모두 `passed=71 failed=0 removed=0x00000000 result=PASS`입니다. **VM에는 우리 드라이버가 없으므로 이것은 시험 프로그램이 맞게 짜였다는 확인뿐입니다. 2791 UMD의 새 코드(DIAG `0x40`·`0x80`·`0x100`)는 한 번도 돌지 않았습니다.** 특히 바꿔 넣은 DXBC 셰이더가 owner에서 받아들여지는지와, `texture_map` 읽기가 재생 중에 문제없이 도는지는 실기에서 처음 확인됩니다. 개발 중 VM 폴더 `C:\agx\p54t4-godotinit-dev`는 출력과 dxc 기록을 `build-logs/p54t4-probe-vm-dev-runs.txt`로 옮긴 뒤 지웠습니다. 셰이더 풀이 자료 `vm-share/media/nwoas/p54t4-shaders/`(컨테이너, `.ll`, `diag.hlsl`·`.asm`, `dis.cmd`·`fxc.cmd`)는 기록으로 남깁니다.
+
+### 아직 모르는 것 (`P54-HW-REQUEST.md`)
+
+- 실기에서 새 단계 6개(`x-sm6-face-*`, `x-sm6-cull-*`, `x-sm6-wave`, `x-sm6-half`) 가운데 처음 FAIL인 단계. `x-sm6-wave`나 `x-sm6-half`가 FAIL이면, 두 색 패스 PS에 공통인 원인 후보가 됩니다. `x-sm6-cull-*`만 FAIL이면 그것도 고쳐야 하지만, `2c296d4b`가 비는 것은 따로 설명이 필요합니다.
+- G8의 `measure-d3d12-rt-average`로 가르는 정점 쪽·픽셀 쪽·복사 쪽.
+- x64 시험 프로그램과 x64 Godot(2790에서는 돌지 않음).
+
+## P54 차례 5 (판 2792) — 셰이더 바꿔치기 거절의 원인과 고침, 바꿔치기 없이 가르는 영수증 둘
+
+결론: **2791에서 바꿔치기 진단(DIAG `0x145`·`0x1c5`)이 `0x80004001`로 거절된 원인을 코드에서 찾아 고쳤습니다.** 바꿔 넣은 DXBC 셰이더는 SM 5.0이라 묶음 표가 없습니다. 그래서 루트 인자 풀기가 "SM 5.0 그대로 대응" 길로 갔고, 그 길은 Godot의 큰 레지스터 번호를 거절합니다. 이제 바꾼 단계는 묶을 것이 없다고 보고 건너뜁니다. 실기에서 이 고침만 따로 확인할 수 있도록, 시험 프로그램에 그 단계만 도는 스위치(`NWGI_DIAG_SWAP`)를 넣었습니다. 바꿔치기 없이도 가를 수 있도록 영수증 둘을 더했습니다. 하나는 색 패스 제출을 GPU 완료 기록과 정확히 잇는 영수증(DIAG `0x200`)이고, 다른 하나는 색 패스 첫 그리기에 묶인 버퍼의 주소·크기·앞 16바이트(DIAG `0x400`)입니다.
+
+2791 실기로 확정된 것(`P54-HW-RESULTS.md` 5차): **색 패스가 RT0에 아무것도 쓰지 않습니다.** forward_plus의 두 색 PS와 mobile의 두 색 PS 모두, RT0의 모든 화소가 지운 색 그대로입니다. 셰이더 기능 단계 6개(면 방향, 면 제거 흉내, wave, 반정밀도)는 실기에서 arm64·x64 모두 통과했습니다. 그래서 그 넷이 원인이라는 가설은 지금 근거가 약합니다.
+
+모든 것은 [빌드만, 실기 전]입니다.
+
+### A. 바꿔치기가 거절된 까닭 (`agx_d3d12_ddi.cpp` `ResolveRoot` 6332~6349)
+
+| 단서 | 풀이 |
+|---|---|
+| `reject-d3d12-device-error` 칸 0 = `0x28` | 자리 40 = `kErrList`(기록된 명령 하나가 거절됨, 99줄). 칸 5가 그 명령을 부른 곳 |
+| 칸 5 = `0x002e2f4c` | ARM64 UMD의 이미지 오프셋. 2791 결과물의 `symbols/AppleAgxRenderAdmissionUmd.map`에서 `RecordDraw` + 0x78c이고, PDB(`llvm-symbolizer`)로 `agx_d3d12_ddi.cpp:6551` = `RecordDraw`의 `ListError(list, refusal == 3u ? E_INVALIDARG : E_NOTIMPL)`. 그리기 하나가 거절 사유와 함께 버려짐 |
+| 왜 거절했나 (코드 읽기, 실기 사유 칸은 아직 못 봄) | 바꾼 PS 토큰은 `ps_5_0`(판 토큰 `0x50`)입니다. DXBC 변환기는 SM 5.1일 때만 묶음 표를 켭니다(`dxbc_parse.c` 829~836: `major != 5 \|\| minor != 1`이면 표 없이 끝남). 표가 꺼진 단계는 `ResolveRoot`가 루트 인자를 레지스터 번호 그대로 Gallium 칸에 놓는 옛 길로 갑니다. 그 길은 공간이 0이 아니거나 레지스터가 칸 수(CBV 14, SRV 128)를 넘으면 `5u`를 돌려줍니다. Godot의 루트 상수 `b1700000000`(보임 ALL)이 바로 그 경우라, **바꾼 PSO의 모든 그리기가 사유 5로 거절**되었다고 봅니다. 다만 PSO 컴파일 실패(사유 7)도 같은 `ListError` 줄로 옵니다. 2791 추적의 `measure-d3d12-draw` 거절 줄(첫 칸 = 사유)은 받지 못했으므로, 요청서 G9에 그 줄을 받는 일을 넣었습니다 |
+| 입력 서명 | 문제가 아닙니다. 바꾼 PS는 입력이 없고, owner는 단계마다 따로 번역합니다(`create_shader`). 정점 요소 3개는 VS와 따로 검사합니다 |
+| PS 출력 수와 RTV 3개 | 문제가 아닙니다. 바꾼 PS는 `o0`만 씁니다. Godot의 색 PS(`eb0d061f`)도 SV_Target0 하나만 쓰고, RTV 1·2는 빈 RTV입니다 |
+
+**고침:** PSO에 `diag_swapped`(1 PS, 2 VS)를 두었습니다(`AgxD3d12PipelineState`, 1716~1719). `CompileGraphics`가 바꿀 때 그 값을 켭니다(5633). `ResolveRoot`는 바꾼 단계에 대해 아무것도 묶지 않고 0을 돌려줍니다(6339~6349). 바꾼 셰이더는 자원을 하나도 선언하지 않으므로 묶을 것이 없습니다. DIAG가 0이면 이 길은 타지 않습니다.
+
+forward_plus `2c296d4b` 바꿔치기 실행에서 Godot이 50프레임/초로 돌면서 `reject-` 66줄(`80070057`)을 낸 것도 같은 거절입니다(그리기가 버려져 장면 없이 돎).
+
+### B. 시험 단계 `x-sm6-diag-swap` (환경 변수로 그것만 돎)
+
+`NWGI_DIAG_SWAP=<값>`(또는 `--diag-swap <값>`)을 주면 시험 프로그램은 다음 순서로 돕니다.
+1. 장치를 만들기 전에 `APPLE_AGX_D3D12_DIAG`를 그 값으로 두고, `APPLE_AGX_D3D12_DIAG_TAG`를 지웁니다(`nwd3d12_godotinit.cpp` main).
+2. `queue`·`g-setup`·`x-sm6-setup` 다음에 **이 단계 하나만** 돕니다.
+
+단계의 모양은 Godot Forward+ 그대로입니다.
+- SM 6 선행 패스: D32S8, GREATER_EQUAL + 쓰기, RTV 없음.
+- 색 PSO: EQUAL, 쓰기 없음, RTV {RGBA16F, UNKNOWN, UNKNOWN} + 빈 RTV 둘.
+- 루트 서명: Godot 레지스터 번호(`b1700000000` 루트 상수, `t100100000` 루트 SRV, 2791에서 거절된 그 모양).
+
+UMD의 기본 대상 규칙(깊이 시험 + RT)에 색 PSO만 걸립니다. 기대 화소는 아래와 같습니다.
+
+| 어댑터 | 값 | `inst0`, `inst1` | `corner` |
+|---|---|---|---|
+| 우리 드라이버 | `0x145` | 자홍 `1,0,1,1` | 지운 색 |
+| 우리 드라이버 | `0x1c5` | 자홍 | **자홍**(삼각형이 뷰포트 전체) |
+| WARP(우리 UMD가 아님) | 아무 값 | 빨강, 녹색(바뀌지 않음) | 지운 색 |
+
+2791 UMD라면 이 단계의 색 그리기가 거절되어 FAIL입니다. 2792에서 PASS면 고침이 실기에서 맞은 것입니다. VM WARP에서는 arm64·x64 × `0x145`·`0x1c5` 넷 모두 `passed=5 failed=0`(바뀌지 않은 쪽 기대)입니다. 이것은 단계가 맞게 짜였다는 확인뿐입니다. 변수가 없으면 71단계는 그대로이고, WARP에서 71/71입니다.
+
+### C. DIAG `0x200` — 색 패스 제출을 GPU 기록과 정확히 잇기
+
+| 곳 | 하는 일 |
+|---|---|
+| `agx_win32_gpuva_batch.c` 427~431, 1124~1133 | 렌더 제출마다, 명령 버퍼에 GPU VA가 정해진 뒤 훅 `AgxWin32RenderSubmitHook(batch, {명령 VA lo, hi, 렌더 너비, 높이, Asahi 그리기 수, 색 버퍼 수 \| 깊이 << 8, 색 버퍼 0 pipe 형식, 깊이 pipe 형식})`를 부름. `AgxWin32CurrentBatch(pipe)`는 지금 그리기가 들어가는 배치 |
+| `agx_d3d12_windows.cpp` 596~660 | `AgxD3d12OwnerNoteDraw`: 재생한 D3D12 그리기를 그 배치에 적음. 훅 `owner_render_submit`이 제출 때 `measure-d3d12-pass-submit`을 찍고 그 배치 기록을 지움. 훅은 `APPLE_AGX_D3D12_DIAG`에 `0x200`이 있을 때만 켬(1255~1260) |
+| `agx_d3d12_ddi.cpp` 7625~7637 | `ReplayDraw`가 그리기 뒤에 `AgxD3d12OwnerNoteDraw(owner, PS 태그, 정점 × 인스턴스)` |
+
+`measure-d3d12-pass-submit` 칸(`qpc=` 뒤, 0부터): 0 렌더 번호(프로세스에서 몇째 렌더 제출), **1·2 명령 VA**, 3·4 렌더 너비·높이, 5 Asahi 그리기 수, 6 색 버퍼 수 \| 깊이 있음 << 8, 7 색 버퍼 0 pipe 형식, 8 깊이 pipe 형식, 9 적힌 D3D12 그리기 수, **10 첫 PS 태그, 11 마지막 PS 태그**, 12 서로 다른 태그 수, **13 정점 × 인스턴스 합**.
+
+잇는 법: 칸 1·2 = `measure-umd-submit` 칸 2·3 = `measure-gpu-completion` 칸 2·3 → 순번 → 같은 순번의 `measure-gpu-stages`(칸 4 끝, 칸 8 TA 끝)와 `measure-gpu-tvb`. 같은 명령 버퍼가 여러 번 쓰이므로, VA마다 나온 순서대로 짝지어야 합니다(차례 4 B). 이 영수증은 `measure-umd-submit` 바로 앞에 찍힙니다. 두 VA는 코드상 같은 값입니다: 배치가 `AgxWin32GpuvaSubmit`에 `AgxWin32AsahiGpuvaBo(b, g->Command)`를 넘기고(1232), 그 함수는 `base->va->addr`가 `Gpuva.Va`와 같을 때만 BO를 돌려주며(`agx_win32_asahi_bo.c` 691~698), 제출은 `command->Va`를 UMD에 넘깁니다(`agx_win32_gpuva.c` 312). 칸 5(Asahi 그리기)가 0보다 큰데 칸 9(적힌 D3D12 그리기)가 0이면, 기록이 그 배치를 놓친 것입니다(배치 표 16칸이 참 등).
+
+**태그 주의:** 2791 G8a/G8d로 보면 `eb0d061f`는 첫 프레임에만 쓰이고, 뒤 프레임의 Forward+ 색 PS는 `2c296d4b`입니다. 그래서 요청서는 `2c296d4b`를 주 태그로 씁니다.
+
+**타일러가 받은 도형 수는 찍을 수 없습니다.** 지금의 KMD 완료 기록에는 도형 수 칸이 없습니다. `measure-gpu-tvb`(칸 2 넘침 수, 칸 3 최대 페이지)는 TVB 관리자의 누적값입니다. 2791 프레임에서는 모든 렌더가 `0, 17`이었습니다. 그래서 이 영수증은 대신 **드라이버가 그 제출에 넣은 그리기 수와 정점 × 인스턴스 합**을 찍습니다. 이 둘과 "TA 끝 → 끝" 구간, `rt-average`를 함께 보면 아래처럼 읽습니다.
+- 색 패스 제출에 그리기와 정점이 들어갔고 TA 끝 뒤 시간이 다른 작은 렌더와 같다 → 도형이 화면에 닿지 않음(정점 위치·클립 쪽)일 가능성이 큽니다.
+- 그리기 수가 0이다 → 그리기가 다른 배치로 갔거나 버려짐.
+
+### D. pso-state `0x3108`·`0x3109` 풀이 — 스텐실·깊이 한계 시험
+
+칸 1의 정의는 차례 2입니다: 깊이 \| 쓰기 << 1 \| 스텐실 << 2 \| 깊이 자르기 << 3 \| 앞면 CCW << 4 \| 컬 << 8 \| 채우기 << 12.
+
+| 값 | 깊이 | 깊이 쓰기 | 스텐실 | 깊이 자르기 | 앞면 | 컬 | 채우기 |
+|---|---|---|---|---|---|---|---|
+| `0x3109` (Forward+ 색, 원래) | 켬 | 끔 | **끔** | 켬 | CW | 1 NONE | 3 SOLID |
+| `0x3108` (같은 PSO, DIAG `0x1`) | 끔 | 끔 | **끔** | 켬 | CW | NONE | SOLID |
+| `0x310a` (mobile 색, DIAG `0x1` 뒤) | 끔 | 켬(깊이가 꺼져 효과 없음) | **끔** | 켬 | CW | NONE | SOLID |
+
+- **스텐실 시험은 어느 색 PSO에서도 꺼져 있습니다**(비트 2가 0).
+- **깊이 한계 시험도 켤 수 없습니다.** `DepthBoundsTestEnable`이 켜진 PSO는 만들 때 거절되고(`agx_d3d12_ddi.cpp` 8206~8212, `DepthBoundsTestSupported` FALSE), `OMSetDepthBounds`가 [0, 1] 밖이면 `kErrListDepthBounds`(41)로 거절됩니다. 2791 추적에는 자리 41 거절이 없습니다.
+- 샘플 마스크는 `ffffffff`(칸 3)이고, RT0 쓰기 마스크는 `f`(칸 9)입니다.
+- 시저는 D3D12에서 늘 켜져 있고(`rast.scissor = 1`), 2789 `draw-state`의 시저는 RT 전체(0, 0, 1280, 720)입니다. DIAG `0x10`(시저 없음)도 그림을 바꾸지 못했습니다.
+- 깊이 자르기는 켜져 있습니다(`rast.depth_clip_near/far`). 다만 `rast.depth_clamp = 1`도 켜져 있어, z가 범위 밖인 정점이 잘리는 방식이 D3D와 다를 수 있습니다. **이것은 확인 전의 가설입니다.** C의 영수증과 `0x1c5`(z 0.5 삼각형) 결과가 가릅니다.
+
+### E. DIAG `0x400` — 색 패스 첫 그리기에 묶인 버퍼 (`DiagBindDump`, `agx_d3d12_ddi.cpp` 7405~7484, 부르는 곳 7487)
+
+DIAG 대상 PSO(뒤 프레임은 `APPLE_AGX_D3D12_DIAG_TAG=2c296d4b`, 첫 프레임은 `eb0d061f`)의 1·2·256·1024번째 그리기에서, VS와 PS에 묶인 상수 버퍼와 버퍼 SRV마다 한 줄씩 찍습니다. 내용은 winsys의 새 `AgxD3d12OwnerBufferRead`(3263~3288, Asahi `buffer_map`이 쓰는 쪽을 기다림)로 읽습니다.
+
+`measure-d3d12-bind-dump` 칸: 0 PS 태그, 1 대상 그리기 번호, 2 단계(0 VS, 1 PS), 3 종류(1 루트·칸 CBV, 2 표 CBV, 3 루트 상수, 4 루트·칸 SRV, 5 표 버퍼 SRV), 4 칸, 5 루트 인자 번호 + 1(0 = 표), **6·7 GPU VA**, **8 바이트**, 9 힙 표시(CPU가 봄 \| 배치 별칭 << 1 \| CPU 매핑 있음 << 2 \| 볼륨 << 3), 10 읽기 hr, **11~14 owner 버퍼의 앞 16바이트**, **15~18 힙 CPU 쪽의 앞 16바이트**(없으면 `ffffffff` 넷).
+
+두 벌을 찍는 까닭이 있습니다. 우리 UMD는 CPU가 보는 힙을 사설 사본으로 두고, 제출이 참조하는 칸만 제출 때 GPU 쪽으로 올립니다(`umd_gpuva_windows.c` `CopyHeld` 1388~1500, 차례 1 표). 그래서 두 벌이 다르면, 그것이 바로 "Godot이 쓴 값이 GPU에 아직 없다"는 단서입니다. 다만 프레임의 첫 제출 전에는 정상이어도 다를 수 있습니다. 그래서 256·1024번째 그리기(뒤 프레임)도 찍습니다.
+
+**Godot이 버퍼를 올리는 방식** (Godot 4.7 `drivers/d3d12/rendering_device_driver_d3d12.cpp`, 차례 1에서 읽은 줄):
+- 장면 데이터·인스턴스 데이터 같은 **동적 지속 버퍼**는 UPLOAD 힙에 두고, 만들 때 한 번만 Map한 채 프레임마다 씁니다(903~911, 946~955).
+- 그 버퍼는 루트 CBV·SRV로 `주소 + 크기 × 프레임`에 묶습니다(4851~4862). 즉 **프레임마다 바뀌는 링 버퍼이고, 루트 뷰의 오프셋이 큽니다.**
+- 균일 집합의 UBO는 표 안의 CBV입니다(3503~3514).
+- 버퍼는 D3D12MA가 힙에 배치한 자원입니다.
+- 시험 단계 `g-dynamic-persistent`(DXBC)와 `x-sm6-*`(DXIL, 계속 Map한 UPLOAD 인스턴스 버퍼를 루트 SRV로)는 통과했습니다. 그러나 둘 다 **프레임 오프셋이 0인 첫 칸**만 썼습니다. E의 영수증 칸 6·7(VA)과 칸 11~18이 Godot의 실제 오프셋과 내용을 보여 줍니다.
+
+### 이번에 고친 것 / 고치지 않은 것
+
+| 무엇 | 상태 |
+|---|---|
+| UMD | 바꾼 단계의 루트 묶기 거절 고침(A). DIAG `0x200`·`0x400` 영수증. DIAG가 0이면 동작은 2791과 같음 |
+| winsys | `AgxD3d12OwnerBufferRead`, `AgxD3d12OwnerNoteDraw`, 렌더 제출 훅 `AgxWin32RenderSubmitHook`(기본 꺼짐) |
+| KMD·ICD | 바뀌지 않음 |
+| 색 패스가 비는 원인 | **미확정.** 이번 판의 바꿔치기(`0x145`·`0x1c5`)와 `0x200`·`0x400`이 정점 쪽·픽셀 쪽과 버퍼 내용을 가립니다 |
+
+`P54-driver.diff`는 바탕 2787(커밋 777bb6a) 대비 차례 1~5를 합한 차이입니다.
+
+### 빌드 기록 (차례 5)
+
+`build-p54.sh`(기본 판 2792)를 처음부터 한 번 돌렸습니다(실행 이름 `j274p54-11271439`, 2026-11-27 14:39~14:48). 16단계 모두 rc=0이고 prlctl 재시도는 없었습니다.
+- 패키지: DriverVer 30.0.2792.0, `Package versions coherent: 30.0.2792.0`, STAMPINF/INF2CAT/SIGN 0, INFVERIF_RC 1627.
+- ICD: `COMPILE_PASS 26 warnings=69`, `EXPORTS_DRV 19/19`.
+- 16단계: dxc 12개 모두 0, `DXIL_HEADER_OK=True`.
+- UMD 셋(ARM64·x64·x86)에 `measure-d3d12-pass-submit`와 `measure-d3d12-bind-dump` 문자열이 있습니다. 패키지의 assert 검사도 통과했습니다.
+- 결과물은 `vm-share/media/nwoas/out/j274-full-20261127-1439-p54`이고, 전체 출력은 `build-logs/p54t5-build-2792-1439.txt`, 배달 목록은 같은 폴더의 `delivery-p54.json`(10개 파일)입니다.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18406400 | `d238a2d80eabacf5d0e896a552de9d80e7d0a8fedfbe3e9ccb4ef783a406af13` |
+| AppleAgxRenderAdmission.sys | 654096 | `e68ca3ac8294020c949f2d8dcd93e82e5424e003b9d45981759d672e99fb96fe` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `7ef0424aab5832a090975658c4b67ee72cc04f820494ac2d2d3a6aa17d0d03e9` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13548032 | `510f051fd6d0764ee08daec8020d67fa5480c79fa04f561c0d3afc662d19536e` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14117888 | `64caf96f294df16b912a022e855a57638dd6fac49a9fda2ab75b3d33be664195` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13760512 | `878f08be28aa675f61dd03e63a9568a26ce3ea3ccb21aaf0ef4327186569cf8b` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `8cfbcd9384990d3522347f644d2ae295691532978865d5ab3faba2cb85916c9c` |
+| appleagxrenderadmission.cat | 5101 | `9efd2e34a047768af2bd56fd726842fc4f7ebecfc8c2a2e71e958e3adcff88ce` |
+| nwd3d12_godotinit-arm64.exe (결과물 폴더 맨 위, 패키지 밖) | 292864 | `f2f60149bec74e5d3fbea250f9dc4fcad3789820879755907598af5aef1b79e6` |
+| nwd3d12_godotinit-x64.exe | 301056 | `ef7a54aed7dfdee2b6266a37217ad2fdf14dc454ddb0abf431df3c98332eb264` |
+| nwgl_probe.exe (P53) | 292352 | `4f4e8aed9e8d15fed675ac4e75526cc80d90aaaee673a1ce69992355462f93b8` |
+| nwd3d11_copy-arm64.exe (P49) | 165376 | `40caf7e126c9f94f6f626faf763484cd93599c193be9ea3499dd5c7a90b15b95` |
+| nwd3d11_copy-x64.exe (P49) | 179712 | `ba4251ed6d04796819ffed8dd21e83689dfa3cffa84a50d4f538185cca8e1121` |
+
+시험 프로그램은 결과물 폴더의 exe 둘을 VM 로그인 사용자 세션의 WARP로 돌렸습니다(전문 `build-logs/p54t5-probe-vm-warp.txt`).
+
+| 실행 | arm64 | x64 |
+|---|---|---|
+| 변수 없음 | `passed=71 failed=0 removed=0x00000000 result=PASS` | 같음 |
+| `--diag-swap 0x145` | `x-sm6-diag-swap` PASS, `passed=5 failed=0` | 같음 |
+| `--diag-swap 0x1c5` | 같음 | 같음 |
+
+`--diag-swap`의 WARP 결과는 바꾸지 않은 쪽 기대(`expected_swap=0x0`, 빨강·녹색)입니다.
+
+**VM에는 우리 드라이버가 없습니다.** 그래서 이것은 시험 프로그램이 맞게 짜였다는 확인뿐입니다. 2792 UMD의 새 코드는 한 번도 돌지 않았습니다: 바꿔치기 고침, 제출 훅, 버퍼 읽기. 개발 중 VM 폴더 `C:\agx\p54t5-godotinit-dev`는 출력을 `build-logs/p54t5-probe-vm-dev-runs.txt`로 옮긴 뒤 지웠습니다.
+
+### 아직 모르는 것 (`P54-HW-REQUEST.md`)
+
+- 실기에서 `x-sm6-diag-swap`(`0x145`·`0x1c5`)이 PASS인지. A의 원인 풀이가 맞는지를 이것이 가립니다.
+- Godot 색 패스에서 바꿔치기 결과(`0x145`·`0x1c5`)로 가르는 정점 쪽·픽셀 쪽.
+- `measure-d3d12-pass-submit`로 이은 색 패스 제출의 그리기 수·정점 수와 GPU 구간.
+- `measure-d3d12-bind-dump`의 GPU 쪽·CPU 쪽 내용이 같은지(업로드 쪽인지).
+
+## P54 차례 6 (판 2793) — 정점 쪽을 둘로 가르는 시험 단계 아홉 개와, 색 패스 그리기가 정점 단계에 넘기는 값의 영수증
+
+결론: **원인은 아직 찾지 못했습니다. 그래서 동작을 바꾸는 고침은 넣지 않았습니다.** 2792 실기로 원인이 정점 쪽으로 좁혀졌습니다(`P54-HW-RESULTS.md` 6차: PS를 자홍 단색으로 바꾸고 깊이·컬링을 꺼도 RT0가 비었음). 이번 판은 정점 쪽을 둘로 가릅니다.
+- **(가) 정점·인덱스 가져오기:** 큰 버퍼 중간의 VB·IB, 배치 자원, StartIndex·BaseVertex·StartInstance.
+- **(나) VS 계산:** 루트 SRV의 큰 오프셋, 루트 상수로 받은 인스턴스 색인, 표 CBV·루트 CBV의 큰 오프셋과 실제로 쓰이는 행렬.
+
+시험 단계로 넣은 것은 위 둘입니다. Godot의 색 패스 그리기에서는 **DIAG `0x800`** 영수증이 다음을 GPU 쪽에서 읽어 찍습니다.
+- 그리기 인자.
+- 첫 인덱스 3개와 그 정점 위치.
+- 인스턴스 기록과 장면 행렬.
+- 그것으로 UMD 안에서 계산한 첫 정점의 클립 좌표.
+
+VM WARP에서 시험 프로그램은 arm64·x64 모두 81/81입니다(71 + `y-setup` + `y-*` 아홉). 모든 것은 [빌드만, 실기 전]입니다.
+
+### A. 시험 단계 `y-*` (`godot_stages_dxil.inc` `BigStages` 352~, 부르는 곳 712)
+
+Godot은 D3D12MA로 여러 메시의 VB·IB를 큰 버퍼·힙 안에 두고 오프셋으로 그립니다. 2789 `draw-state`의 VB0 오프셋은 `0x470000`, IB 오프셋은 `0x490000`이었습니다. 지금까지의 단계는 오프셋 0 근처만 썼습니다.
+
+공통 조건:
+- SM 6 VS(`vs_main`, `PUSH8`)와 PS(`ps_one`), Godot 레지스터 번호, 루트 상수 8 dword를 씁니다.
+- 정점 요소는 형식 6·0x0b·0x10, 보폭 12·8·8을 칸 0·1·2에 둡니다. 단, 화소 값은 칸 0(위치)에만 기대고, 형식 0x0b·0x10은 가져오기만 할 뿐 화소에 영향이 없습니다.
+- 판정: 인스턴스 0이 (16, 32)에서 빨강, 인스턴스 1이 (48, 32)에서 녹색, 구석은 지운 색.
+- 행렬을 옮기는 두 단계(x + 1)는 (16, 32)가 지운 색, (48, 32)가 빨강입니다.
+
+| 단계 | 갈래 | 하는 일 | 실기에서 FAIL이면 |
+|---|---|---|---|
+| `y-vb-ib-offset` | (가) | 8 MB DEFAULT 버퍼의 0x470000에 VB0, +0x8000에 VB1, +0xc000에 VB2, 0x490000에 IB16 | 큰 뷰 오프셋 |
+| `y-placed-vb-ib` | (가) | 8 MB 버퍼 힙의 0x470000·0x490000에 놓은 배치 버퍼 둘(D3D12MA 방식), 뷰 오프셋 0 | 힙 깊숙한 배치 자원 |
+| `y-start-index` | (가) | IB 앞에 범위 밖 인덱스 6개, StartIndexLocation 6 | StartIndex |
+| `y-base-vertex` | (가) | 정점 0~3을 화면 밖에 두고 4~7에 사각형, BaseVertexLocation 4 | BaseVertex |
+| `y-start-instance` | (가) | StartInstanceLocation 1 (D3D12에서 SV_InstanceID는 그래도 0부터) | SV_InstanceID에 시작 인스턴스가 섞임 |
+| `y-inst-root-offset` | (나) | 인스턴스 버퍼를 계속 Map한 4 MB UPLOAD 링에 두고, 루트 SRV를 +3 MB에, 인스턴스 색인 5(루트 상수) | 큰 루트 SRV 오프셋 |
+| `y-inst-index` | (나) | 인스턴스 색인 0x119(2792 bind-dump에서 Godot이 쓴 값), 루트 SRV 오프셋 0 | 큰 인스턴스 색인 |
+| `y-scene-table-offset` | (나) | 장면 CBV(표)를 버퍼의 1.5 MB에, x를 +1 옮기는 행렬 | 표 CBV 오프셋, 행렬이 VS에 닿는지 |
+| `y-scene-root-cbv` | (나) | 장면 CBV를 루트 CBV로, 버퍼의 2 MB에, 같은 행렬(루트 서명에 루트 CBV를 더한 변형) | 큰 루트 CBV 오프셋 |
+
+WARP 값(`build-logs/p54t6-probe-vm-warp.txt`):
+- 옮기지 않은 단계: `inst0=1,0,0,1 inst1=0,1,0,1`.
+- 옮긴 두 단계: `inst0=0.200,0.298,0.451,1 inst1=1,0,0,1`.
+
+### B. DIAG `0x800` — 대상 PSO 그리기가 정점 단계에 넘기는 것 (`DiagDrawFetch`, `agx_d3d12_ddi.cpp` 7489~7650, 부르는 곳 7674)
+
+대상 PSO(DIAG 대상 규칙, Forward+는 `APPLE_AGX_D3D12_DIAG_TAG=2c296d4b`)의 1·2·256·1024번째 그리기마다 다섯 줄을 찍습니다. 칸은 `qpc=` 뒤 0부터입니다.
+
+| 줄 | 칸 |
+|---|---|
+| `measure-d3d12-draw-args` | 0 PS 태그, 1 대상 그리기 번호, 2 IndexCount(VertexCount), 3 InstanceCount, 4 StartIndex(StartVertex), 5 BaseVertex, 6 StartInstance, 7 인덱스 크기(0 = 인덱스 없음), 8·9 IB VA, 10 IB 뷰에서 그 힙 끝까지의 바이트, 그다음 VB0·VB1·VB2마다 VA lo·hi, 보폭, 힙 끝까지의 바이트(11~22) |
+| `measure-d3d12-draw-fetch` | 0 태그, 1 번호, 2 hr, 3~5 첫 인덱스 셋(StartIndex부터), 그다음 정점마다 {입력 레지스터 0 요소의 형식, 그 정점의 앞 12바이트 세 단어}(6~17). 정점 = 인덱스 + BaseVertex |
+| `measure-d3d12-draw-instance` | 0 태그, 1 번호, 2 hr, 3 루트 상수의 CB 칸, 4 push[0](Godot의 인스턴스 색인), 5 루트 SRV 칸, 6·7 그 VA, 8~27 인스턴스 기록(push[0] × 176)의 앞 80바이트: 0·16·32 모델 행 셋, 48 AABB 위치, 64 AABB 크기 |
+| `measure-d3d12-draw-cbv` (둘) | 0 태그, 1 번호, 2 CB 칸, 3 바이트 오프셋, 4 hr, 5~20 16단어. 오프셋 0 = 레지스터 0~3(투영, 열), 오프셋 176 = 레지스터 11~14(뷰 행 셋 + 하나) |
+| `measure-d3d12-draw-clip` | 0 태그, 1 번호, 그다음 float 비트로 local xyz(위치 × AABB 크기 + AABB 위치), world xyz(모델 행 · (local, 1)), view xyz(레지스터 11~13 · (world, 1)), clip xyzw(투영 열 × (view, 1), y 부호 뒤집음) |
+
+**셈은 2c296d4b VS를 따릅니다.** 근거는 `p54t4-shaders/pso-4408-20-2c296d4b-vs.ll`의 다음 줄입니다.
+
+| 셈 | `.ll` 줄 |
+|---|---|
+| local | 156~176 |
+| 모델 행 | 289~301 |
+| 모델 × 뷰 | 598~648 |
+| 뷰 위치 | 727~740 |
+| 투영과 y 뒤집기 | 765~801 |
+
+- 인스턴스 표시 비트 4가 꺼진 보통 길만 따랐습니다(307~311). 그래서 이 셈은 w ≤ 0, NaN, 크기의 자릿수를 보는 데 쓰고, 정확한 화소에는 쓰지 않습니다. 원 단어가 함께 찍혀 다시 셀 수 있습니다.
+- 장면 CBV 칸은 `APPLE_AGX_D3D12_DIAG_SCENE_SLOT`(기본 2)입니다. 2c296d4b VS의 상수 버퍼를 (공간, 레지스터) 순서로 놓으면 셋째가 `scene_data_block`(cb100000000)입니다. **mobile의 VS는 받아 두지 않아서 칸도 셈도 맞는지 모릅니다.**
+- 읽는 법: 정점 위치(fetch 칸 7~9 등)가 0·NaN·터무니없는 값이면 가져오기 쪽, 정상이면 VS 쪽입니다. VS 쪽이면 clip의 w ≤ 0, NaN, |x|·|y| ≫ w가 그다음 단서입니다.
+
+### C. GPU 쪽 읽기를 GPU 복사로 (`AgxD3d12OwnerBufferRead`, `agx_d3d12_windows.cpp` 3260~3305)
+
+2792는 대상 버퍼의 자기 매핑을 `buffer_map`으로 읽었습니다. 그래서 CPU가 보는 힙에서는, GPU가 실제로 가져가는 값이 아니라 CPU 쪽 사본을 읽었을 수 있습니다. 2792 bind-dump에서 종류 3·4의 "GPU 쪽"과 "CPU 쪽"이 늘 같았던 것은 그 때문일 수 있습니다.
+
+2793부터는 다음 순서로 읽습니다.
+1. 대상의 4바이트 맞춘 구간을 GPU 복사(`AgxD3d12OwnerCopy`)로 새 CPU 가시 버퍼에 옮깁니다.
+2. 그 버퍼를 `buffer_map`으로 읽습니다(Asahi가 복사 배치를 내보내고 기다림).
+
+DIAG `0x400`의 칸 11~14도 이 값이 됩니다. **다만 UMD는 제출이 참조하는 칸을 제출 때 올리므로(`CopyHeld`), 이 복사도 원본 칸을 참조해 같은 업로드를 거칩니다.** 그래서 "CPU가 쓴 칸이 그리기 제출에서 빠졌는가"는 이 읽기로 가려지지 않습니다. 그것은 A의 `y-inst-root-offset`·`y-inst-index`가 실기에서 가립니다.
+
+### D. G10c `8007000e` (진단 실패) — 한 줄 원인 (가설)
+
+**가설:** DIAG `0x1c5`는 대상 PSO(`2c296d4b`)의 VS를 "정점 3개마다 뷰포트 전체를 덮는 삼각형"으로 바꿉니다. 그래서 색 패스 그리기 371개의 정점 × 인스턴스 합 3,276,150(2792 pass-submit)이 **화면 전체 삼각형 약 109만 개**가 됩니다. 이것이 TVB·파라미터 버퍼와 그 뒤 RT0 읽기(`texture_map`의 스테이징)의 메모리를 넘겨 `E_OUTOFMEMORY`(`8007000e`)·`reject-cpu-pool-map`·장치 제거로 이어졌다고 봅니다. 확인하지 않았고, 진단용 스위치이므로 고치지 않았습니다. 시험 프로그램의 `x-sm6-diag-swap 0x1c5`(인덱스 6개)는 실기에서 통과했습니다.
+
+### 이번에 고친 것 / 고치지 않은 것
+
+| 무엇 | 상태 |
+|---|---|
+| UMD | DIAG `0x800` 영수증(B). DIAG가 0이면 동작은 2792와 같음 |
+| winsys | `AgxD3d12OwnerBufferRead`를 GPU 복사로(C, DIAG에서만 부름) |
+| KMD·ICD | 바뀌지 않음 |
+| 색 패스가 비는 원인 | **미확정.** 코드에서 확인한 것: IB 오프셋은 StartIndex로 접힘(`AgxD3d12OwnerDraw` `range.start += IndexOffset / IndexSize`), VB 오프셋은 `buffer_offset`, 뷰의 SizeInBytes는 기록하지 않고 힙 끝까지 씀(더 너그러움, 원인 아님), 루트 SRV는 크기 없이 힙 끝까지의 R32_UINT 버퍼 뷰, CBV는 64 KiB까지. 이 가운데 그림을 비게 할 자리는 찾지 못함. A·B가 실기에서 가립니다 |
+
+`P54-driver.diff`는 바탕 2787(커밋 777bb6a) 대비 차례 1~6을 합한 차이입니다.
+
+### 빌드 기록 (차례 6)
+
+`build-p54.sh`(기본 판 2793)를 두 번 처음부터 돌렸습니다. 둘 다 16단계 모두 rc=0입니다.
+
+| 실행 이름 | 결과물 | 쓸지 |
+|---|---|---|
+| `j274p54-11271514` | `out/j274-full-20261127-1514-p54`, 기록 `build-logs/p54t6-build-2793-1514.txt` | **쓰지 마십시오.** 클립 셈(뷰 행렬을 레지스터 11~13으로), GPU 복사 읽기, `y-placed-vb-ib` 단계가 들어가기 전의 소스입니다 |
+| **`j274p54-11271524`** (15:24~15:33) | **`out/j274-full-20261127-1524-p54`**, 기록 `build-logs/p54t6-build-2793-1524.txt`, 배달 목록 `delivery-p54.json`(10개 파일) | 이것을 씁니다. 1단계에서 prlctl 작업 오류로 한 번 다시 돎 |
+
+`-1524` 빌드의 확인 사항:
+- 패키지: DriverVer 30.0.2793.0, `Package versions coherent: 30.0.2793.0`, STAMPINF/INF2CAT/SIGN 0, INFVERIF_RC 1627.
+- ICD: `COMPILE_PASS 26 warnings=69`, `EXPORTS_DRV 19/19`.
+- 16단계: dxc 12개 모두 0, `DXIL_HEADER_OK=True`.
+- UMD 셋(ARM64·x64·x86)에 `measure-d3d12-draw-clip` 문자열이 있고, 패키지의 assert 검사도 통과했습니다.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18406400 | `71577221501972ea32b9f199df591da5e66dea066838f04591363a89ab66962c` |
+| AppleAgxRenderAdmission.sys | 654096 | `36df4c85617ecea31fc5089201eec00d6f6e41925704b74a630aa62d24fc7523` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `a8bcef53efd05dda2c53dbb451b97c638c99cc2310f2e63eaf437fbec5ebe33f` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13551104 | `b29619cb58d36e4162aa75f17eb8e3caa657ffbea63dd282bad358ee1e7b5f6c` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14120960 | `be0f9bf6b8c5916b21fc84129dff7075d6609cb5a197737b269aa30df9fce39b` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13763584 | `f0f23cd254ebb1e108fa388d1c4c87233413d89da1f319f28d9ba3470d81cf09` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `e825777edc13bb11824eef52312d2f51aa35e5c469f825a57c0e8af00342ee77` |
+| appleagxrenderadmission.cat | 5101 | `7d412048c4702b0792efa281792bab61a3544e1d63cc0296468b463c877ce3ad` |
+| nwd3d12_godotinit-arm64.exe (결과물 폴더 맨 위, 패키지 밖) | 300032 | `e1cdf9690aea7c6941c9b5543dccda1f0a3e80a7a0aa86452ebfa2440dcca207` |
+| nwd3d12_godotinit-x64.exe | 307712 | `f127e9bb9c1b3fed76519e104ff349f74ce59122d4ff4c94bbc4447dc2a24f0b` |
+| nwgl_probe.exe (P53) | 292352 | `f13d6e4a5dc8214f2b20165a39e5b96dae36666d94d5df0ce88bb6d9eae2c37e` |
+| nwd3d11_copy-arm64.exe (P49) | 165376 | `ad6ff2bbca73f1904aade59790dc624ef50e970c1c786ffd4852eacc668f9357` |
+| nwd3d11_copy-x64.exe (P49) | 179712 | `4b628e6331875112c7c6e2e4d867b289a865f10bcf74307565b1957b5aa097ac` |
+
+시험 프로그램은 결과물 폴더의 exe 둘을 VM 로그인 사용자 세션의 WARP로 돌렸습니다(`--warp --timeout 240`, 전문 `build-logs/p54t6-probe-vm-warp.txt`). arm64·x64 모두 `passed=81 failed=0 removed=0x00000000 result=PASS`입니다.
+
+**VM에는 우리 드라이버가 없습니다.** 그래서 이것은 시험 프로그램이 맞게 짜였다는 확인뿐이고, 2793 UMD의 새 코드(DIAG `0x800`, GPU 복사 읽기)는 한 번도 돌지 않았습니다. 빌드가 됐다는 것이 Godot이 그린다는 뜻도 아닙니다. 개발 중 VM 폴더 `C:\agx\p54t6-godotinit-dev`·`C:\agx\p54t6b-godotinit-dev`는 출력을 `build-logs/p54t6-probe-vm-dev-runs.txt`·`p54t6b-probe-vm-dev-runs.txt`로 옮긴 뒤 지웠습니다.
+
+### 아직 모르는 것 (`P54-HW-REQUEST.md`)
+
+- 실기에서 `y-*` 아홉 가운데 FAIL인 단계가 있는지. 있으면 그것이 가져오기 쪽인지 VS 쪽인지를 바로 말해 주고, 다음 차례의 고칠 자리가 됩니다.
+- Godot 색 패스 첫 정점의 위치(`draw-fetch`)와 클립 좌표(`draw-clip`).
+- 모두 정상이면 남는 것은 래스터·클립 쪽입니다(깊이 자르기와 `depth_clamp`, 차례 5 D의 가설).
+
+## P54 차례 7 (판 2794) — 변환 결과를 실기에서 떨구는 스위치, 원래 Godot VS에 대한 NIR 진단 둘, 깊이 선행 패스의 깊이 영수증
+
+결론: **원인은 아직 찾지 못했고, 동작을 바꾸는 고침은 없습니다.** 2793 실기(`P54-HW-RESULTS.md` 7차)로 다음이 확정됐습니다.
+- Godot 색 패스의 입력(그리기 인자, IB·VB, 정점 위치, 인스턴스 행렬, 장면 행렬)은 GPU 쪽에서도 정상입니다.
+- UMD가 CPU로 셈한 첫 정점의 클립 좌표도 화면 안입니다.
+- 그래서 남은 것은 **우리 변환 경로가 만든 VS가 GPU에서 내는 결과, 또는 그 뒤 래스터**입니다.
+
+이번 판은 그것을 실기 한 번에 보도록 세 가지를 한 판에 넣었습니다.
+1. **번역 결과 덤프**: SPIR-V, 앞단 NIR, Asahi가 전처리한 NIR, 셰이더 정보·UVS 배치·기계어.
+2. **원래 Godot VS에 대한 NIR 진단 둘**: DIAG `0x1000`(위치만 덮어씀), `0x2000`(위치 외 출력 0).
+3. **깊이 선행 패스 뒤 깊이 버퍼 영수증**: DIAG `0x4000`.
+
+그리고 Godot VS 입출력 배치를 따르는 시험 단계 `x-sm6-godot-io`를 넣었습니다. VM WARP는 arm64·x64 모두 82/82입니다. 모든 것은 [빌드만, 실기 전]입니다.
+
+### A. 번역 결과 덤프 `APPLE_AGX_D3D12_DUMP_TAG`
+
+대상 PSO는 PS 태그로 고릅니다. 16진 최대 8개를 쉼표나 빈칸으로 나열하거나, `all`을 줍니다(`agx_d3d12_ddi.cpp` `D3d12DumpTag` 5494~5520). UMD는 `CompileGraphics`에서 그 PSO의 `AgxD3d12OwnerCreateGraphics` 앞뒤로 owner에 진단 범위를 둡니다(`AgxD3d12OwnerSetDiagScope`, 5702~5704). owner는 그 범위 안에서 번역하는 VS·PS마다 아래 파일을 씁니다.
+
+파일 위치는 `APPLE_AGX_D3D12_SHADER_DUMP_DIR`(없으면 `%TEMP%\agx-d3d12-shaders`)이고, 이름 앞부분은 `t<PS 태그>-p<pid>-n<순번>-s<Mesa 단계: 0 VS, 4 FS>`입니다.
+
+| 파일 | 내용 | 만드는 곳 |
+|---|---|---|
+| `.spv` | dxil-spirv가 낸 SPIR-V | `agx_dxil_to_nir.c` 1045~1046의 훅 `agx_dxil_spirv_hook` → `agx_d3d12_windows.cpp` `diag_spirv_hook` |
+| `-frontend.nir` | Asahi에 넘기는 번역 NIR. NIR 진단 전, Asahi 낮추기 전 | `diag_before_create` 4231, `dxbc_nir_print_file`(`dxbc_to_nir.c` 4305) |
+| `-agx.nir`, `-agx-early.nir` | Asahi 전처리(`agx_preprocess_nir`)를 거친 NIR. CSO의 `serialized_nir`·`early_serialized_nir`를 되살려 출력 | `agx_win32_gpuva_batch.c` `AgxWin32DumpShaderCso` 468 |
+| `-info.txt` | 아래 목록 | 같음 |
+| `-v<n>.bin` | 변형마다 기계어(`binary_size` 바이트) | 같음 |
+
+`-info.txt`에 적는 것(변형마다):
+- `agx_shader_info`: binary/main 크기, push 수, GPR, 출력 마스크, `writes_layer_viewport`, `nonzero_viewport`.
+- **UVS 배치**: 쓰는 varying 슬롯, 위치·varying·점 크기·레이어/뷰포트·클립 거리 그룹의 오프셋, 슬롯별 성분 수.
+- push 범위와 읽는 정점 속성 성분.
+- CSO 쪽 정보: flat·linear 입력 마스크, 컬 거리 크기.
+
+그 밖의 처리:
+- 600 KB를 넘는 파일은 `.000`, `.001`, …(각 600 KB)로 나누고 전체 파일은 지웁니다(`diag_split`). 색 패스 PS의 NIR 글은 수 MB라 여러 조각이 됩니다.
+- 영수증 `measure-d3d12-translate-dump` {PS 태그, 단계, 순번, 쓴 파일 수, 앞단 NIR 바이트, SPIR-V 바이트, 적용한 NIR 진단(2 위치, 4 출력 0)}(`diag_after_create` 4250).
+- AGX 디스어셈블리는 넣지 못했습니다. UMD에 디스어셈블러(`agx_disassemble`)가 없습니다(맵 파일에는 IR 출력 `agx_print_shader`뿐이고, 그것은 컴파일 중에만 씀). 대신 기계어 `.bin`을 남깁니다.
+- `nir_print_shader`는 패키지 UMD에 들어 있습니다(2793 `symbols/*.map`: `libnir:nir_print.c.obj`, ARM64·x64). `dump_shader_nir`의 "UMD에 nir_print가 없다"는 옛 주석(EXP1997/1999)은 지금 빌드와 맞지 않습니다.
+
+### B. NIR 진단 DIAG `0x1000`·`0x2000` (원래 Godot VS, 그리기는 그대로)
+
+대상 PSO(DIAG 대상 규칙 또는 `APPLE_AGX_D3D12_DIAG_TAG`)의 **원래 DXIL VS**를 번역한 NIR에, 마지막 출력 저장 뒤로 저장 하나를 더합니다(`dxbc_to_nir.c` 4240~4300). `dxbc_nir_finalize`가 끝난 NIR에서 출력은 아직 변수이고, 끝에서 한 번 저장됩니다(`nir_lower_io_vars_to_temporaries`, `dxbc_to_nir.c` 3820~3828). 그 뒤 io 낮추기는 Asahi 전처리에서만 합니다(DXIL 경로의 tess 예외 `agx_dxil_to_nir.c` 1178 제외). 그래서 덧붙인 저장이 마지막 값이 됩니다.
+
+| 비트 | 하는 일 | 쓰는 법 |
+|---|---|---|
+| `0x1000` | 위치 출력만 정점 ID로 덮어씀: (id == 1 ? 3 : −1, id == 2 ? 3 : −1, 0.5, 1). **정점 1과 2를 함께 가진 삼각형만** 뷰포트를 덮고, 나머지는 면적 0. 2792 G10c(`0x1c5`, 삼각형마다 화면 전체 → `8007000e`)처럼 화면 전체 삼각형이 수십만 개 생기지 않게 함. 다른 출력·계산은 그대로 | `0x1145`(+ `0x40` 자홍 PS, `0x1` 깊이 끔, `0x4` 컬링 끔, `0x100` RT0 평균) |
+| `0x2000` | 위치 외의 모든 VS 출력에 0을 씀(벡터·스칼라·그 배열). 위치는 원래 셈 | `0x2145` |
+| 둘 다 | | `0x3145` |
+
+- NIR 진단을 받은 PSO는 `pso-state` 마지막 칸에 `0x20000000`이 더해집니다.
+- min/max 샘플러 변형(`MinmaxVariant`)을 다시 만들 때는 진단 범위가 없어 적용되지 않습니다. Godot의 색 패스는 그런 샘플러를 쓰지 않는 것으로 봅니다(확인 전).
+
+읽는 법(자홍 PS와 함께):
+
+| `0x1145` | `0x2145` | 뜻 |
+|---|---|---|
+| 자홍 나옴 | — | VS는 돌고 래스터·출력 병합은 됨 → **원래 VS의 위치 값**이 틀림(덤프의 `-agx.nir`·`-info.txt`로 따라감) |
+| 안 나옴 | 나옴 | 위치 외 출력(레이어·뷰포트 색인·클립 거리·점 크기, 또는 varying 배치) 쪽 |
+| 안 나옴 | 안 나옴 | VS 실행 자체나 링크, 또는 래스터 쪽 |
+
+시험 프로그램 `x-sm6-diag-swap`이 같은 비트의 실기 기대값을 가집니다. `NWGI_DIAG_SWAP=0x1045`이면 전부 자홍, `0x2045`이면 두 인스턴스만 자홍(`godot_stages_dxil.inc` `DiagSwapStage`). Godot 실행 전에 이것부터 돌려, 바꾼 진단 자체가 실기에서 맞는지 먼저 봅니다.
+
+### C. DIAG `0x4000` — 깊이 전용 패스 뒤의 깊이 버퍼 (`DiagDepthAverage`, `agx_d3d12_ddi.cpp` 7706~7776)
+
+RT가 없고 DSV가 있으며 깊이 쓰기가 켜진 그리기가 대상입니다. Godot의 깊이 선행 패스 `313e3dde`·`38203963`과 그림자·아틀라스 패스가 여기에 듭니다. 그 패스가 끝난 뒤(다른 DSV나 깊이 전용이 아닌 그리기 직전) 깊이 텍스처를 읽습니다(winsys `AgxD3d12OwnerDepthAverage` 3306, 형식의 `unpack_z_float`). 깊이 텍스처마다 1·2·64·256번째 패스를 읽고, 최대 64줄입니다.
+
+`measure-d3d12-depth-average` {마지막 PS 태그, DSV 형식, 그 텍스처의 패스 번호, hr, pipe 형식, 너비, 높이, **평균 깊이 ×10⁶**, **(0,0)과 다른 화소 수**, (0,0) 깊이 ×10⁶, 최소, 최대 ×10⁶, 정확히 0인 화소 수, 정확히 1인 화소 수}.
+
+Godot은 역방향 깊이라 지우기 값이 0입니다. 선행 패스가 아무것도 못 썼으면 "다른 화소 0, 0인 화소 = 전부"입니다.
+
+### D. 시험 단계 `x-sm6-godot-io`
+
+Godot 색 VS(`2c296d4b`)의 입출력 배치를 따른 단계입니다.
+- 입력: `TEXCOORD0`·`TEXCOORD1`·`TEXCOORD4`(셋째 요소의 의미 색인이 4, 레지스터는 2).
+- 출력: `TEXCOORD0~2`(linear), `TEXCOORD3`(nointerpolation uint), 그다음 **마지막 행(4)에 `SV_Position`**.
+- 위치: 3 행 인스턴스 행렬과 장면 행렬로 셈.
+- 판정: 인스턴스 0 빨강, 1 녹색(`godot_sm6.hlsl` 끝, `godot_stages_dxil.inc` 6번 블록 7번째).
+
+WARP에서 PASS입니다. 톤매핑 VS(`0f61f582`, 보임)도 `SV_Position`이 둘째 행이므로, "위치가 첫 행이 아니면 틀린다"는 가설은 이미 약합니다.
+
+### E. 후보별 확인 정도 (지휘 세션 목록)
+
+| 후보 | 이번에 본 것 | 판정 |
+|---|---|---|
+| VS 출력이 많을 때 varying 슬롯 배정·링크 | 출력은 SPIR-V Location을 가진 변수로 Asahi에 감(A의 설명). 슬롯 배정은 Asahi(`agx_nir_lower_uvs`, `agx_uvs.h`). **코드는 끝까지 읽지 않음.** `-info.txt`의 UVS 배치와 `x-sm6-godot-io` 실기가 가림 | 미확정 |
+| 64비트·정수 나눗셈·비트 연산 낮추기 | 2c296d4b VS에 `udiv`/`sdiv`/`urem`·64비트 연산 없음, `Ubfe` 둘은 상수 인자(`.ll` 381·383). 38203963 VS도 나눗셈·64비트 없음 | 이 VS에는 해당 없음 |
+| `ByteAddressBuffer` Load4의 정렬 | VS의 읽기는 모두 `rawBufferLoad` mask 15, alignment 4, 오프셋 = 인스턴스 × 176 + 0/16/32/48/64/80/96(`.ll` 156~162, 289~307, 579). 원시 SRV는 R32_UINT 버퍼 뷰(`remap_srv`, `agx_dxil_to_nir.c` 240~248). 같은 꼴(Load4, 48바이트 보폭, 큰 색인 0x119, +3 MB 루트 SRV)은 `y-inst-*`가 실기에서 통과 | 원인 아님(실기 근거) |
+| 행렬의 행/열 우선, `mul` 순서 | DXIL은 이미 스칼라 연산이라 변환기가 순서를 고를 일이 없음. CPU 셈(차례 6 B, `.ll` 그대로)의 클립 좌표가 화면 안 | 원인 아님 |
+| `dx.op.loadInput` 성분 색인, 형식 0x0b | VS는 1행(TEXCOORD1)의 xyzw를 읽음(`.ll` 140~143). 2793 `draw-args`에서 VB1은 VB0와 **다른 뷰**(같은 버퍼 안, VB0 + 0x30, 보폭 8)이고 위치와 칸을 나누지 않음. 위치는 0행 xyz만 씀(서명의 의존 표 `output 0 depends on inputs: {0, 1, 2, 12}`) | 위치에는 영향 없음 |
+| VS의 루트 상수 오프셋 | VS는 push 0행 .x만 읽음(`.ll` 145~148). 2792 bind-dump의 루트 상수 첫 dword(0, 1, 0xff, 0x119)와 2793 `draw-instance`가 그 값으로 맞는 인스턴스 기록을 읽음 | 원인 아님 |
+| depth clip + depth clamp 동시 켜짐 | `rast.depth_clip_near/far = DepthClipEnable`, `rast.depth_clamp = 1`(`agx_d3d12_windows.cpp` `AgxD3d12OwnerCreateGraphics`). 2793 클립 z/w ≈ 0.001로 [0, 1] 안. Asahi의 클립 처리 코드는 읽지 않음 | 미확정(C·B가 가림) |
+
+### F. Godot 요구 표 (차례 2 표에 더함)
+
+| Godot가 쓰는 것 | 2793 실기까지 | 2794 |
+|---|---|---|
+| 큰 버퍼·힙 안의 VB·IB, 0이 아닌 StartIndex·BaseVertex·StartInstance | `y-*` 실기 통과 | 같음 |
+| 루트 SRV 큰 오프셋, 인스턴스 색인 0x119, 표·루트 CBV 큰 오프셋 | `y-*` 실기 통과 | 같음 |
+| 색 패스 입력(그리기 인자, 정점 위치, 인스턴스·장면 행렬) | GPU 쪽에서 정상(7차) | — |
+| 색 패스 VS의 출력 → 화면 | **빈 그림** | 덤프(A), NIR 진단(B) |
+| 깊이 선행 패스의 깊이 쓰기 | 본 적 없음 | DIAG `0x4000`(C) |
+| VS 입출력 배치(TEXCOORD4 입력, 위치가 마지막 행, flat uint 출력) | 시험 없음 | `x-sm6-godot-io` |
+
+### 이번에 고친 것 / 고치지 않은 것
+
+| 무엇 | 상태 |
+|---|---|
+| UMD | `APPLE_AGX_D3D12_DUMP_TAG`, DIAG `0x1000`·`0x2000`·`0x4000`. DIAG와 덤프 변수가 없으면 동작은 2793과 같음 |
+| winsys·DXIL·DXBC 변환기 | 덤프 훅·NIR 진단 함수·깊이 평균. 기본으로는 타지 않음 |
+| KMD·ICD | 바뀌지 않음 |
+| 색 패스가 비는 원인 | **미확정.** 2794 실기의 덤프와 NIR 진단이 가립니다 |
+
+`P54-driver.diff`는 바탕 2787(커밋 777bb6a) 대비 차례 1~7을 합한 차이입니다.
+
+### 빌드 기록 (차례 7)
+
+`build-p54.sh`(기본 판 2794)를 처음부터 한 번 돌렸습니다(실행 이름 `j274p54-11271557`, 2026-11-27 15:57~16:08). 16단계 모두 rc=0이고, prlctl 작업 오류로 한 번 다시 돈 단계가 있습니다.
+- 패키지: DriverVer 30.0.2794.0, `Package versions coherent: 30.0.2794.0`, STAMPINF/INF2CAT/SIGN 0, INFVERIF_RC 1627.
+- ICD: `COMPILE_PASS 26 warnings=69`, `EXPORTS_DRV 19/19`. ICD 크기가 2048바이트 커졌는데, 같은 winsys(`agx_win32_gpuva_batch.c`)·DXBC 변환기 객체를 함께 링크하기 때문입니다.
+- 16단계: dxc 14개 모두 0, `DXIL_HEADER_OK=True`.
+- 패키지 assert 검사 `assert_paths 0`.
+- UMD 셋에 `measure-d3d12-translate-dump`·`measure-d3d12-depth-average` 문자열이 있습니다. ARM64·x64 맵에 `AgxWin32DumpShaderCso`·`dxbc_nir_diag_vs_position`·`agx_dxil_spirv_hook`이 링크돼 있습니다.
+- 결과물 `vm-share/media/nwoas/out/j274-full-20261127-1557-p54`, 전체 출력 `build-logs/p54t7-build-2794-1557.txt`, 배달 목록 `delivery-p54.json`(10개 파일).
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18408448 | `4da838a666ba06537dc03195a80c7222336df11a9eb6d8a0156a89f27333cf69` |
+| AppleAgxRenderAdmission.sys | 654096 | `236fe8d8ed4b6099c3428e41f63da503b12dd5c42d4a88f3b1d93801f4a69f77` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `51e0287f05169aaddd3826b2a1ccf53bfbffe8dcac5f4e84b9ef7631f86bbbae` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13560320 | `5aa7990219b4ced37d472f07481df88a99bd43b86df625759b1d3432f65d083a` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14130688 | `cc892deab837805b94129b48860af4cb5d57c5d7a3b3f8d7fd4552728b60d148` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13772288 | `3c77e0b5fbe859c9ceeebb266c3ab2d197d68edd18f2b583175fadce58187976` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `745d0164f662fe1b4b24a6b724725e76d18f446f14256a37101da691ba44b9bb` |
+| appleagxrenderadmission.cat | 5101 | `42f5bf4c1e4d981f79e3c9929de2237b5003fac708bf7f9a22a1cd01d561c7ed` |
+| nwd3d12_godotinit-arm64.exe (결과물 폴더 맨 위, 패키지 밖) | 311808 | `c9cf04fc80c742f1ac8102ec2dddf61001561ca3f7518c5a7bcf5225e468ffc6` |
+| nwd3d12_godotinit-x64.exe | 319488 | `7db5d1eeb511924da0d9dea7de4e2ed6abbc4f5cce43a7b75e2ee3faf8f9d944` |
+| nwgl_probe.exe (P53) | 292352 | `ab3034f224d7ead7675d7bb796ac09625a7a38308725638873eb3d1e1eb931b2` |
+| nwd3d11_copy-arm64.exe (P49) | 165376 | `27ca6e692b042535fb8f4641fef18fc1ab2f05a21555a7614a56b346209431c2` |
+| nwd3d11_copy-x64.exe (P49) | 179712 | `7662f05877e8f0433c9d9c7b113657cd420984725079fb2ca4870a52771c7495` |
+
+시험 프로그램은 결과물 폴더의 exe 둘을 VM 로그인 사용자 세션의 WARP로 돌렸습니다(전문 `build-logs/p54t7-probe-vm-warp.txt`).
+
+| 실행 | arm64 | x64 |
+|---|---|---|
+| 변수 없음 | `passed=82 failed=0 removed=0x00000000 result=PASS` | 같음 |
+| `--diag-swap 0x1045` | `passed=5 failed=0` | 같음 |
+| `--diag-swap 0x3045` | `passed=5 failed=0` | 같음 |
+
+`--diag-swap`은 WARP에서 바꾸지 않은 쪽 기대입니다.
+
+**확인하지 못한 것이 많습니다.** VM에는 우리 드라이버가 없습니다. 그래서 2794 UMD의 새 코드는 한 번도 돌지 않았습니다.
+- 덤프 파일 쓰기와 나누기.
+- `nir_deserialize`로 되살린 Asahi NIR 출력.
+- NIR 진단 두 패스가 Asahi 컴파일을 통과하는지.
+- 깊이 읽기.
+
+빌드가 됐다는 것은 이것들이 동작한다는 뜻이 아니고, Godot이 그린다는 뜻은 더욱 아닙니다. 개발 중 VM 폴더 `C:\agx\p54t7-godotinit-dev`는 출력을 `build-logs/p54t7-probe-vm-dev-runs.txt`로 옮긴 뒤 지웠습니다.
+
+### 아직 모르는 것 (`P54-HW-REQUEST.md`)
+
+- G12: NIR 진단이 시험 프로그램에서 기대대로 그리는지. 이것이 G14 결과를 믿을 근거입니다.
+- G13: 선행 패스가 깊이를 썼는지, 그리고 덤프(특히 VS의 `-info.txt` UVS 배치와 `-agx.nir`)를 G12의 잘 그려지는 VS 덤프와 대조한 차이.
+- G14: 위치만 바꾸면 그려지는지, 위치 외 출력을 0으로 하면 그려지는지.
+
+## P54 차례 8 (판 2795) — Godot 4.7.2가 그리기를 내는 순서, 우리 UMD와의 대조, 그 순서를 흉내 낸 시험 단계 셋, Asahi에 넘긴 값의 영수증
+
+결론: **원인은 아직 찾지 못했고, 동작을 바꾸는 고침은 없습니다.** 2794 실기(`P54-HW-RESULTS.md` 8차)로 셰이더 쪽은 배제됐습니다. NIR로 위치를 바꾼 원래 VS도 Godot에서는 그리지 못했고, 깊이 전용 패스도 모두 비었습니다. 그래서 이번에는 Godot 4.7.2의 D3D12 드라이버 원문을 받아 실제 호출 순서를 표로 정리하고, 우리 UMD가 그 순서에서 상태를 잃는 곳이 있는지 코드로 대조했습니다. 결함으로 확인된 곳은 없습니다.
+
+대신 아래 둘을 넣었습니다.
+- **시험 단계 셋(`z-*`)**: Godot의 순서를 흉내 냅니다.
+- **영수증 `measure-d3d12-asahi-draw`(DIAG `0x8000`)**: 그 그리기가 Asahi에 실제로 넘긴 값을 찍습니다.
+
+VM WARP는 arm64·x64 모두 86/86입니다. 모든 것은 [빌드만, 실기 전]입니다.
+
+### A. Godot 4.7.2의 호출 순서
+
+원문: `godotengine/godot` 태그 `4.7.2-stable`의 `drivers/d3d12/rendering_device_driver_d3d12.cpp`(6,417줄). VM에서 `curl`로 받았고, 사본은 `vm-share/media/nwoas/p54t4-shaders/godot-4.7.2-rendering_device_driver_d3d12.cpp`입니다.
+
+| 단계 | Godot이 부르는 것 | 줄 |
+|---|---|---|
+| 명령 목록 시작 | `Reset`. 끝(`command_buffer_end`)에서 `pending_dyn_params = true`, PSO·루트 서명 기억을 지움, `descriptor_heaps_set = false` | 2626~2656 |
+| 보조 명령 버퍼 | `D3D12_COMMAND_LIST_TYPE_BUNDLE`, `ExecuteBundle`. `API_TRAIT_SECONDARY_VIEWPORT_SCISSOR`는 false | 2565~2568, 2658~2664, 5864 |
+| 렌더 패스 시작 | (향상된 배리어가 없거나 화면이면) `ResourceBarrier` 전이 → 시작 접근 DONT_CARE인 첨부물은 `DiscardResource` → `command_next_render_subpass`의 `OMSetRenderTargets`(빈 칸은 null RTV) → CLEAR인 첨부물은 `ClearRenderTargetView`·`ClearDepthStencilView`(사각형은 영역이 전체면 없음) | 4277~4395, 4635~4705, 4737~4788 |
+| `BeginRenderPass`(ID3D12GraphicsCommandList4) | **쓰지 않음**(원문에 없음) | — |
+| 뷰포트·시저 | 그리기 목록 시작 때 `RSSetViewports`·`RSSetScissorRects`(MinDepth 0, MaxDepth 1) | 4707~4735 |
+| 파이프라인 바인드 | PSO가 바뀔 때만 `SetPipelineState`. 루트 서명 CRC가 바뀔 때만 `SetGraphicsRootSignature`. **토폴로지·블렌드 인자·스텐실 참조는 목록의 첫 바인드이거나 값이 바뀔 때만** `IASetPrimitiveTopology`·`OMSetBlendFactor`·`OMSetStencilRef` | 4790~4835 |
+| 묶음 집합 | 동적 버퍼는 `SetGraphicsRootConstantBufferView/ShaderResourceView(주소 + 크기 × 프레임)`. 표는 `SetGraphicsRootDescriptorTable` | 4837~4877 |
+| 정점 버퍼 | 바인드 때 뷰만 기억. 그리기 직전 `_bind_vertex_buffers`가 바뀐 경우에만 `IASetVertexBuffers`(PSO의 보폭으로) | 4943~4975, 4994~5004 |
+| 인덱스 버퍼 | `IASetIndexBuffer`(크기 = 버퍼 끝까지) | 4977~4992 |
+| 그리기 | `DrawIndexedInstanced` / `DrawInstanced` / `ExecuteIndirect` | 4879~4941 |
+| 렌더 패스 끝 | 해소(resolve), 끝 접근 DONT_CARE인 첨부물은 `DiscardResource` | 4482~4633 |
+
+### B. 가설 1~4와 우리 UMD의 대조 (`agx_d3d12_ddi.cpp`)
+
+| 가설 | 확인한 것 | 판정 |
+|---|---|---|
+| 1. 한 번만 놓고 물려 쓰는 상태가 사라짐 | 토폴로지·뷰포트·시저·VB·IB·블렌드 인자·스텐실 참조는 목록 기록(`list->…`)에 남습니다. 지우는 곳은 목록 재설정 하나뿐입니다(4460~4487). `SetPipelineState`는 `list->pso`만 바꿉니다. `SetGraphicsRootSignature`는 다른 서명일 때 루트 인자만 지웁니다(D3D12 규칙, 5328~5340). `OMSetRenderTargets`는 RTV·DSV만 바꾸고 그 자리에서 기술자를 복사합니다(5256~5280). 2789~2793 그리기 영수증도 Godot 그리기의 토폴로지 4(삼각형 목록), 인덱스 크기 2, RTV·뷰포트·시저가 맞게 기록됐음을 보입니다 | 결함 못 찾음 |
+| 1'. 번들 | Godot은 보조 명령 버퍼를 번들로 만듭니다. 번들 안의 상태 상속은 이번에 읽지 않았습니다. Godot의 그리기 목록이 실제로 번들로 가는지도 확인하지 않았습니다(렌더 그래프의 선택) | 미확인 |
+| 2. 렌더 패스 API·지우기 흡수 | Godot은 `BeginRenderPass`를 쓰지 않습니다. `DiscardResource`는 우리 UMD에서 아무것도 하지 않습니다(4861~4863). 지우기는 기록된 순서대로 다음 그리기에 붙어(`AgxD3d12OwnerDrawWithClears`), 그 그리기보다 먼저 실행됩니다. 그린 뒤에 지우는 순서는 코드에서 보이지 않습니다. 2794 rt-average도 RT0가 Godot의 지우기 색인 것을 보입니다(지우기는 됐고, 그리기만 안 남음) | 결함 못 찾음 |
+| 3. 한 패스의 그리기 수·배치 나뉨 | 2792 pass-submit: 색 패스 제출 하나에 Asahi 그리기 371 = D3D12 그리기 371. 배치는 나뉘지 않았습니다. owner는 같은 프레임버퍼면 `set_framebuffer_state`를 다시 부르지 않습니다(`agx_d3d12_windows.cpp` 5466~5478). 지우기와 제출(`submit_owner`)은 캐시를 무효화합니다(2397, 5965) | 결함 못 찾음 |
+| 4. 16비트 IB·restart | pso-state 칸 4의 strip cut이 0 → restart 꺼짐. owner는 `IBStripCutValue`가 0xFFFF·0xFFFFFFFF일 때만 restart를 켭니다(`ReplayDraw`) | 해당 없음 |
+
+**코드 읽기로 남은 가설(확인 전):** Asahi가 이 그리기를 "VS를 컴퓨트로 + 통과 GS" 경로로 돌리는지입니다. 2794 덤프에서 Godot VS와 시험 프로그램 VS 모두 변형 0이 컴퓨트(stage 5)입니다. 그 경로를 고르는 조건(쿼리·스트림 출력·restart 등)이 Godot에서만 켜지는지는 보지 못했습니다. C의 영수증이 그 조건 일부(restart, 스트림 출력, 간접 여부)를 보여 줍니다.
+
+### C. DIAG `0x8000` — Asahi에 넘긴 값 (`measure-d3d12-asahi-draw`)
+
+UMD가 대상 PSO(DIAG 대상 규칙, Forward+는 `APPLE_AGX_D3D12_DIAG_TAG=2c296d4b`)의 1·2·256·1024번째 그리기 앞뒤로 owner의 진단 범위 플래그 8을 켭니다(`ReplayDraw`). owner는 `draw_vbo` 직전에 한 줄을 찍습니다(`AgxD3d12OwnerDraw`).
+
+| 칸 | 뜻 |
+|---|---|
+| 0 | PS 태그 |
+| 1 | 그때까지의 hr |
+| 2 | mesa_prim 모드(4 = 삼각형 목록) |
+| 3 | 인덱스 크기 |
+| 4·5 | restart 켜짐, 값 |
+| 6·7 | 인스턴스 수, 시작 인스턴스 |
+| 8~10 | range start, count, index bias |
+| 11 | 간접 |
+| 12~17 | 뷰포트 scale xyz, translate xyz(float 비트) |
+| 18·19 | 시저 min, max(x \| y << 16) |
+| 20 | 샘플 마스크 |
+| 21 | 프레임버퍼 너비 \| 높이 << 16 |
+| 22 | 층 \| 표본 << 8 \| 색 버퍼 수 << 16 \| 깊이 << 24 |
+| 23·24 | 색 버퍼 0, 깊이의 pipe 형식 |
+| 25 | 색 버퍼 0의 level \| first layer << 8 \| last layer << 16 |
+| 26·27 | 정점 요소 수, VB 수 |
+| 28 | 스트림 출력(rasterizer_discard를 켤 수 있는 유일한 경우) |
+
+### D. 시험 단계 `z-*` (`godot_stages_dxil.inc` 끝 `GodotOrderStages`)
+
+| 단계 | 하는 일 | 판정 |
+|---|---|---|
+| `z-setup` | 인스턴스(UPLOAD, 계속 Map)·색표(512)·장면 버퍼, 둘째 기술자 힙, 컴퓨트 PSO(루트 UAV), PSO 넷 | PASS |
+| `z-state-once` | 기술자 힙·루트 서명·표·토폴로지·뷰포트·시저·VB·IB를 한 번만 놓고, 패스 셋(`OMSetRenderTargets` → `ClearRenderTargetView` → PSO 바꿈 → 그리기 넷)을 서로 다른 RT 셋에 | 세 RT의 칸 셋 색 |
+| `z-400-draws` | 160×160에 한 패스, `DrawIndexedInstanced` 400개, PSO 둘을 번갈아, 그리기마다 루트 상수만 바꿈(20×20 격자) | 칸 0·199·399 색, 칸 사이는 지운 색 |
+| `z-godot-frame` | 깊이 선행 패스(RTV 0, D32S8 지우기 0, GREATER_EQUAL + 쓰기, 그리기 100) → 컴퓨트 dispatch + UAV 배리어 → 둘째 기술자 힙으로 바꾸고 표 다시 → 색 패스(RTV {RGBA16F, null, null} + 깊이, EQUAL, 그리기 100) → 전체 화면 샘플 패스로 RGBA8에(톤매핑) | 칸 0·55·99 색 |
+
+RTV·DSV 기술자 힙을 64에서 1024로 늘렸습니다(`godot_stages.inc`). 단계마다 새 RTV를 쓰므로 86단계에서 64를 넘기 때문입니다.
+
+### 이번에 고친 것 / 고치지 않은 것
+
+| 무엇 | 상태 |
+|---|---|
+| UMD·winsys | DIAG `0x8000` 영수증. DIAG가 0이면 동작은 2794와 같음 |
+| KMD·ICD | 바뀌지 않음 |
+| 색 패스가 비는 원인 | **미확정.** `z-*`가 실기에서 FAIL하면 그 단계의 모양이 원인 자리입니다. 모두 PASS면 `asahi-draw`의 값을 시험 프로그램의 같은 줄과 대조합니다 |
+
+`P54-driver.diff`는 바탕 2787(커밋 777bb6a) 대비 차례 1~8을 합한 차이입니다.
+
+### 빌드 기록 (차례 8)
+
+`build-p54.sh`(기본 판 2795)를 처음부터 한 번 돌렸습니다(실행 이름 `j274p54-11272015`, 2026-11-27 20:15~20:27). 16단계 모두 rc=0이고 prlctl 재시도는 없었습니다.
+- 패키지: DriverVer 30.0.2795.0, `Package versions coherent: 30.0.2795.0`, STAMPINF/INF2CAT/SIGN 0, INFVERIF_RC 1627.
+- ICD: `COMPILE_PASS 26 warnings=69`, `EXPORTS_DRV 19/19`.
+- 16단계: dxc 14개 모두 0. assert 검사 `assert_paths 0`.
+- UMD 셋에 `measure-d3d12-asahi-draw` 문자열이 있습니다.
+- 결과물 `vm-share/media/nwoas/out/j274-full-20261127-2015-p54`, 전체 출력 `build-logs/p54t8-build-2795-2015.txt`, 배달 목록 `delivery-p54.json`(10개 파일).
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18408448 | `efa63e31a5ce58c03a94649c1eeab3525654a5150049fbe058f7b2cefa11211a` |
+| AppleAgxRenderAdmission.sys | 654096 | `aa0725092de2eb8b93aea5d81ec921694e7271b9654fd9b5f0513dd755fd2760` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `c7a3235f39d973abf81c4696ca4f3b8f3189b8d5c534a930278a2bbf7bd41227` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13561344 | `d07c3b0286fdab87b4921fd0bbf17b969f254bce165626b44b763c5b30198018` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14131200 | `a96c46c49325751ff3041c5f2460c6e60c6164b91a36db9d41c4943e5a21544f` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13772800 | `4d1b6205ea2fea789b046c54f2797ee7ad361a473ed37880fa979188024423e7` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `b7db5b97f1705942b04e1908304c97c27eb16cd0fe415567216b0bb806c48594` |
+| appleagxrenderadmission.cat | 5101 | `76922d533d4d906e5253a6561fbd97fefef3dd723abaa6ad36e70e1c2032a48f` |
+| nwd3d12_godotinit-arm64.exe (결과물 폴더 맨 위, 패키지 밖) | 323072 | `84f8a6414d579d24c073229ee1669e64bde1af96e70ee9d975a92f1f70465af9` |
+| nwd3d12_godotinit-x64.exe | 328192 | `adb2d09ac2497ec7abc9dc97dfa15d2099dcbf4bf9d266b89f467ad96128c488` |
+| nwgl_probe.exe (P53) | 292352 | `4efd2c226803d7a4af9641a3d699220080e441f835a1c763952e379f0a0486b1` |
+| nwd3d11_copy-arm64.exe (P49) | 165376 | `b2ff71f048719efb7e53e19e68826bc4034b196959f77214a7c37b66233ec9c7` |
+| nwd3d11_copy-x64.exe (P49) | 179712 | `18f4176f4ad050cc9de4888c0e7f0f2152aa8d308f2f6e47792a5efa32f38fe2` |
+
+시험 프로그램은 결과물 폴더의 exe 둘을 VM 로그인 사용자 세션의 WARP로 돌렸습니다(전문 `build-logs/p54t8-probe-vm-warp.txt`). arm64·x64 모두 `passed=86 failed=0 removed=0x00000000 result=PASS`이고, `z-*` 네 줄이 모두 PASS입니다.
+
+**VM에는 우리 드라이버가 없습니다.** 그래서 이것은 시험 프로그램이 맞게 짜였다는 확인뿐이고, 2795 UMD의 새 영수증은 한 번도 돌지 않았습니다. 빌드가 됐다는 것이 Godot이 그린다는 뜻은 아닙니다. 개발 중 VM 폴더 `C:\agx\p54t8-godotinit-dev`(출력은 `build-logs/p54t8-probe-vm-dev-runs.txt`로 옮김)와 Godot 원문을 받은 `C:\agx\p54t8-godot-src`(사본은 `p54t4-shaders/`)는 지웠습니다.
+
+### 아직 모르는 것 (`P54-HW-REQUEST.md`)
+
+- 실기에서 `z-*`(상태 한 번, 그리기 400, 선행 패스 → 컴퓨트·힙 바꿈 → EQUAL 색 패스 → 톤매핑) 가운데 FAIL인 단계.
+- Godot 그리기와 시험 프로그램 그리기의 `measure-d3d12-asahi-draw` 차이.
+- 번들(`ExecuteBundle`) 안의 상태 상속과, Godot의 그리기 목록이 번들로 가는지(이번에 읽지 않음).
+- Asahi가 "VS를 컴퓨트로 + 통과 GS" 경로를 고르는 조건이 Godot 그리기에서만 켜지는지(이번에 읽지 않음).
+
+## P54 차례 9 (판 2796) — Godot 3D VS가 그리기를 지우는 원인 후보를 코드에서 찾아 고침(텍스처 색인 자르기), VS 반 가르기 진단
+
+결론: **원인 후보 하나를 코드와 덤프로 찾아 고쳤습니다. 실기 확인 전입니다.**
+
+Asahi는 bindless 텍스처 색인을 `info.num_textures - 1`로 자릅니다. 버퍼 SRV의 텍셀 읽기는 늘 bindless입니다. 그런데 우리 DXIL 경로에서는 `num_textures`가 "남은 텍스처 변수 수"(2)인데 텍스처 칸 번호는 조밀한 슬롯 번호(8, 10)입니다. 그래서 Godot 3D VS의 인스턴스·변환 버퍼 읽기가 **칸 1의 다른 버퍼**를 읽었습니다.
+
+고침은 이미지에서 이미 쓰던 방법과 같습니다. 빈 칸마다 자리 채움 텍스처 변수를 두어 `num_textures`가 칸 범위를 덮게 했습니다(`agx_dxil_to_nir.c`, 끄기는 `APPLE_AGX_DXIL_TEXTURE_GAPS=0`).
+
+함께 VS를 반씩 가르는 NIR 진단 셋(DIAG `0x10000`·`0x20000`·`0x40000`)과, VS SRV 개수·정점 속성 시험 단계 여섯을 넣었습니다. VM WARP는 arm64·x64 모두 92/92입니다. 모든 것은 [빌드만, 실기 전]입니다. **고침이 Godot 3D 그림을 되살리는지는 실기에서만 알 수 있습니다.**
+
+### A. 덤프 대조 (읽기만: `nwoas_scripts/apps-s282/runs/S2/dump/`, `runs/G13-dump/g12/`)
+
+대상 셋: 3D 색 VS(`t2fbf2567-…-n14-s0`, 안 그려짐), 2D 캔버스 VS(`tb5bda082-…-n11-s0`, 그려짐), 시험 프로그램 Godot 모양 VS(`tfe4daa47-p6156-n3-s0`, 그려짐).
+
+| 항목 | 3D VS | 캔버스 VS | 시험 VS |
+|---|---|---|---|
+| `bindful_textures`(= textures_used의 마지막 비트) | **11** | 0 | 2 |
+| `-agx.nir` 머리 `num_textures` | **2** | 0 | 2 |
+| `textures_used` | **`0x500`(칸 8, 10)** | 0 | `0x3`(칸 0, 1) |
+| 앞단 NIR의 txf 텍스처 번호 | **8**(인스턴스), 10(변환) | — | 0, 1 |
+| Asahi 낮춘 NIR의 `load_texture_handle_agx` 인자 | **(0x1)** 하나와 계산값 하나 | 없음 | (0x0), (0x1) |
+| txf 수 / `load_texture_handle` 수 | 44 / 45 | 0 / 0 | 17 / 20 |
+| images | 0 | 0 | 0 |
+| sampler_states(hw 변형) | 1 | 0 | 1 |
+| push 범위 table 번호 | 0, 1, 3 | 0, 1, 3 | 0, 1, 3 |
+| 프리앰블 | 있음 | 있음 | 있음 |
+| 변형 | 2(0 = stage 5 소프트웨어 VS, 1 = hw VS) | 같음 | 같음 |
+| 읽는 정점 속성 성분 | 0.0~0.3, **1.0~1.3**, 2.0~2.1 | 없음 | 0.0~0.2, 2.0~2.1 |
+| sysval | instance_id | vertex_id | vertex_id, instance_id |
+
+NIR에서 죽은 코드가 지워진 뒤에도 남는 3D VS만의 것은 두 가지입니다.
+1. **칸 8·10의 버퍼 텍스처 읽기(빈 칸 9개 위)**.
+2. **속성 1(R16G16B16A16_UNORM)과 0.3(R32G32B32_FLOAT의 w)**.
+
+`0x1145`(위치 덮어씀)에서도 남는 것은 1입니다. 법선 등 다른 출력이 인스턴스 기록을 읽기 때문입니다.
+
+### B. 원인 자리 (코드 읽기)
+
+- `mesa/src/gallium/drivers/asahi/agx_nir_lower_bindings.c` `lower()`:
+  - `force_bindless = agx_nir_needs_texture_crawl(instr)`. 버퍼 텍스처의 txf는 디스크립터를 읽어 주소를 셈합니다.
+  - `index = nir_umin(index, num_textures - 1)` 다음 `nir_load_texture_handle_agx(index)`.
+- `nir_gather_info.c` `nir_shader_gather_info`(1054~): `num_textures`를 텍스처 **변수의 수**로 다시 셉니다.
+- 우리 DXIL 경로는 SRV를 선언 순서대로 조밀한 칸에 놓습니다(`agx_dxil_to_nir.c` `freeze`). Godot의 NIR→DXIL은 쓰지 않는 SRV도 선언하므로 칸 번호는 11까지 갑니다. 그러나 dxil-spirv·spirv_to_nir는 쓰인 자원의 변수만 남깁니다 → `num_textures` 2.
+- 결과: 칸 8·10의 읽기가 칸 1의 디스크립터를 씁니다. 2795 덤프의 `load_texture_handle_agx (%20 (0x1))`가 이것입니다.
+- 이미지는 같은 자르기를 EXP1859 C41B에서 자리 채움 변수로 이미 막았습니다(`agx_dxil_to_nir.c` 556~). 텍스처에는 그 처리가 없었습니다.
+- DXBC 경로는 마무리 뒤 `num_textures = 선언된 가장 높은 칸 + 1`로 다시 놓습니다(`dxbc_to_nir.c` 3748~3751). 그래서 해당하지 않습니다.
+- 시험 프로그램이 이것을 놓친 까닭: dxc는 쓰지 않는 자원 선언을 DXIL에서 뺍니다. 그래서 칸에 빈자리가 생기지 않았습니다(`x-sm6-vs-srv*`도 선언한 SRV를 모두 읽음). **빈자리 있는 DXIL을 dxc로 만드는 단계는 이번에 만들지 못했습니다.**
+
+**고침**(`agx_dxil_to_nir.c`, `dxbc_nir_finalize` 호출 바로 뒤): `textures_used`의 마지막 비트 아래에서, 어떤 텍스처·샘플러 변수도 덮지 않는 칸마다 `t_unused`(BUF 텍스처 형) 변수를 만들고 정보를 다시 모읍니다. 이로써 `num_textures` = 칸 범위(Godot 3D VS는 11)가 되어 자르기가 원래 칸을 남깁니다. 이 경로는 우리 변환기에서만 바뀌고, Asahi 코드는 그대로입니다.
+
+### C. 그 밖의 코드 읽기 (지휘 세션 3번)
+
+| 항목 | 확인한 것 |
+|---|---|
+| (a) `agx_draw_vbo` 조기 반환 | 렌더 조건 검사(우리 owner는 `render_condition`을 놓지 않음, `SetPredication`은 상태 기록뿐), multi-draw·간접·XFB·패치·통과 GS로 돌리는 갈래, GS + restart. 조용히 그리기를 버리는 곳은 렌더 조건뿐이고 우리에게는 해당 없음 |
+| (a) `agx_update_vs` | `false`는 "다시 고칠 것 없음"이지 실패가 아님 |
+| (a) 텍스처 업로드(`agx_upload_textures`) | 실패 반환 없음. 묶인 수를 넘는 칸은 null 디스크립터 |
+| (a) 영수증 | Asahi 소스에 영수증을 넣지는 않았습니다(이번 원인 자리는 우리 변환기에서 고침) |
+| (b) VS 텍스처 상태 표 | `agx_upload_textures`가 `nr_bindful_textures`(11)개 디스크립터를 올림. 표 자체는 맞고, 셰이더가 읽는 색인이 B처럼 잘려 있었음 |
+| (c) 변형 `stage 5` | `agx_create_shader_state`가 다음 단계를 모르는 VS(`next_stage == NONE`)에 소프트웨어 VS(`hw = false`, 컴퓨트로 도는 VS)와 hw VS를 둘 다 미리 컴파일(1928~1936). 소프트웨어 VS는 GS·tess·통과 GS 때만 씀(`agx_update_vs` 2146). 통과 GS 조건(인접 도형, 첫 정점 팬, 간접 + 도형 쿼리, 에지 플래그, XFB)은 Godot 그리기에 해당 없음 |
+| (d) VS 실행 중 GPU 폴트 | `measure-gpu-completion` 칸 6(상태)이 0이 아니게 됩니다. 2794·2795 기록은 모두 0 → 폴트 없음 |
+| (d) `gpu-tvb … 00000006` | `measure-gpu-tvb` {순번 lo, hi, TVB 넘침 수, TVB 최대 페이지}(`umd_gpuva_windows.c` 3064~3068): 넘침 0, 최대 6페이지 |
+
+B의 잘못 읽기는 다른 SRV를 읽을 뿐 폴트가 아니므로, 상태 0과 맞습니다.
+
+### D. VS 반 가르기 NIR 진단 (DIAG `0x10000`·`0x20000`·`0x40000`, `dxbc_to_nir.c` 끝, owner `diag_before_create`)
+
+| 비트 | 대상 VS에서 하는 일 |
+|---|---|
+| `0x10000` | 모든 텍스처 명령(샘플·txf·버퍼 텍스처)과 이미지 읽기 결과를 0으로, 명령 제거 → 죽은 코드·변수 제거 → 정보 다시 모음(`textures_used` 비움) |
+| `0x20000` | `load_ubo`·`load_ssbo`·`load_global`·`load_push_constant` 결과를 0으로 |
+| `0x40000` | 정점 입력 읽기를 0으로, 입력 변수 제거(Asahi VS 프롤로그가 속성을 가져오지 않게 됨) |
+
+대상은 DIAG 대상 규칙(태그가 없으면 깊이 시험 + RT가 있는 PSO 전부)입니다. 자홍 PS·깊이·컬링 끔(`0x45`)과 함께 씁니다.
+
+| 실행 | 하는 일 | 자홍이 나오면 |
+|---|---|---|
+| (가) `0x11145` | 위치 덮어씀 + 텍스처 0 | 텍스처(버퍼 SRV) 읽기 쪽 |
+| (나) `0x21145` | 위치 덮어씀 + 버퍼 0 | UBO·루트 상수 쪽 |
+| (다) `0x41145` | 위치 덮어씀 + 입력 0 | 정점 속성 쪽 |
+| (라) `0x10145`·`0x20145`·`0x40145` | 위치는 원래 셈 | (그 VS의 위치가 읽던 값이 0이 되므로 도형이 한 점으로 모여 그려지지 않는 것이 정상 — 장치 제거·거절이 없는지만 봄) |
+
+시험 프로그램 `x-sm6-diag-swap`에 기대값을 넣었습니다.
+- `0x1000`이 함께 있으면 전부 자홍.
+- `0x10000`·`0x20000`·`0x40000`만 있으면 지운 색.
+
+WARP는 우리 UMD가 아니므로 이 진단 자체는 VM에서 한 번도 돌지 않았습니다. WARP에서는 바꾸지 않은 쪽 기대로 PASS입니다.
+
+### E. 시험 단계 여섯
+
+| 단계 | 하는 일 |
+|---|---|
+| `x-sm6-vs-srv3`·`-8`·`-9`·`-11`·`-16` | VS가 원시 버퍼 SRV 3·8·9·11·16개(t300000~, 표 하나)를 선언하고 **모두** 한 번씩 읽음(합은 `uc_packed_0`(0)로 가려 결과에 영향 없음). 칸은 SRV 수 + 2(인스턴스·색표). VS SRV 개수 한도를 가림. B의 빈자리 조건은 재현하지 않음 |
+| `x-sm6-attr-unorm16` | VS가 위치의 w(R32G32B32_FLOAT, 기본 1)와 TEXCOORD1 R16G16B16A16_UNORM(정점마다 0xffff, 0, 0x8000, 0xffff)을 읽어 위치·색에 씀. 이전 시험 VS는 속성 1을 한 번도 가져오지 않았음(덤프) |
+
+WARP에서 여섯 모두 PASS입니다.
+
+### 이번에 고친 것 / 고치지 않은 것
+
+| 무엇 | 상태 |
+|---|---|
+| DXIL 변환기 | **텍스처 칸 빈자리 채움(B).** 동작이 바뀌는 고침. `APPLE_AGX_DXIL_TEXTURE_GAPS=0`으로 끔 |
+| UMD·winsys | DIAG `0x10000`·`0x20000`·`0x40000`. DIAG가 0이면 B 외의 동작은 2795와 같음 |
+| KMD·ICD | 바뀌지 않음(ICD는 같은 winsys·변환기 객체를 링크) |
+| Godot 3D가 그려지는지 | **실기 확인 전** |
+
+`P54-driver.diff`는 바탕 2787(커밋 777bb6a) 대비 차례 1~9를 합한 차이입니다.
+
+### 빌드 기록 (차례 9)
+
+`build-p54.sh`(기본 판 2796)를 두 번 처음부터 돌렸습니다. 둘 다 16단계 모두 rc=0입니다.
+
+| 실행 이름 | 결과물 | 쓸지 |
+|---|---|---|
+| `j274p54-11272108` | `out/j274-full-20261127-2108-p54`, 기록 `build-logs/p54t9-build-2796-2108.txt` | **쓰지 마십시오.** 텍스처 빈자리 채움(B) 전의 소스입니다 |
+| **`j274p54-11272120`** (21:20~21:44) | **`out/j274-full-20261127-2120-p54`**, 기록 `build-logs/p54t9-build-2796-2120.txt`, 배달 목록 `delivery-p54.json`(10개 파일) | 이것을 씁니다. prlctl 재시도 없음 |
+
+`-2120` 빌드의 확인 사항:
+- 패키지: DriverVer 30.0.2796.0, `Package versions coherent: 30.0.2796.0`, STAMPINF/INF2CAT/SIGN 0, INFVERIF_RC 1627.
+- ICD: `COMPILE_PASS 26 warnings=69`, `EXPORTS_DRV 19/19`.
+- 16단계: dxc 20개 모두 0. assert 검사 `assert_paths 0`.
+- UMD 셋에 `APPLE_AGX_DXIL_TEXTURE_GAPS`·`t_unused` 문자열이 있습니다.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18408448 | `9fa49c6e53b9902591e7128ca4f29e0117845d84e8f6d40d78cb63c3bf51cf45` |
+| AppleAgxRenderAdmission.sys | 654096 | `a0dc0c068d87cb8207dd633a637151f8f2e8813adb7ae84b50bd54d28b45a0b1` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `48c5529eabd3a1b54c6c53e69985df2c2a2aeb1904033625c6fff8513d4f05aa` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13562880 | `e8d9908a142cb9e09d9e3e42a712bfde2d6b9541e874c719a179dde39d27b67b` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14132736 | `1c2f2fe0c4aa31409d5271737a2c9087c7ffaceebb7d1057ac737769c276e904` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13774848 | `014129c5242454b74eb3e75edaeb7488f2bd51bf3587440e38aad3115ad88b6d` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `104a39013e5d94e3b2feda9d82df2712bd49ac0ca53f64ceeef3b3de59e14163` |
+| appleagxrenderadmission.cat | 5101 | `a2f7c8bf4bcbc0fc707f292fbc8a4ea2ada22c49d69c3af6969e7273eed5a66c` |
+| nwd3d12_godotinit-arm64.exe (결과물 폴더 맨 위, 패키지 밖) | 371712 | `d9fdee3f36bd69764239def768df841c44a66c0d020d3ce5a3ba834ec4d81d32` |
+| nwd3d12_godotinit-x64.exe | 376832 | `c5b3b6b4b0a90dd916c399750bdcfe69720e722f8ef7d25693bf0c03e8f0da72` |
+| nwgl_probe.exe (P53) | 292352 | `3e2bfde26e297629b3ab74256fee7a19a5d9838cb4a8d6acf2049daf73955ec4` |
+| nwd3d11_copy-arm64.exe (P49) | 165376 | `b09ebab37bdef85045c2e2626598cb1626444fb8b23d9a0e3cc25393562ca99e` |
+| nwd3d11_copy-x64.exe (P49) | 179712 | `90a2607ae69938542438867fab1f956209949e7fa559a90fb9ef83a56d208965` |
+
+시험 프로그램은 결과물 폴더의 exe 둘을 VM 로그인 사용자 세션의 WARP로 돌렸습니다(전문 `build-logs/p54t9-probe-vm-warp.txt`).
+
+| 실행 | arm64 | x64 |
+|---|---|---|
+| 변수 없음 | `passed=92 failed=0 removed=0x00000000 result=PASS` | 같음 |
+| `--diag-swap 0x11045` | `passed=5 failed=0` | 같음 |
+| `--diag-swap 0x10045` | `passed=5 failed=0` | 같음 |
+
+**VM에는 우리 드라이버가 없습니다.** 그래서 이것은 시험 프로그램이 맞게 짜였다는 확인뿐입니다. 2796의 새 코드는 한 번도 돌지 않았습니다(텍스처 빈자리 채움, NIR 반 가르기 진단). 빌드가 됐다는 것이 Godot이 그린다는 뜻은 아닙니다. 개발 중 VM 폴더 `C:\agx\p54t9-godotinit-dev`는 출력을 `build-logs/p54t9-probe-vm-dev-runs.txt`로 옮긴 뒤 지웠습니다.
+
+### 아직 모르는 것 (`P54-HW-REQUEST.md`)
+
+- 상자 하나 장면(S1)과 G2·G3에서 3D가 보이는지.
+- 끄기 스위치(S2)로 그 차이가 이 고침 때문인지.
+- GravityMark 등 다른 DXIL 앱이 이 고침 뒤에도 같은지.
+- 여전히 비면, S3의 반 가르기 결과.
+
+## P54 차례 10 (판 2797) — 부분 사각형 지우기 구현(그림자 켠 조명의 장치 제거 원인), mobile 3D는 색 패스가 그린다는 것 확인·다음 자리 좁힘, 속도 비용 표
+
+결론:
+- **장면 23(스포트 + 그림자)의 장치 제거 원인은 "부분 사각형 지우기 거절"로 확정**됐습니다(지휘 세션 실기 영수증). 이번 판에서 `ClearDepthStencilView`·`ClearRenderTargetView`의 부분 사각형을 구현했습니다. **실기 확인 전**입니다.
+- **mobile 3D 빈 화면은 색 패스의 문제가 아닙니다.** 2796 덤프·영수증에서 mobile 색 패스는 R10G10B10A2 색 버퍼에 상자를 그립니다. 사라지는 자리는 그 뒤(톤매핑 패스가 읽는 곳부터 화면까지)로 좁혀졌습니다. 원인은 아직 모릅니다. 실기에서 갈라 볼 실행을 요청서 맨 앞에 두었습니다.
+- 샘플러·UBO·SSBO·이미지에는 텍스처와 같은 "개수로 색인 자르기"가 Asahi에 없습니다(이미지는 이미 막혀 있음).
+
+### A. 부분 사각형 지우기 (`agx_d3d12_windows.cpp` `clear_view_layers` 2354~2428)
+
+| 무엇 | 2796 | 2797 |
+|---|---|---|
+| 사각형이 판 전체를 덮음(또는 사각형 없음) | 한 층씩 `pipe->clear` | 같음 |
+| 일부만 덮는 사각형 | `false` → `E_NOTIMPL`(0x80004001) → `reject-d3d12-device-error` → 장치 제거 | 사각형마다 판 크기로 자른 뒤 Gallium CPU 도우미 `util_clear_depth_stencil`·`util_clear_render_target`(u_surface.c)로 채움. 보기의 모든 층(`first_layer`~`last_layer`), 깊이만·스텐실만·둘 다(`buffers`) |
+| 영수증 | `measure-d3d12-clear-rect` hr=0x80004001 | 같은 이름, hr=S_OK, {사각형 번호, 사각형 수, left, top, right, bottom, 판 너비, 높이}. 프로세스의 처음 16개와 256개마다 |
+
+- 부분 사각형 지우기는 그리기와 합치지 않습니다(`absorb_clears` 3573~3577 `AGX_D3D12_ABSORB_RECT`). 그래서 언제나 `run_draw_clears` → 위 경로로 옵니다.
+- Asahi에는 `clear_render_target`·`clear_depth_stencil`이 없고, 가위(scissor) 지우기는 문맥을 망가뜨립니다(EXP1882). 그래서 CPU 도우미를 씁니다. CPU 도우미는 사각형마다 `texture_map`을 합니다. 이때 그 텍스처에 쓰는 GPU 작업을 기다립니다. **느리지만 결과는 정확합니다.** Godot은 그림자 아틀라스 칸을 갱신할 때마다 이 길을 탑니다. 속도는 C의 표에 넣었습니다.
+- 지휘 세션 질문 (3) "판 전체를 덮는 사각형은 통과하는가": 예. 2796도 덮는 사각형은 위 표 첫 줄로 처리했습니다. 거절된 것은 일부만 덮는 사각형뿐입니다(장면 23 줄의 사각형 `00000800 00000000 00000c00 00000400` = (2048, 0)~(3072, 1024), 판 4096×4096).
+
+**점 조명 두 문제와의 관계(가설, 실기 확인 전):**
+- (가) 그림자 켠 스포트·점 조명의 장치 제거: 이 거절 그대로입니다. 장면 23 영수증이 이것을 보여 줍니다.
+- (나) 원래 장면에서 점 조명 빛이 통째로 없는 것: 그림자 켠 점 조명 6개는 아틀라스 칸을 사각형으로 지웁니다. 지우기가 거절되면 그 명령 목록의 나머지(그림자 그리기)가 돌지 않습니다(`agx_d3d12_ddi.cpp` 8122 재생 조건 `SUCCEEDED(hr) && c < list->commands`). 그러면 아틀라스는 지워지지 않은 값(0 = 리버스 Z에서 가장 먼 깊이)으로 남습니다. 이때 그림자 비교가 모든 화소를 "그림자 안"으로 판정하면 점 조명의 기여가 0이 됩니다. 재생이 멈추는 것은 코드로 확인했습니다. 나머지(아틀라스 값, 그림자 비교 결과)는 증상과 맞는 설명일 뿐입니다. 2797에서 장면 7·9의 점 조명이 보이면 맞는 것입니다.
+
+### B. mobile 3D 빈 화면 (읽기만: `nwoas_scripts/apps-s282/runs/S2M/`)
+
+**1. 색 패스는 그립니다.**
+- `s2m-pick.txt`의 `measure-d3d12-rt-average 8460a628 00000018 … 00000072 00000500 000002d0 00000010 00000032 00000052 0000001d 00006b40 00000010 00000024 00000055 00000000`를 칸 정의(`agx_d3d12_ddi.cpp` 7411~7413)대로 읽으면 다음과 같습니다.
+  - 평균 (0.016, 0.050, 0.082, 0.029).
+  - (0, 0)과 다른 화소 27,456개 = 1280×720의 3.0%.
+  - (0, 0) = (0.016, 0.036, 0.085, 0).
+- 지운 색은 환경 배경 (0.2, 0.3, 0.45)의 선형 값 × 0.5입니다. mobile은 색을 절반으로 저장합니다(PS `t8460a628-*-s4-frontend.nir`: `albedo × UBO2.rgb × 0.5`, 알파 1).
+- 알파 평균 0.029는 "알파 1인 화소 2.9%"와 맞습니다. 그 화소들의 평균은 (≈0, ≈0.5, ≈0)입니다. 장면 2의 상자 재질 `albedo_color = Color(0, 1, 0)`(`main.gd` 60)의 절반과 맞습니다.
+- **즉 상자는 색 버퍼에 있습니다.** 이 값은 진단(0xcf00)을 켠 실행의 값입니다.
+
+**2. 화면에는 배경만 있습니다.**
+- `runs/D29-2796-scene9-d3d12-mobile.jpg`는 한 색 (0x33, 0x4d, 0x73) ≈ (0.2, 0.3, 0.45)입니다.
+- 이 값은 환경 배경색입니다. Godot 기본 지우기 색 (0.3, 0.3, 0.3)이 아닙니다(`project.godot`·`main.gd`에 바꾸는 줄 없음).
+- 그러니 톤매핑(`fb8223ee`)은 색 버퍼의 배경은 읽어 옵니다. 그런데 상자 화소는 화면에 없습니다.
+
+**3. 톤매핑 PS** (`tfb8223ee-p976-n12-s4-frontend.nir`):
+- `input_color`를 `texture2DArray`로 선언하고, `txf (frag_coord.xy, 0)`, lod 0으로 읽습니다.
+- Godot은 입력 첨부 SRV를 텍스처의 기본 보기(`view_descs.srv`)로 만듭니다(`godot-4.7.2-rendering_device_driver_d3d12.cpp` 3579~3584). 2D 텍스처면 TEXTURE2D 보기와 배열 선언이 어긋납니다(가설: 색 버퍼가 2D 텍스처인지는 확인 못 함).
+- Asahi의 배열 txf는 `libagx_lower_txf_robustness`로 층 < 디스크립터 depth를 검사합니다(`agx_nir_lower_texture.c` 229~249, `libagx/texture.cl` 101~125). 층 0이면 걸리지 않을 것으로 봅니다.
+
+**4. 지휘 세션 1번의 "빈 칸 자르기" 확인** (Asahi 9aa1215f, VM 사본에서 읽음):
+
+| 종류 | 개수로 자르는가 | 근거 |
+|---|---|---|
+| 텍스처 | 예(차례 9에서 막음) | `agx_nir_lower_bindings.c` 134~136 `umin(index, num_textures - 1)` |
+| 이미지 | 예(C41B에서 이미 막음) | 같은 파일 97~99 `umin(index, num_images - 1)`, 우리 `agx_dxil_to_nir.c` 556~ |
+| 샘플러 | 아니오. 16개를 넘을 때만 bindless로 바꾸고 자르지 않음 | 같은 파일 25~36, 108~113 |
+| UBO·SSBO | 아니오. Asahi 드라이버·컴파일러·libagx 전체에 `num_ubos`·`num_ssbos`로 자르는 곳 없음(`findstr` 결과는 `agx_blit.c` 67의 대입 하나) | `findstr /n num_ubos num_ssbos …` |
+
+mobile PS(`8460a628`)의 `num_textures` 13, `textures_used 0x16c0`(가장 높은 칸 12)입니다. 그러니 2796에서는 텍스처 자르기도 해당하지 않습니다.
+
+**5. 색 형식 0x18(R10G10B10A2_UNORM, pipe 0x72)와 깊이 0x118**
+- 이 형식으로 그리는 시험 단계가 없었습니다. 이번에 넣었습니다(D). WARP에서 통과했습니다.
+- 참고: 우리 UMD는 커밋된 R10G10B10A2 렌더 타깃을 "화면 내보내기 텍스처"로 만듭니다(`agx_d3d12_ddi.cpp` 2808~2818 `presentable`, `agx_d3d12_windows.cpp` 2496~2513).
+  - 이 경로는 R10G10B10A2 텍스처에 그리고, 내보낼 때(Present) RGBA8 저장소로 변환합니다.
+  - D3D12 자원이 가리키는 것은 10비트 텍스처입니다(2580). 그래서 그리기와 SRV 읽기는 같은 텍스처를 봅니다.
+  - 이것이 원인이라는 근거는 없습니다. 다만 forward_plus(RGBA16F)에는 없는 차이라서 적어 둡니다. 실기 요청 M3의 `measure-d3d12-presentation` 줄로 해당 여부를 봅니다.
+
+**남은 후보(가설):**
+- 톤매핑이 읽는 자원·보기가 색 패스의 그 자원이 아님(내보내기 텍스처 경로, 보기 차원).
+- 진단 없이 돌 때 지우기와 그리기의 순서. 0xcf00은 그리기 전에 GPU 읽기로 비웁니다. 그래서 진단이 순서를 바꿨을 수 있습니다.
+- 톤매핑 출력은 맞는데 그 뒤(캔버스 `b5bda082`)에서 사라짐.
+
+요청서 M1~M4로 가릅니다.
+
+### C. 속도 비용 표 (원인 후보만, 고치지 않음)
+
+2796 실기 수치(10차):
+
+| 장면 (forward_plus) | 프레임/초 |
+|---|---|
+| 물체 8개 | 233 |
+| 400개, 그림자 없음 | 44.5 |
+| + 태양 그림자 | 27.0 |
+| + 점 조명 6개(그림자) | 12.0 |
+| OpenGL 같은 장면 | 33 |
+
+| 비용 | 코드 자리 | 그리기·실행마다 하는 일 | 잴 영수증(기본으로 나옴) |
+|---|---|---|---|
+| 그리기마다 상태 전부 다시 묶기·풀기 | `agx_d3d12_windows.cpp` `AgxD3d12OwnerDraw` 5408~5805 | 바뀌지 않았어도 매 그리기마다 다시 묶습니다: 프레임버퍼(5499), 정점 요소·버퍼(5525~5526), 샘플러(5569~5570), SRV·CBV. 그리고 그리기 뒤에 풉니다(5802) | `measure-d3d12-owner-time` {그리기 수, 묶기 µs, draw_vbo µs, 풀기 µs, 비우기 µs, 회수 µs, 간접 draw_vbo µs, 가장 긴 draw_vbo µs, 1 ms 넘은 그리기 수}(6038~6041) |
+| 명령 재생(디스크립터 해석) | `agx_d3d12_ddi.cpp` `ReplayAndSubmit` 8079~ | 명령 목록을 실행 때 다시 해석. 그리기마다 루트 서명·표를 디스크립터 힙에서 다시 읽음 | `measure-d3d12-execute` {목록 수, 명령 수, 재생 µs, 제출 µs, 대기 번호}(8300~8304), `measure-d3d12-replay-time` {그리기·디스패치·복사·쿼리·간접 펼치기·나머지 µs, 그리고 각 개수}(8318~8323) |
+| 실행마다 CPU가 GPU 끝을 기다림 | `agx_d3d12_ddi.cpp` 8290~8293, `agx_d3d12_windows.cpp` 6071~6078 | `APPLE_AGX_D3D12_GPU_WAIT=1`이 아니면 `ExecuteCommandLists`마다 `AgxD3d12OwnerSubmitAndWait`(제출 + 회수 대기). 큐 GPU 대기는 실험 스위치(4089~4095) | `measure-d3d12-execute` 칸 4, `measure-d3d12-owner-time` 칸 6(회수 µs) |
+| 패스·제출 수 | `owner_render_submit` 616~ | D3D12 렌더 패스마다 Asahi 배치 하나 = GPU 제출 하나. 그림자 칸마다 패스가 따로 생김 | 프레임당 `measure-d3d12-pass-submit`(DIAG 0x200) 줄 수와 `measure-umd-submit` 줄 수 |
+| 영수증 | `AdmissionUmdDiagnostic` 호출 108곳(UMD), 위 시간 영수증은 실행마다 | 추적 파일이 켜져 있으면 파일 쓰기. 진단 없는 실행에서도 실행마다 10여 줄 | 같은 장면을 `APPLE_AGX_UMD_TRACE_FILE` 없이 / `REFUSALS_ONLY=1` / 전체로 잰 프레임/초 비교 |
+| 부분 사각형 지우기(이번 판 새로) | A | 사각형마다 CPU 맵 + GPU 대기 | `measure-d3d12-clear-rect` 줄 수 × 프레임 |
+
+참고 값: 2796 mobile 상자 하나, 진단 0xcf00(진단이 시간을 늘림).
+- `owner-time`: 그리기 2개에 묶기 5 µs, draw_vbo 97 µs, 비우기 47 µs, 회수 761 µs.
+- `execute`: 재생 113 µs, 제출 861 µs.
+
+진단 없는 400개 장면의 같은 줄은 요청서 P로 받습니다.
+
+### D. 시험 단계 아홉 (WARP에서 모두 PASS, 101단계)
+
+| 단계 | 하는 일 | 통과 줄 |
+|---|---|---|
+| `r-clear-depth-rect` | D16 512²를 1.0으로 지운 뒤 사각형 (256, 0)~(384, 128)만 0.0 | `in=0.0000,0.0000 out=1.0000,1.0000` |
+| `r-clear-d32-rects` | D32 256²를 0으로, 사각형 둘을 0.5·0.25로 | `a=0.5000 b=0.2500 out=0.0000` |
+| `r-clear-color-rects` | RGBA8 64², 사각형 둘을 빨강으로 | `rect0=1.000,0.000,0.000,1.000 rect1=1.000,0.000,0.000,1.000 out=0.200,0.298,0.451,1.000` |
+| `x-sm6-rgb10a2`·`-d24s8` | Godot 색 패스 PSO로 R10G10B10A2_UNORM(깊이 없음 / D24S8 GREATER_EQUAL)에 그림 | `inst0=1.000,0.000,0.000,1.000 inst1=0.000,1.000,0.000,1.000 corner=0.200,0.300,0.450,1.000` |
+| `x-sm6-tonemap-rgb10a2-2da-srv2d` | R10G10B10A2에 그린 뒤 전체 화면 삼각형이 `Texture2DArray.Load`(TEXTURE2D SRV — 보기와 선언이 어긋나는 경우, D3D12 결과가 정해져 있지 않아 WARP 값은 참고)로 RGBA8에 옮김 | `inst0=1.000,0.000,0.000,1.000 inst1=0.000,1.000,0.000,1.000 corner=0.200,0.302,0.451,1.000` |
+| `x-sm6-tonemap-rgb10a2-2da-srv2da` | 같은 읽기, TEXTURE2DARRAY SRV | 같음 |
+| `x-sm6-tonemap-rgb10a2-2d` | `Texture2D.Load`, TEXTURE2D SRV | 같음 |
+| `x-sm6-tonemap-rgba16f-2da-srv2d` | 원본이 RGBA16F(forward_plus 형식) | 같음(corner G 0.298) |
+
+새 셰이더는 `godot_load.hlsl`입니다. `build.ps1`의 작업 칸 6은 원본 파일, 칸 7은 `LOAD_ARRAY`입니다.
+
+### 이번에 고친 것 / 고치지 않은 것
+
+| 무엇 | 상태 |
+|---|---|
+| winsys | **부분 사각형 지우기(A).** 동작이 바뀌는 고침. 2796에서 거절(장치 제거)되던 호출만 바뀜 |
+| UMD(ddi)·DXIL 변환기·KMD·ICD | 바뀌지 않음(ICD는 같은 winsys 객체를 링크해 판 번호만 바뀜) |
+| mobile 3D | 고치지 못함. 사라지는 자리를 톤매핑~화면으로 좁히고 가를 실행(M1~M4)·시험 단계를 넣음 |
+| 점 조명 (나) | 가설만. A가 원인이면 2797에서 함께 풀림 |
+| 속도 | 원인 표만(C). 고치지 않음 |
+| 실기 동작 | **모두 실기 확인 전** |
+
+`P54-driver.diff`는 바탕 2787(커밋 777bb6a) 대비 차례 1~10을 합한 차이입니다.
+
+### 빌드 기록 (차례 10)
+
+`build-p54.sh`(기본 판 2797)를 한 번 돌렸습니다. 실행 이름은 `j274p54-11272225`(22:25~22:35)입니다. 16단계 모두 rc=0이고 prlctl 재시도는 없었습니다.
+- 결과물: **`out/j274-full-20261127-2225-p54`**
+- 기록: `build-logs/p54t10-build-2797.txt`
+- 배달 목록: `delivery-p54.json`(10개 파일)
+
+확인 사항:
+- 패키지: DriverVer 30.0.2797.0, `Package versions coherent: 30.0.2797.0`, STAMPINF/INF2CAT/SIGN 0, INFVERIF_RC 1627.
+- ICD: `COMPILE_PASS 26 warnings=69`, `EXPORTS_DRV 19/19`.
+- 16단계: dxc 23개 모두 0. assert 검사 `assert_paths 0`(두 곳).
+- VM 빌드 폴더의 `agx_d3d12_windows.obj`(ARM64·x64·Win32)가 22:32~22:34에 새로 만들어졌습니다. ARM64·x64 obj에 `util_clear_depth_stencil`·`util_clear_render_target` 참조가 있습니다(`findstr`). 그러니 A가 이번 UMD에 들어갔습니다.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18408448 | `f18f5f0ce44b5114e3261aa59fb387491b5d3c1af6bcc4514273e3250b88a539` |
+| AppleAgxRenderAdmission.sys | 654096 | `1e9e34f68f4967c7af3111d0e04006230141fd0252a66869d4429d4ee5d1a098` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `764d2ddd8a9bd72e105646032dba9614b39fd8e0c5bdc39d93ed83e7fcf1cf4f` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13563392 | `9f5c4f66bfa6bde11cbc3f2ecc2e60221402e392eb236271a855f38ee5783d89` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14133760 | `ec8f41a8364373760cfd58fc2bdc318b8e8a3ace99c2a7a35e2f253506867367` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13775872 | `6cc53acc8276ac3f6eaa1b56036f03d4898ac963d7aa9216771b2e74dcdd771a` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `079db028572ad1502a861eeeb93c16ca2cec2c11ef002f4dafbec2ebb7365bad` |
+| appleagxrenderadmission.cat | 5101 | `8addf2f04f46d21940c467afe9bdef8c9a02c6c0e6a6a2dec887c07efbbfa850` |
+| nwd3d12_godotinit-arm64.exe (결과물 폴더 맨 위, 패키지 밖) | 388096 | `f83a689405c9c75dfdd12d568148808db2564cca8087481e9bf7457d5675fd35` |
+| nwd3d12_godotinit-x64.exe | 393216 | `5bb84f2dc22b1ec09b0cff4912a32b68d53c6267bde42aa8c3149a42db859412` |
+| nwgl_probe.exe (P53) | 292352 | `d9c10344513f4816ecf50ac970b9888f82e68d6413f0bc3e257757f348309054` |
+| nwd3d11_copy-arm64.exe (P49) | 165376 | `2ee858486b546df9de9f5e0ccd09a53dcb4852809d12967370254f9d06eaf415` |
+| nwd3d11_copy-x64.exe (P49) | 179712 | `f13c11b91cb9db5fb8e23a401a12f78c3f45275111d0a6ecdaeada0958a541e6` |
+
+시험 프로그램은 결과물 폴더의 exe 둘을 VM 로그인 사용자 세션의 WARP로 돌렸습니다(전문 `build-logs/p54t10-probe-vm-warp.txt`).
+
+| 실행 | arm64 | x64 |
+|---|---|---|
+| 변수 없음 | `passed=101 failed=0 removed=0x00000000 result=PASS` | 같음 |
+
+**VM에는 우리 드라이버가 없습니다.** 그래서 이것은 시험 프로그램이 맞게 짜였다는 확인뿐입니다. 2797의 새 코드(부분 사각형 지우기)는 한 번도 돌지 않았습니다. 빌드가 됐다는 것이 그림자 조명이나 mobile이 된다는 뜻은 아닙니다.
+
+개발 중 VM 폴더 `C:\agx\p54t10-godotinit-dev`는 출력을 `build-logs/p54t10-probe-dev-run-{arm64,x64}-warp.txt`로 옮긴 뒤 지웠습니다.
+
+### 아직 모르는 것 (`P54-HW-REQUEST.md`)
+
+- 장면 21·23에서 장치 제거가 없어지는지, 장면 7·9에서 점 조명 빛이 나오는지(L).
+- mobile 상자가 어느 단계에서 사라지는지(M1~M4). 시험 단계 `x-sm6-tonemap-*`·`x-sm6-rgb10a2*`가 실기에서 통과하는지(G1).
+- 속도 영수증 값(P).
+
+## P54 차례 11 (판 2798) — mobile 3D 빈 화면의 원인(배열 텍스처 읽기에 2D 보기)을 실기 시험 단계로 찾아 고침, 속도 고침 둘
+
+결론:
+- **mobile 3D가 비던 원인을 찾았고 고쳤습니다. 실기 확인 전입니다.**
+  - 원인: 셰이더가 `Texture2DArray`로 선언한 텍스처를 층 하나짜리 텍스처의 `PIPE_TEXTURE_2D` 보기로 묶었습니다. 그러면 실기에서 지운 색만 읽힙니다.
+  - 2797 실기 G1에서 `x-sm6-tonemap-*-2da-*` 셋이 FAIL하고 `-2d`가 PASS한 것이 이것을 보여 줍니다.
+  - Godot Mobile의 톤매핑이 색 버퍼를 이렇게 읽습니다.
+- 속도: 큐 GPU 대기를 기본으로 켜고, 그리기 사이에 샘플러 보기를 다시 씁니다. 둘 다 환경 변수로 끌 수 있습니다. 재생 때 디스크립터를 다시 읽는 것(다)은 손대지 않았습니다.
+
+### A. mobile — 실기에서 본 것 (지휘 세션 11차 추가, 원문 `runs/D38-m{1..4}-*.txt`, `runs/D39-godotinit-2797-arm64-*.txt`)
+
+| 실행 | 결과 |
+|---|---|
+| M1 (0x100, 태그 `8460a628` 색 패스) | 다른 화소 27,456개. 진단 하나만 켜도 색 버퍼에 상자가 있음 |
+| M2 (0x100, 태그 `fb8223ee` 톤매핑) | 다른 화소 0. 톤매핑 출력이 전 화소 (0.200, 0.298, 0.450), 알파 0 |
+| M3 (캔버스) | M2와 같음. `measure-d3d12-presentation` 세 줄은 모두 1280×720 RGBA8(스왑체인) |
+| M4 (`CLEAR_ABSORB=0`) | 4,334바이트 그대로 |
+| G1 `x-sm6-tonemap-rgb10a2-2da-srv2d`·`-2da-srv2da`·`-rgba16f-2da-srv2d` | **FAIL**: inst0·inst1이 모두 지운 색 |
+| G1 `x-sm6-tonemap-rgb10a2-2d`, `x-sm6-rgb10a2`·`-d24s8` | PASS |
+
+- 즉 색 패스는 맞게 그립니다. 톤매핑의 `Texture2DArray` 읽기가 그린 화소를 못 읽고 지운 색만 읽습니다.
+- 형식(R10G10B10A2, RGBA16F)과 SRV 차원(2D, 2DArray)과는 관계없습니다. 셰이더가 배열이면 FAIL합니다.
+- forward_plus의 톤매핑은 `texture2D`를 UV로 읽습니다(`runs/S2/dump/t0f61f582-*-s4-frontend.nir`). 그래서 forward_plus는 그려졌습니다.
+- M3의 화면 내보내기 텍스처 세 줄은 스왑체인 버퍼입니다. Godot은 텍스처 자원을 늘 `family` 형식(R10G10B10A2_TYPELESS)으로 만듭니다(`godot-4.7.2-rendering_device_driver_d3d12.cpp` 1280). 그래서 mobile 색 버퍼는 `presentable` 조건(`DXGI_FORMAT_R10G10B10A2_UNORM`, `agx_d3d12_ddi.cpp` 2808~2818)에 들지 않습니다. 원인이 아닙니다.
+
+### B. 원인 자리 (코드)
+
+- `agx_d3d12_windows.cpp` `srv_texture_template`(2798 기준 4848~): 보기 대상이 `templ->target = texture->target`입니다. 층 하나짜리 2D 텍스처는 `PIPE_TEXTURE_2D`로 만들어집니다(2043 `layers > 1 ? 2D_ARRAY : 2D`). 그래서 보기도 늘 2D였습니다.
+- 셰이더 쪽 차원 표 `dxbc_to_nir.c` `srv_dimension`(4118~)은 2D와 2D 배열을 같은 `DXBC_SRV_OTHER`로 셌습니다. 그러니 보기가 셰이더를 따를 길이 없었습니다.
+- Asahi 디스크립터의 차원은 보기 대상에서 옵니다(`agx_state.c` 677 `cfg.dimension = agx_translate_tex_dim(state->target, …)`). 배열 txf 명령(`is_array`, 좌표 (x, y, 층), 덤프 `tfb8223ee-*-s4-agx.nir` 63)과 2D 디스크립터가 어긋납니다. 실기에서는 그린 화소를 못 읽었습니다. WARP는 이 단계들을 통과합니다(우리 드라이버 고유).
+- `libagx_lower_txf_robustness`의 층 검사(`texture.cl` 116~119)는 층 0에서 통과합니다(덤프 NIR `%33 = 1 + depth 칸`). 그래서 원인이 아닙니다.
+
+### C. 고침
+
+| 곳 | 무엇 |
+|---|---|
+| `dxbc_resources.h` | `DXBC_SRV_2D_ARRAY = 7`(2D·다중 표본, 배열), `DXBC_SRV_2D = 8`(2D, 배열 아님) |
+| `dxbc_to_nir.c` `srv_dimension` | 위 둘을 나눠 셈. 버퍼·그 밖은 그대로 `OTHER` |
+| `agx_d3d12_windows.cpp` `srv_texture_template` | 셰이더가 2D 배열이고 텍스처가 `PIPE_TEXTURE_2D` → 보기 `PIPE_TEXTURE_2D_ARRAY`(층 1개). 셰이더가 2D이고 배열 텍스처의 한 층 보기 → `PIPE_TEXTURE_2D`(반대쪽 어긋남, Asahi가 보기를 첫 층 주소로 옮김 `agx_state.c` `agx_map_texture_gpu(rsrc, first_layer)`). `APPLE_AGX_D3D12_SRV_VIEW_FORM=0`이면 2797처럼 자원의 대상 |
+
+- 범위: 셰이더 차원 표를 쓰는 칸 경로(루트 표를 칸으로 푸는 경로, Godot이 쓰는 길)만 바뀝니다.
+- 힙 디스크립터 경로(`PackViewHeapForm`, 동적 색인 범위)는 SRV를 만들 때 셰이더를 모릅니다. 그래서 그대로 `OTHER`입니다. 그 경로의 같은 어긋남은 남아 있습니다.
+- UAV(이미지)의 2D 배열도 이번에 보지 않았습니다.
+
+### D. 속도 (차례 10 C의 표에서)
+
+| 항목 | 바꾼 것 | 끄는 스위치 |
+|---|---|---|
+| (가) 실행마다 CPU가 GPU 끝을 기다림 | `APPLE_AGX_D3D12_GPU_WAIT`의 기본을 켬으로 바꿈(`agx_d3d12_ddi.cpp` `CreateCommandQueue`). 켜지면 Execute는 큐 문맥에 owner 렌더 펜스의 GPU 대기를 걸고 돌아옵니다(C83/Q11, `submit_owner`). 회수는 기다리지 않습니다 | `APPLE_AGX_D3D12_GPU_WAIT=0` |
+| (나) 그리기마다 샘플러 보기 생성·해제 | 같은 텍스처·같은 템플릿의 보기를 제출(Execute 끝)까지 다시 씀(`cached_sampler_view`, 256칸, 4번 탐색). 영수증 `measure-d3d12-view-cache` {다시 쓴 수, 만든 수}를 제출마다 | `APPLE_AGX_D3D12_VIEW_CACHE=0` |
+| (다) 재생 때 디스크립터 다시 읽기 | 이번에 손대지 않음 | — |
+
+(가)가 정확한 까닭과 한계:
+- 이 경로는 2797까지 기본 꺼짐이었고 실기에서 검증된 적이 없습니다(C83 문서 "default-off until hardware validates").
+- 응용의 `Signal`·`Present`는 같은 큐에서 그 GPU 대기 뒤에 옵니다. 그래서 응용 펜스가 "끝남"이 되면 owner 작업도 끝난 것입니다. 이 펜스로 지키는 CPU 읽기(읽기 힙 맵, 쿼리)는 그대로 맞습니다.
+- owner 안에서 CPU가 결과를 보는 곳은 그대로 `AgxD3d12OwnerSubmitAndWait`입니다(맵, 스테이징, CPU 지우기, 화면 내보내기).
+- 다음 경우에는 CPU 회수로 돌아갑니다: 펜스 0, 콜백 없음, 콜백 실패, 폴트(`submit_owner` 6113~6131).
+- 남은 한계(두 모드 공통): 다른 큐의 `Wait`가 owner 재생을 붙잡지 않습니다.
+- 회수가 늦어지면서 자원 수명 문제가 드러날 수 있습니다(C83 문서). 그래서 요청서는 모든 기본 시험을 켬 상태로 돌리고, 장면 9는 켬·끔을 둘 다 잽니다.
+
+(나)가 정확한 까닭:
+- 캐시는 보기마다 참조를 하나 쥡니다(비원자 `pipe_reference`, 모든 호출자가 owner 잠금을 쥠). 이 참조는 `submit_owner`와 `AgxD3d12OwnerDestroy`에서 모두 놓습니다. 그래서 텍스처가 캐시 때문에 Execute를 넘어 살지 않습니다.
+- Asahi는 묶인 보기의 디스크립터를 올릴 때마다 자원에서 다시 만듭니다(`agx_state.c` 2711~2717 "the layout might have changed from under us"). 그래서 다시 쓴 보기도 압축 풀기 등 배치 바뀜을 따라갑니다.
+- 그리기마다 바인딩을 풀어 두는 것은 그대로입니다. 상수 버퍼·샘플러 상태의 재설정도 그대로입니다.
+
+### E. 시험 단계 넷 (WARP에서 105단계 모두 PASS)
+
+| 단계 | 하는 일 | 통과 줄 |
+|---|---|---|
+| `x-sm6-tonemap-godot-order` | 지운 색의 알파 0, 다음 패스의 렌더 타깃을 먼저 놓고 RT → SRV 전환(Godot 서브패스 순서), `Texture2DArray.Load` + TEXTURE2D SRV | `inst0=1.000,0.000,0.000,1.000 inst1=0.000,1.000,0.000,1.000 corner=0.200,0.302,0.451,0.000` |
+| `x-sm6-tonemap-array2-l1-2d` | 2층 배열의 층 1에 그림(층 0은 파랑), 층 1의 1층 TEXTURE2DARRAY SRV를 `Texture2D.Load`로(Godot `TEXTURE_SLICE_2D`, 어긋남이라 WARP는 참고) | `inst0=1.000,0.000,0.000,1.000 inst1=0.000,1.000,0.000,1.000 corner=0.200,0.302,0.451,1.000` |
+| `x-sm6-tonemap-array2-l1-2da` | 같은 것을 `Texture2DArray.Load`로 | 같음 |
+| `x-perf-400-draws` | 한 패스에 그리기 400개(그리기마다 상태 전부), 12프레임, 첫 프레임 뺀 CPU 시간 | `frame_ms_first=… median=… min=… mean=… us_per_draw=…`(WARP arm64 median 8.26 ms, x64 9.42 ms — WARP 값이라 비교용 아님) |
+
+2797 실기에서 FAIL한 셋(`x-sm6-tonemap-rgb10a2-2da-srv2d`·`-2da-srv2da`·`-rgba16f-2da-srv2d`)이 2798에서 PASS하면 B·C가 맞은 것입니다.
+
+### 이번에 고친 것 / 고치지 않은 것
+
+| 무엇 | 상태 |
+|---|---|
+| DXBC/DXIL 차원 표·winsys 보기 | **보기 대상이 셰이더의 2D 형태를 따름(C).** 동작이 바뀌는 고침. `APPLE_AGX_D3D12_SRV_VIEW_FORM=0`으로 끔 |
+| UMD 큐 | **GPU 대기 기본 켬(D 가).** `APPLE_AGX_D3D12_GPU_WAIT=0`으로 끔. 실기에서 처음 켜는 경로 |
+| winsys 그리기 | **보기 재사용(D 나).** `APPLE_AGX_D3D12_VIEW_CACHE=0`으로 끔 |
+| 재생 디스크립터 다시 읽기(D 다), 힙 경로·UAV의 같은 어긋남 | 손대지 않음 |
+| KMD | 바뀌지 않음(판 번호만) |
+| 실기 동작 | **모두 실기 확인 전** |
+
+`P54-driver.diff`는 바탕 2787(커밋 777bb6a) 대비 차례 1~11을 합한 차이입니다.
+
+### 빌드 기록 (차례 11)
+
+`build-p54.sh`(기본 판 2798)를 한 번 돌렸습니다. 실행 이름은 `j274p54-11272343`(23:43~23:53)입니다. 16단계 모두 rc=0이고 prlctl 재시도는 없었습니다.
+- 결과물: **`out/j274-full-20261127-2343-p54`**
+- 기록: `build-logs/p54t11-build-2798.txt`
+- 배달 목록: `delivery-p54.json`(10개 파일)
+
+확인 사항:
+- 패키지: DriverVer 30.0.2798.0, `Package versions coherent: 30.0.2798.0`, STAMPINF/INF2CAT/SIGN 0, INFVERIF_RC 1627.
+- ICD: `COMPILE_PASS 26 warnings=69`, `EXPORTS_DRV 19/19`.
+- 16단계: dxc 23개 모두 0. assert 검사 `assert_paths 0`(두 곳).
+- 이번 실행에서 새로 컴파일됨:
+  - 런타임 네 벌(arm64, arm64wgl, x64, x86)의 `050-native-dxbc_to_nir.obj`(23:44~23:50)
+  - UMD의 `agx_d3d12_windows.obj`·`agx_d3d12_ddi.obj`(ARM64·x64·Win32, 23:50~23:52)
+- UMD ARM64·x64에 `APPLE_AGX_D3D12_SRV_VIEW_FORM`, `APPLE_AGX_D3D12_VIEW_CACHE`, `measure-d3d12-view-cache` 문자열이 있습니다.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18408448 | `f724742d9d99561e8d66faf8e46d68a86eab98aed28d6845d9c3261814122f61` |
+| AppleAgxRenderAdmission.sys | 654096 | `c2a679f42eb4d26aef2c2c00ea606304a8a3e81a5ceeaae87904b09417b8e99e` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `28a698b94d141e1635c7915966f1098b11942a2380ab86d7147dab4c42d28035` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13564928 | `2043a2dc89e2511db36b472254b9f8bbfae0dc712c748e25f0c7931aca1a0e53` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14134784 | `217cf2b65d6f5d4ceb1faad0dac4116462115118c65da1578446183dc8055f80` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13776896 | `f4d10f368776ecc019deacdd4d516e11e26786f00302ee10326adb6d098e9bd3` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `ea458b4eaa038d9023709cee8e451afb5aa1246c05f79dadeed8bce3bc9c1d4a` |
+| appleagxrenderadmission.cat | 5101 | `461bb7f6760496d3cba7af72de89578a766610d1032ba6546f76822c1e4dede0` |
+| nwd3d12_godotinit-arm64.exe (결과물 폴더 맨 위, 패키지 밖) | 391168 | `0b3c99e3d828e27d5c321a4b7b7c9d8cbe7e55ae9ca324ee5dd680035725a1bf` |
+| nwd3d12_godotinit-x64.exe | 397824 | `d7baa317f325a47a44bfd1db4e357c2f82ea9a3c52c841cc5b7a7a57441ccd22` |
+| nwgl_probe.exe (P53) | 292352 | `4de596a21062404d0fa34e0e006e8427b09222c1c02088b2df6aaf20568f45a0` |
+| nwd3d11_copy-arm64.exe (P49) | 165376 | `a134abc168e564dd3ef5de1972f5e3bac4495ec5b524061389853105c58e125a` |
+| nwd3d11_copy-x64.exe (P49) | 179712 | `6b4064e96c84331fd3e14f30c09f9e13dec8e3b6685ee58b0bddd7d04ee4bb2c` |
+
+시험 프로그램은 결과물 폴더의 exe 둘을 VM 로그인 사용자 세션의 WARP로 돌렸습니다(전문 `build-logs/p54t11-probe-vm-warp.txt`).
+
+| 실행 | arm64 | x64 |
+|---|---|---|
+| 변수 없음 | `passed=105 failed=0 removed=0x00000000 result=PASS` | 같음 |
+| `x-perf-400-draws` median (WARP, 참고) | 8.90 ms | 9.07 ms |
+
+**VM에는 우리 드라이버가 없습니다.** 그래서 이것은 시험 프로그램이 맞게 짜였다는 확인뿐입니다. 2798의 새 코드(보기 형태, GPU 대기 기본, 보기 재사용)는 한 번도 돌지 않았습니다. 빌드가 됐다는 것이 mobile이 그려진다는 뜻도, 빨라졌다는 뜻도 아닙니다.
+
+개발 중 VM 폴더 `C:\agx\p54t11-godotinit-dev`는 출력을 `build-logs/p54t11-probe-dev-run-{arm64,x64}-warp.txt`로 옮긴 뒤 지웠습니다.
+
+### 아직 모르는 것 (`P54-HW-REQUEST.md`)
+
+- 2797에서 FAIL한 `x-sm6-tonemap-*-2da-*` 셋이 PASS하는지, mobile 상자·400개 장면이 보이는지(M, G1).
+- GPU 대기 기본 켬이 장치 제거·멈춤 없이 도는지(전 시험), 속도가 얼마나 바뀌는지(S, `x-perf-400-draws`).

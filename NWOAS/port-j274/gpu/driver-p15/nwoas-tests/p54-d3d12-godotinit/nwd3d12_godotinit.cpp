@@ -25,6 +25,7 @@
 //                read back and compared
 //   big-rt       a committed 16384x16384 RGBA8 render target: S_OK or E_OUTOFMEMORY are PASS, the device must stay
 //   list1        ID3D12Device4::CreateCommandList1 (a closed list; absent interface = PASS, printed)
+//   g-*          P54 turn 2: draws with Godot's state, each read back (godot_stages.inc lists them)
 //   placed-msaa4-rgba8, msaa4-clear  last: a 4x RGBA8 render target in a 4 MiB-aligned RT/DS heap, cleared (skipped
 //                when 4x is not reported; the VM's Parallels driver removes the device here, so it runs after the rest)
 // The last line is "NWGI summary passed=N failed=M removed=0x... result=PASS|FAIL".
@@ -44,6 +45,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 #include <vector>
 
 // the pipeline state stream's alignas(void *) subobjects pad (as d3dx12.h, which disables the same warning)
@@ -51,11 +53,15 @@
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "user32.lib")
 
 static int g_passed, g_failed;
 static volatile LONG g_stage;
 static ID3D12Device *g_dev;
 static int g_tiled;
+// P54 turn 5: NWGI_DIAG_SWAP=<APPLE_AGX_D3D12_DIAG value> (or --diag-swap <value>) runs only x-sm6-diag-swap with
+// the UMD's shader-swap switch set for this process (godot_stages_dxil.inc); g_diagSwapExpected is 0 on WARP
+static UINT g_diagSwap, g_diagSwapExpected;
 
 static void Out(const char *fmt, ...) {
   va_list ap;
@@ -137,12 +143,15 @@ static D3D12_RESOURCE_ALLOCATION_INFO AllocInfo(D3D12_RESOURCE_DESC &desc) {
   return g_dev->GetResourceAllocationInfo(0, 1, &desc);
 }
 
+static const HRESULT NWGI_E_SIZE = (HRESULT)0xA0540001L; // the probe's own code: allocation info size not sane
 static HRESULT Place(Heap &h, D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE *clear,
                      ID3D12Resource **out, UINT64 *size, UINT64 *align) {
   D3D12_RESOURCE_ALLOCATION_INFO info = AllocInfo(desc);
   *size = info.SizeInBytes;
   *align = info.Alignment;
-  if (info.SizeInBytes == UINT64_MAX || !info.Alignment) return E_INVALIDARG;
+  // P54 turn 2: a sane size for these resources is 1 byte .. 1 GiB (2788 hardware placed-1d: 0xffffffffffff0000, the
+  // runtime's form of a refused allocation info); NWGI_E_SIZE names it apart from a failed placement
+  if (!info.SizeInBytes || info.SizeInBytes > (1ull << 30) || !info.Alignment) return NWGI_E_SIZE;
   const UINT64 offset = (h.used + info.Alignment - 1) & ~(info.Alignment - 1);
   if (offset + info.SizeInBytes > h.size) return E_OUTOFMEMORY;
   HRESULT hr = g_dev->CreatePlacedResource(h.heap, offset, &desc, state, clear, IID_PPV_ARGS(out));
@@ -247,6 +256,8 @@ static const char kComputeHlsl[] =
     "RWTexture3D<float> o : register(u0);\n"
     "[numthreads(4, 4, 4)] void cs(uint3 t : SV_DispatchThreadID) { o[t] = t.x + 10.0 * t.y + 100.0 * t.z; }\n";
 
+#include "godot_stages.inc"
+
 static UINT Texel3D(UINT x, UINT y, UINT z) { return 0xff000000u | (z * 60u + 10u) << 16 | (y * 60u + 10u) << 8 | (x * 60u + 10u); }
 
 int main(int argc, char **argv) {
@@ -257,6 +268,20 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--skip-big")) skipBig = true;
     else if (!strcmp(argv[i], "--oom-rt")) oomRt = true;
     else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) timeout = (UINT)atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--diag-swap") && i + 1 < argc) g_diagSwap = (UINT)strtoul(argv[++i], nullptr, 0);
+  }
+  {
+    char v[32] = {};
+    const DWORD n = GetEnvironmentVariableA("NWGI_DIAG_SWAP", v, sizeof(v));
+    if (!g_diagSwap && n && n < sizeof(v)) g_diagSwap = (UINT)strtoul(v, nullptr, 0);
+  }
+  if (g_diagSwap) {
+    // the UMD reads these once, at its first PSO compile (D3d12DiagMask / D3d12DiagTag): set before the device
+    char v[32];
+    sprintf_s(v, "0x%x", g_diagSwap);
+    SetEnvironmentVariableA("APPLE_AGX_D3D12_DIAG", v);
+    SetEnvironmentVariableA("APPLE_AGX_D3D12_DIAG_TAG", nullptr);
+    Out("NWGI diag_swap APPLE_AGX_D3D12_DIAG=%s (only x-sm6-diag-swap runs)\n", v);
   }
   CreateThread(nullptr, 0, Watchdog, (void *)(uintptr_t)timeout, 0, nullptr);
   Out("NWGI start warp=%d skip_big=%d oom_rt=%d arch=%s\n", warp ? 1 : 0, skipBig ? 1 : 0, oomRt ? 1 : 0,
@@ -310,17 +335,19 @@ int main(int argc, char **argv) {
     HRESULT h3 = g_dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof(o1));
     D3D12_FEATURE_DATA_D3D12_OPTIONS12 o12 = {};
     HRESULT h4 = g_dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &o12, sizeof(o12));
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {}; // P54 turn 3: Godot reads Native16BitShaderOpsSupported (6196-6199)
+    HRESULT h6 = g_dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4));
     D3D12_FEATURE_DATA_ROOT_SIGNATURE rs = {D3D_ROOT_SIGNATURE_VERSION_1_1};
     HRESULT h5 = g_dev->CheckFeatureSupport(D3D12_FEATURE_ROOT_SIGNATURE, &rs, sizeof(rs));
     Step("caps", SUCCEEDED(h1) && SUCCEEDED(h2) && fl.MaxSupportedFeatureLevel >= D3D_FEATURE_LEVEL_11_0 &&
                      o.TypedUAVLoadAdditionalFormats,
          h1,
          "fl=0x%x sm=0x%x typed_uav_loads=%d binding_tier=%d tiled_tier=%d heap_tier=%d opt1=0x%08lx wave_ops=%d "
-         "lanes=%u opt12=0x%08lx enhanced_barriers=%d relaxed_casting=%d rs=0x%x rs_hr=0x%08lx",
+         "lanes=%u opt12=0x%08lx enhanced_barriers=%d relaxed_casting=%d rs=0x%x rs_hr=0x%08lx native16=%d",
          fl.MaxSupportedFeatureLevel, sm, o.TypedUAVLoadAdditionalFormats, o.ResourceBindingTier, o.TiledResourcesTier,
          o.ResourceHeapTier, (unsigned long)h3, o1.WaveOps, o1.WaveLaneCountMin, (unsigned long)h4,
          SUCCEEDED(h4) ? o12.EnhancedBarriersSupported : -1, SUCCEEDED(h4) ? o12.RelaxedFormatCastingSupported : -1,
-         rs.HighestVersion, (unsigned long)h5);
+         rs.HighestVersion, (unsigned long)h5, SUCCEEDED(h6) ? o4.Native16BitShaderOpsSupported : -1);
     g_tiled = o.TiledResourcesTier;
   }
 
@@ -339,6 +366,14 @@ int main(int argc, char **argv) {
           (unsigned long)Removed());
       return 1;
     }
+  }
+  if (g_diagSwap) { // P54 turn 5: the swap stage alone (GodotStages -> DxilStages)
+    g_diagSwapExpected = ad.VendorId == 0x1414 ? 0u : g_diagSwap; // WARP is not our UMD: nothing is swapped
+    GodotStages(g, false);
+    const HRESULT removed = Removed();
+    Out("NWGI summary passed=%d failed=%d removed=0x%08lx result=%s\n", g_passed, g_failed, (unsigned long)removed,
+        !g_failed && SUCCEEDED(removed) ? "PASS" : "FAIL");
+    return g_failed ? 1 : 0;
   }
 
   // heaps (Godot/D3D12MA on resource heap tier 1: one category per heap)
@@ -421,9 +456,10 @@ int main(int argc, char **argv) {
     if (it.depth) cv.DepthStencil.Depth = 1.0f;
     UINT64 size = 0, align = 0;
     HRESULT h = Place(*it.heap, it.desc, D3D12_RESOURCE_STATE_COPY_DEST, it.clear ? &cv : nullptr, &it.res, &size, &align);
-    Step(stepName, SUCCEEDED(h) && it.res, h, "dim=%d fmt=%d %llux%ux%u mips=%u flags=0x%x size=%llu align=%llu",
+    Step(stepName, SUCCEEDED(h) && it.res, h, "dim=%d fmt=%d %llux%ux%u mips=%u flags=0x%x size_sane=%d size=%llu align=%llu",
          (int)it.desc.Dimension, (int)it.desc.Format, (unsigned long long)it.desc.Width, it.desc.Height,
-         it.desc.DepthOrArraySize, it.desc.MipLevels, (unsigned)it.desc.Flags, (unsigned long long)size,
+         it.desc.DepthOrArraySize, it.desc.MipLevels, (unsigned)it.desc.Flags,
+         h == NWGI_E_SIZE ? 0 : 1, (unsigned long long)size,
          (unsigned long long)align);
   };
   for (int i = 0; i < ICOUNT; ++i)
@@ -889,6 +925,9 @@ int main(int argc, char **argv) {
       Step("list1", true, h, "device4=0");
     }
   }
+
+  // P54 turn 2: Godot's draw state, read back (godot_stages.inc)
+  GodotStages(g, msaaOk);
 
   // placed-msaa4-rgba8 (last): place, clear through an RTV, submit
   placeItem(items[IMSAA]);

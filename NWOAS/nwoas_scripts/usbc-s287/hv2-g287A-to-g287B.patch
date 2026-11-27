@@ -1,0 +1,67 @@
+diff -ru m1n1-gpu-hv2-s287/src-g287A/src/dcp/dptx_phy.c m1n1-gpu-hv2-s287/src-g287B/src/dcp/dptx_phy.c
+--- m1n1-gpu-hv2-s287/src-g287A/src/dcp/dptx_phy.c	2026-11-27 23:11:06
++++ m1n1-gpu-hv2-s287/src-g287B/src/dcp/dptx_phy.c	2026-11-27 23:18:59
+@@ -470,9 +470,9 @@
+ /* NWOAS g287A: Linux selects the display crossbar here (after the link rate is set) */
+ int dptx_phy_did_change_link_config(dptx_phy_t *phy)
+ {
+-    if (!dptx_phy_is_atc(phy))
+-        return 0;
+-    return nwoas_dpxbar_select(true);
++    /* g287B: the crossbar is selected once in nwoas_atcphy_dp_init(); nothing to do here */
++    UNUSED(phy);
++    return 0;
+ }
+ 
+ u32 dptx_phy_dcp_output(dptx_phy_t *phy)
+diff -ru m1n1-gpu-hv2-s287/src-g287A/src/dcp/dptx_port_ep.c m1n1-gpu-hv2-s287/src-g287B/src/dcp/dptx_port_ep.c
+--- m1n1-gpu-hv2-s287/src-g287A/src/dcp/dptx_port_ep.c	2026-11-27 23:11:06
++++ m1n1-gpu-hv2-s287/src-g287B/src/dcp/dptx_port_ep.c	2026-11-27 23:18:59
+@@ -432,6 +432,15 @@
+ {
+     dcp_dptx_if_t *dptx = (dcp_dptx_if_t *)service->intf;
+ 
++    /* NWOAS g287B (log only, ATC backend): every call of the DCP with the first words of its
++     * argument (lane count, link rate, drive settings = voltage swing / pre-emphasis) */
++    if (dptx_phy_is_atc(dptx->phy)) {
++        u32 w[6] = {0};
++        memcpy(w, data, min(data_size, sizeof(w)));
++        printf("NWOAS-DPTX call %u len %lu: %08x %08x %08x %08x %08x %08x\n", idx, data_size, w[0],
++               w[1], w[2], w[3], w[4], w[5]);
++    }
++
+     switch (idx) {
+         case DPTX_APCALL_WILL_CHANGE_LINKG_CONFIG:
+             return dptxport_call_will_change_link_config(service);
+diff -ru m1n1-gpu-hv2-s287/src-g287A/src/nwoas_atcphy.c m1n1-gpu-hv2-s287/src-g287B/src/nwoas_atcphy.c
+--- m1n1-gpu-hv2-s287/src-g287A/src/nwoas_atcphy.c	2026-11-27 23:11:06
++++ m1n1-gpu-hv2-s287/src-g287B/src/nwoas_atcphy.c	2026-11-27 23:18:59
+@@ -1508,6 +1508,8 @@
+ 
+ /* Power the PHY of port 1 up in DisplayPort-only mode (4 lanes = pin assignment C/E) with the AUX
+  * channel.  flipped = plug orientation of the CD3217 Status bit 4.  0 = done. */
++int nwoas_dpxbar_select(bool enable);
++
+ int nwoas_atcphy_dp_init(const char *adt_path, bool flipped)
+ {
+     int path[8];
+@@ -1536,6 +1538,10 @@
+     nwoas_atcphy_dump("after configure(DP)");
+     printf("NWOAS-ATC1: DP mode %s (flipped=%d, ret=%d)\n", ret ? "FAIL" : "PASS", flipped, ret);
+     nwoas_atc1_up = !ret;
++    /* g287B: Asahi Linux selects the crossbar when the DCP driver starts, before the DP port
++     * is connected (g287A did it at "did change link config" and with a wrong address) */
++    if (!ret)
++        nwoas_dpxbar_select(true);
+     return ret;
+ }
+ 
+@@ -1587,7 +1593,7 @@
+  * drivers/mux/apple-display-crossbar.c (apple_dpxbar_set, t8103 variant; SPDX "GPL-2.0-only OR MIT",
+  * Copyright (C) Asahi Linux Contributors, Author: Sven Peter), used under the MIT option; written
+  * anew for the one fixed route this board needs. */
+-#define NWOAS_ATC1_DPXBAR      0x503030000UL
++#define NWOAS_ATC1_DPXBAR      0x50304c000UL /* g287B: ADT /arm-io/atc1-dpxbar reg (g287A had a wrong constant) */
+ #define XB_FIFO_WR_DPTX_CLK_EN 0x000
+ #define XB_FIFO_WR_N_CLK_EN    0x004
+ #define XB_FIFO_WR_UNK_EN      0x008

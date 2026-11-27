@@ -258,3 +258,38 @@
 | D3D12 Godot 시작 순서 시험 | 32/33(남은 것: 배치 1D 텍스처의 크기 질의 값) |
 | 기본 시험 | D3D arm64·x64 45/45, Blender 4.5.9 정상, GravityMark D3D12 60.8 프레임/초 |
 | 작업 표시줄 문제 재현(T1) | Cinebench + 작업 관리자 여닫기 90초에 explorer 장치 제거 4번(`reject-flush-retire 0x800700aa` 1단계 → `reject-seterror fn=ResourceMap`), 이번엔 매번 회복. 재현 방법을 P56 과제에 넣음 |
+
+## 21. 모니터 전원을 껐다 켜면 화면이 안 들어옴 (2026-11-27 20:27, 콘치님 보고) [사실 + 임시 복구]
+
+- 증상: 모니터(32인치 4K, HDMI) 전원을 껐다 켜면 신호 없음. 낮(15:38)에도 같았던 것으로 보임(그때는 마침 재시작 중이라 가려짐).
+- 관찰: 그 시각 `.vuart`에 `NWOAS-DCP-S254` 줄이 0개 — 하이퍼바이저의 다시 연결 감시(`display.c` S254: 1초마다 GET_HPD, HPD 낮음→높음 또는 타이밍 수 변화)가 아무 변화도 못 봄. 즉 이 모니터는 전원을 꺼도 DCP가 보는 HPD·모드 수가 그대로임.
+- 임시 복구(확인됨): Windows가 화면을 껐다 켜면(KMD SET_POWER off → on) 하이퍼바이저가 모드 설정을 다시 함. 작업 `jobs/M3-display-cycle.cmd`(사용자 세션에서 SC_MONITORPOWER 2)로 끄고, 콘치님이 Shift를 눌러 켜지자 `display power on requested` → `modeset 1920x1080` → 화면 복귀.
+- 남은 일(근본): 모니터 전원 복귀를 알아챌 신호 찾기(DCP의 다른 상태, HDMI 링크 상태, 주기적 확인 등) — 미착수.
+
+## 22. 판 2795(진단 판)에서 기본 시험 유지 확인 (2026-11-27 21:10~21:25) [사실]
+
+| 시험 | 결과 | 원문 |
+|---|---|---|
+| GravityMark 1.89 ARM64 D3D11 `-info 0` | 5,993점, 35.9 프레임/초 | `runs/H10-gm-d3d11-noinfo-*.txt`(최신) |
+| GravityMark D3D12 `-info 0` | 10,060점, 60.2 프레임/초 | `runs/H13-gm-d3d12-2788-*.txt`(최신) |
+| Blender 5.0.1 방식 전환 + Workbench/EEVEE/Cycles | 전부 ok, `REJECTLINES 34` | `runs/B27-blender5-modes-2787-*.txt`(최신) |
+| nwgpuprobe18 d3d12 (A4) | clear_readback·compute PASS, 512 MiB 버퍼 ok | `runs/A4-d3d12-plain-*.txt`(최신) |
+
+## 23. Godot D3D12 빈 화면 좁히기 요약 (자세한 것은 `port-j274/gpu/driver-p15/P54-HW-RESULTS.md` 1~9차)
+
+- Godot 시험 장면을 `NWGD_SCENE` 환경 변수로 단계화(`src/godot/main.gd`, 원래 장면 사본 `main-full-20261127.gd`): 0 = 2D만(그려짐), 2 = 상자 하나(안 그려짐), 10~18 = 재질·카메라·인덱스 변형(전부 안 그려짐).
+- 상자 하나 장면에서 VS·PS를 통째로 단색 셰이더로 바꾸면(DIAG 0x1c5) 화면 전체가 자홍 — 그리기 경로는 정상. Godot 3D VS를 그대로 두면 위치를 덮어써도 빈 화면.
+- 그려지는 VS는 묶인 텍스처 0~2개, 안 그려지는 3D VS 넷만 11개(가설: VS 텍스처 여러 개 처리).
+
+## 24. 남은 일에 추가 (2026-11-27 콘치님 보고)
+
+- **작업 관리자의 GPU "3D" 사용률이 계속 0%.** [가설] 제출이 KMD의 전용 escape 통로로 가서 VidSch가 노드 실행 시간을 모름. 확인할 것: KMD의 `DxgkDdiSubmitCommand`/`QueryStatistics`·노드 수·엔진 정보 보고 경로, 작업 관리자가 읽는 카운터(GPU Engine `Utilization Percentage`)가 무엇으로 채워지는지. 과제 미작성.
+- 모니터 전원 껐다 켜기(21장) — g285A가 기록 중.
+
+## 25. 판 2796: Godot D3D12 forward_plus가 그려짐 (2026-11-27 21:50~22:20) [사실]
+
+- 원인(구현 담당의 코드 풀이, 실기로 확인): DXIL 경로에서 셰이더가 선언만 하고 안 읽는 텍스처 칸이 빠지면서 남은 텍스처 수가 줄고, Asahi가 텍스처 색인을 그 수로 잘라 Godot 3D 정점 셰이더가 엉뚱한 버퍼(칸 1)를 읽었음. 고침 = 빈 칸을 자리 채움으로 메움. **`APPLE_AGX_DXIL_TEXTURE_GAPS=0`(고침 끔)으로 돌리면 다시 빈 화면(4,334바이트)** — 고침이 원인을 맞혔다는 실기 증거.
+- 400개 장면: ARM64 forward_plus 11.5프레임/초(캡처 443,090바이트, 그림 `runs/D29-2796-scene9-d3d12.jpg`), **x64(에뮬레이션) forward_plus 7.6프레임/초(442,831바이트)**. OpenGL 33.
+- mobile 방식의 3D는 여전히 빈 화면. 원래 장면에서 점 조명 6개의 빛이 빠짐.
+- 장면 23(그림자 켠 스포트 조명)에서 장치 제거: 직전 줄 `measure-d3d12-clear-rect hr=0x80004001 … 00000800 00000000 00000c00 00000400 00001000 00001000` → `reject-d3d12-device-error hr=0x80004001 0000001f 80004001 00000001 00000047 …`. 사각형을 지정한 깊이 지우기(그림자 아틀라스 칸)가 미구현. 원문 `runs/D34-23-*.txt`.
+- 조명 단계 장면: `NWGD_SCENE` 20(점 조명), 21(+그림자), 22(스포트), 23(+그림자), 24(태양 그림자 + 점 조명).

@@ -1,0 +1,600 @@
+diff -ruN --exclude=build a/src/afk.c b/src/afk.c
+--- a/src/afk.c	2026-11-16 17:20:20
++++ b/src/afk.c	2026-11-27 21:13:25
+@@ -117,6 +117,9 @@
+     struct afk_epic_command_owner command_owner;
+     struct afk_deferred_message deferred;
+     void *deferred_storage;
++    /* NWOAS g285A (log only): messages the endpoint sent that were not replies to our
++     * commands (afk_epic_dispatch_deferred), and the last one's type/category/subtype. */
++    u32 nw_unsolicited, nw_unsolicited_last;
+ 
+     u32 num_channels;
+ 
+@@ -762,12 +765,15 @@
+ 
+     if (!epic || !afk_deferred_message_take(&epic->deferred, &view))
+         return 0;
++    epic->nw_unsolicited++; /* NWOAS g285A */
++    epic->nw_unsolicited_last = (view.type & 0xffu) << 24 | 0xffffffu;
+     if (view.size < sizeof(*hdr) + sizeof(*sub)) {
+         ret = AFK_EPIC_COMMAND_INVALID;
+         goto out;
+     }
+     hdr = (void *)view.data;
+     sub = (void *)(hdr + 1);
++    epic->nw_unsolicited_last = (view.type & 0xffu) << 24 | (u32)sub->category << 16 | sub->type;
+     if (sub->category == CAT_NOTIFY && sub->type == SUBTYPE_STD_SERVICE) {
+         size_t header_size = sizeof(*hdr) + sizeof(*sub);
+         ret = afk_epic_handle_std_service(epic, view.channel, sub->category, sub->seq,
+@@ -780,6 +786,13 @@
+ out:
+     afk_deferred_message_release(&epic->deferred);
+     return ret;
++}
++
++/* NWOAS g285A (log only) */
++void afk_epic_unsolicited(const afk_epic_ep_t *epic, u32 *count, u32 *last)
++{
++    *count = epic ? epic->nw_unsolicited : 0;
++    *last = epic ? epic->nw_unsolicited_last : 0;
+ }
+ 
+ bool afk_epic_command_idle(afk_epic_ep_t *epic)
+diff -ruN --exclude=build a/src/afk.h b/src/afk.h
+--- a/src/afk.h	2026-11-16 17:20:35
++++ b/src/afk.h	2026-11-27 21:13:25
+@@ -49,6 +49,9 @@
+ /* NWOAS S250 (from paulsmir/windows-on-m1): dispatch one notification parked
+  * by the nonblocking command poller. Normal context only. */
+ int afk_epic_dispatch_deferred(afk_epic_ep_t *epic);
++/* NWOAS g285A (log only): how many non-reply messages afk_epic_dispatch_deferred() took,
++ * and the last one as type << 24 | category << 16 | subtype (0xffffff: shorter than a header). */
++void afk_epic_unsolicited(const afk_epic_ep_t *epic, u32 *count, u32 *last);
+ /* Drain at most one transport item while a timed-out command owns the shared
+  * DMA buffers. Ownership is released only by its exact late reply. */
+ int afk_epic_command_reap(afk_epic_ep_t *epic);
+diff -ruN --exclude=build a/src/dcp_iboot.c b/src/dcp_iboot.c
+--- a/src/dcp_iboot.c	2026-11-16 18:21:19
++++ b/src/dcp_iboot.c	2026-11-27 21:13:25
+@@ -608,6 +608,12 @@
+     return iboot ? afk_epic_dispatch_deferred(iboot->epic) : 0;
+ }
+ 
++/* NWOAS g285A (log only): non-reply messages DCP sent on the iBoot endpoint. */
++void dcp_ib_unsolicited(dcp_iboot_if_t *iboot, u32 *count, u32 *last)
++{
++    afk_epic_unsolicited(iboot ? iboot->epic : NULL, count, last);
++}
++
+ /* NWOAS S250: true when no async command owns the iboot endpoint buffers. */
+ bool dcp_ib_command_idle(dcp_iboot_if_t *iboot)
+ {
+diff -ruN --exclude=build a/src/dcp_iboot.h b/src/dcp_iboot.h
+--- a/src/dcp_iboot.h	2026-11-16 18:18:37
++++ b/src/dcp_iboot.h	2026-11-27 21:13:25
+@@ -149,6 +149,8 @@
+ /* NWOAS S250 helpers */
+ int dcp_ib_dispatch_deferred(dcp_iboot_if_t *iboot);
+ bool dcp_ib_command_idle(dcp_iboot_if_t *iboot);
++/* NWOAS g285A (log only): count / last header of non-reply iBoot messages (afk.h). */
++void dcp_ib_unsolicited(dcp_iboot_if_t *iboot, u32 *count, u32 *last);
+ 
+ #if defined(NWOAS_AGX) && NWOAS_AGX
+ /* NWOAS S251: one nonblocking iBoot command per object (same transport as the
+diff -ruN --exclude=build a/src/display.c b/src/display.c
+--- a/src/display.c	2026-11-27 10:40:51
++++ b/src/display.c	2026-11-27 21:14:13
+@@ -5,6 +5,7 @@
+ #include "display.h"
+ #include "nwoas_latch.h"
+ #include "nwoas_display_modes.h"
++#include "nwoas_hpd_watch.h"
+ #include "hv_agx_scanout_broker.h"
+ #include "adt.h"
+ #include "assert.h"
+@@ -1161,11 +1162,18 @@
+      * HV asks GET_HPD once per NWSVC_WATCH_US; HPD low -> high, or a changed
+      * timing-mode count, reruns the power-on modeset on its own. */
+     bool watch_active;  /* GET_HPD of the watch in flight on nwsvc.cmd */
+-    bool watch_lost;    /* HPD seen low (or the last reconnect failed) */
+     bool reconnecting;  /* the watch runs the power-on sequence */
+-    int watch_tcnt;     /* timing-mode count of the last connected answer */
+     u64 watch_next;
+     u64 watch_polls, watch_errors, reconnects;
++    /* NWOAS g285A (S285): hw.lost / hw.tcnt are g284A's watch_lost / watch_tcnt
++     * (nwoas_hpd_watch.h decides, fix == 0 is g284A).  The rest is log only. */
++    struct nwoas_hpd_watch hw;
++    struct nwoas_hpdw_rec rec;
++    unsigned int watch_fix;  /* NWOAS_HPDW_FIX_* (launcher flags 0x20 / 0x40) */
++    u64 skip_powered, skip_present, skip_busy, skip_mark; /* 1 s windows a due poll waited */
++    u64 drained, submit_fails, swallowed, deferrals, kept;
++    u32 note_logs, seq_hpd_logs;
++    int seq_hpd, seq_tcnt, seq_ccnt; /* last not-connected answer of an on-sequence HPD step */
+ } nwsvc;
+ 
+ #define NWSVC_WATCH_US       1000000u /* one GET_HPD per second */
+@@ -1471,12 +1479,23 @@
+                       ? dcp_ib_cmd_async_hpd(nwsvc.cmd, &timing_cnt, &color_cnt)
+                       : -1;
+         if (hpd > 0 && timing_cnt > 0 && color_cnt > 0) {
++            /* NWOAS g285A (log only): the monitor was not there when this sequence began */
++            if (nwsvc.hpd_tries && nwsvc.seq_hpd_logs < 64) {
++                nwsvc.seq_hpd_logs++;
++                printf("display: NWOAS-DCP-S285 on-sequence HPD connected after %u not-connected "
++                       "answer(s) (last: hpd=%d modes=%d/%d), %lu us after the start\n",
++                       nwsvc.hpd_tries, nwsvc.seq_hpd, nwsvc.seq_tcnt, nwsvc.seq_ccnt,
++                       ticks_to_usecs(get_ticks() - nwsvc.seq_start));
++            }
+             ret = dcp_ib_set_power_async(nwsvc.cmd, iboot, true);
+             if (ret)
+                 return nwsvc_fail("set_power(1) submit", ret);
+             nwsvc.seq = NWSVC_SEQ_POWER_ON;
+             return 0;
+         }
++        nwsvc.seq_hpd = hpd; /* NWOAS g285A (log only) */
++        nwsvc.seq_tcnt = timing_cnt;
++        nwsvc.seq_ccnt = color_cnt;
+         if (++nwsvc.hpd_tries >= NWSVC_HPD_TRIES)
+             return nwsvc_fail("hpd (no display reported)", hpd);
+         nwsvc_wait(NWSVC_SEQ_HPD_WAIT, NWSVC_HPD_RETRY_US);
+@@ -1722,42 +1741,115 @@
+ static void nwsvc_watch_reconnect(int tcnt)
+ {
+     printf("display: NWOAS-DCP-S254 monitor %s (timing modes %d), redoing the modeset\n",
+-           nwsvc.watch_lost ? "reconnected" : "changed", tcnt);
++           nwsvc.hw.lost ? "reconnected" : "changed", tcnt);
++    nwsvc.hw.deferred = false; /* NWOAS g285A: this modeset is the one that was kept */
+     nwsvc.reconnecting = true;
+     nwsvc_seq_start_on();
+     if (nwsvc.seq == NWSVC_SEQ_FAILED) {
+         nwsvc.seq = NWSVC_SEQ_IDLE;
+         nwsvc.reconnecting = false;
+-        nwsvc.watch_lost = true; /* retry on the next connected answer */
++        nwsvc.hw.lost = true; /* retry on the next connected answer */
+         return;
+     }
+-    nwsvc.watch_lost = false;
++    nwsvc.hw.lost = false;
+ }
+ 
+-static void nwsvc_watch_finish(enum dcp_ib_swap_async_result r)
++/* NWOAS g285A (log only): one S285 watch line. */
++static void nwsvc_watch_line(int hpd, int tcnt, int ccnt, u32 pad, u32 size, u32 unsol,
++                             u32 unsol_last, const char *what, bool drained)
+ {
++    printf("display: NWOAS-DCP-S285 watch hpd=%d modes=%d/%d polls=%lu skipped_powered=%lu "
++           "skipped_present=%lu skipped_busy=%lu pad=%06x size=%u drained=%lu submit_fail=%lu "
++           "swallowed=%lu deferred=%lu unsol=%u/%08x fix=%#x%s%s\n",
++           hpd, tcnt, ccnt, nwsvc.watch_polls, nwsvc.skip_powered, nwsvc.skip_present,
++           nwsvc.skip_busy, pad, size, nwsvc.drained, nwsvc.submit_fails, nwsvc.swallowed,
++           nwsvc.deferrals, unsol, unsol_last, nwsvc.watch_fix, what,
++           drained ? " (read by a drain)" : "");
++}
++
++/* NWOAS g285A: a full on-sequence other than the reconnect itself completed: whatever
++ * FIX_DEFER kept is what it just did (only FIX_DEFER sets deferred). */
++static void nwsvc_watch_seq_done(void)
++{
++    if (!nwsvc.hw.deferred)
++        return;
++    nwsvc.hw.deferred = false;
++    if (nwsvc.note_logs++ < 32)
++        printf("display: NWOAS-DCP-S285 kept watch change dropped: a full modeset just ran\n");
++}
++
++static void nwsvc_watch_finish(enum dcp_ib_swap_async_result r, bool drained)
++{
+     int tcnt = 0, ccnt = 0;
+     int hpd = r == DCP_IB_SWAP_ASYNC_APPLIED ? dcp_ib_cmd_async_hpd(nwsvc.cmd, &tcnt, &ccnt) : -1;
+ 
+     nwsvc.watch_active = false;
+     nwsvc.watch_next = timeout_calculate(NWSVC_WATCH_US);
+     nwsvc.watch_polls++;
+-    if (hpd < 0) {
++    /* NWOAS g285A (log only): what DCP answered, before anything acts on it */
++    {
++        size_t size = 0;
++        const u8 *p = hpd >= 0 ? dcp_ib_cmd_async_reply(nwsvc.cmd, &size) : NULL;
++        u32 pad = p && size >= 4 ? (u32)p[1] | (u32)p[2] << 8 | (u32)p[3] << 16 : 0xffffffu;
++        u32 unsol = 0, unsol_last = 0;
++        dcp_ib_unsolicited(iboot, &unsol, &unsol_last);
++        if (drained)
++            nwsvc.drained++;
++        enum nwoas_hpdw_rec_kind k =
++            nwoas_hpdw_record(&nwsvc.rec, hpd, tcnt, ccnt, pad | (u32)(size & 0xff) << 24, unsol,
++                              nwsvc.watch_polls);
++        if (k != NWOAS_HPDW_REC_NONE)
++            nwsvc_watch_line(hpd, tcnt, ccnt, pad, (u32)size, unsol, unsol_last,
++                             k == NWOAS_HPDW_REC_FIRST       ? " (first)"
++                             : k == NWOAS_HPDW_REC_AUX       ? " (aux)"
++                             : k == NWOAS_HPDW_REC_HEARTBEAT ? " (heartbeat)"
++                                                             : "",
++                             drained);
++    }
++    /* g284A: a drain hid "powered" so that no reconnect starts on the caller's endpoint */
++    int old_tcnt = nwsvc.hw.tcnt, old_ccnt = nwsvc.hw.ccnt;
++    unsigned int why = 0;
++    switch (nwoas_hpdw_decide(&nwsvc.hw, hpd, tcnt, ccnt, nwsvc.powered && !drained,
++                              nwsvc.watch_fix, &why)) {
++    case NWOAS_HPDW_ERROR:
+         if (nwsvc.watch_errors++ < 8)
+             printf("display: NWOAS-DCP-S254 GET_HPD failed (%d)\n", hpd);
+         return;
+-    }
+-    if (!(hpd > 0 && tcnt > 0 && ccnt > 0)) {
+-        if (!nwsvc.watch_lost)
+-            printf("display: NWOAS-DCP-S254 monitor disconnected (hpd %d, modes %d/%d)\n", hpd,
+-                   tcnt, ccnt);
+-        nwsvc.watch_lost = true;
++    case NWOAS_HPDW_LOST_NEW:
++        printf("display: NWOAS-DCP-S254 monitor disconnected (hpd %d, modes %d/%d)\n", hpd,
++               tcnt, ccnt);
+         return;
+-    }
+-    bool changed = nwsvc.watch_lost || (nwsvc.watch_tcnt && tcnt != nwsvc.watch_tcnt);
+-    nwsvc.watch_tcnt = tcnt;
+-    if (changed && nwsvc.powered)
++    case NWOAS_HPDW_LOST:
++    case NWOAS_HPDW_SAME:
++        return;
++    case NWOAS_HPDW_RECONNECT:
++        if (why & (NWOAS_HPDW_WHY_CCNT | NWOAS_HPDW_WHY_DEFERRED))
++            printf("display: NWOAS-DCP-S285 reconnect because%s%s%s%s (modes %d/%d -> %d/%d)\n",
++                   (why & NWOAS_HPDW_WHY_LOST) ? " hpd-was-low" : "",
++                   (why & NWOAS_HPDW_WHY_TCNT) ? " timing-count" : "",
++                   (why & NWOAS_HPDW_WHY_CCNT) ? " colour-count" : "",
++                   (why & NWOAS_HPDW_WHY_DEFERRED) ? " kept-from-a-drain" : "", old_tcnt,
++                   old_ccnt, tcnt, ccnt);
+         nwsvc_watch_reconnect(tcnt);
++        return;
++    case NWOAS_HPDW_KEPT:
++        nwsvc.kept++;
++        return;
++    case NWOAS_HPDW_SWALLOWED:
++        nwsvc.swallowed++;
++        if (nwsvc.note_logs++ < 32)
++            printf("display: NWOAS-DCP-S285 change (modes %d/%d -> %d/%d) read by a drain was "
++                   "dropped (g284A behaviour; launcher NWOAS_DISPLAY_WATCH_DEFER=1 keeps it)\n",
++                   old_tcnt, old_ccnt, tcnt, ccnt);
++        return;
++    case NWOAS_HPDW_DEFERRED:
++        nwsvc.deferrals++;
++        if (nwsvc.note_logs++ < 32)
++            printf("display: NWOAS-DCP-S285 change (modes %d/%d -> %d/%d) read by a drain kept "
++                   "for the next answer\n",
++                   old_tcnt, old_ccnt, tcnt, ccnt);
++        return;
++    }
+ }
+ 
+ /* Callers that are about to use the iBoot endpoint wait out a watch GET_HPD
+@@ -1770,10 +1862,7 @@
+     for (;;) {
+         enum dcp_ib_swap_async_result r = nwsvc_cmd_poll();
+         if (r != DCP_IB_SWAP_ASYNC_PENDING) {
+-            bool was_powered = nwsvc.powered;
+-            nwsvc.powered = false; /* the caller owns the endpoint now: no reconnect */
+-            nwsvc_watch_finish(r);
+-            nwsvc.powered = was_powered;
++            nwsvc_watch_finish(r, true); /* the caller owns the endpoint now: no reconnect */
+             return true;
+         }
+         if (timeout_expired(deadline))
+@@ -1794,7 +1883,7 @@
+         nwsvc.reconnecting = false;
+         nwsvc.reconnects++;
+         if (r < 0)
+-            nwsvc.watch_lost = true;
++            nwsvc.hw.lost = true;
+         nwsvc.watch_next = timeout_calculate(NWSVC_WATCH_US);
+         printf("display: NWOAS-DCP-S254 reconnect modeset %s in %lu us (#%lu)\n",
+                r > 0 ? "done" : "FAILED", ticks_to_usecs(get_ticks() - nwsvc.seq_start),
+@@ -1804,19 +1893,43 @@
+     if (nwsvc.watch_active) {
+         enum dcp_ib_swap_async_result r = nwsvc_cmd_poll();
+         if (r != DCP_IB_SWAP_ASYNC_PENDING)
+-            nwsvc_watch_finish(r);
++            nwsvc_watch_finish(r, false);
+         return;
+     }
+-    if (!nwsvc.powered || nwsvc_seq_busy() || nwsvc.present_active || nwsvc.quiescing)
++    bool due = !nwsvc.watch_next || timeout_expired(nwsvc.watch_next);
++    if (!nwsvc.powered || nwsvc_seq_busy() || nwsvc.present_active || nwsvc.quiescing) {
++        /* NWOAS g285A (log only): a due poll held off; counted once per 1 s window,
++         * under the first reason in this order */
++        if (due && (!nwsvc.skip_mark || timeout_expired(nwsvc.skip_mark))) {
++            nwsvc.skip_mark = timeout_calculate(NWSVC_WATCH_US);
++            if (!nwsvc.powered)
++                nwsvc.skip_powered++;
++            else if (nwsvc_seq_busy() || nwsvc.quiescing)
++                nwsvc.skip_busy++;
++            else
++                nwsvc.skip_present++;
++        }
+         return;
+-    if (nwsvc.watch_next && !timeout_expired(nwsvc.watch_next))
++    }
++    if (!due)
+         return;
+-    if (dcp_ib_get_hpd_async(nwsvc.cmd, iboot) == 0)
++    int ret = dcp_ib_get_hpd_async(nwsvc.cmd, iboot);
++    if (ret == 0) {
+         nwsvc.watch_active = true;
+-    else
++    } else {
+         nwsvc.watch_next = timeout_calculate(NWSVC_WATCH_US);
++        if (nwsvc.submit_fails++ < 8) /* NWOAS g285A (log only) */
++            printf("display: NWOAS-DCP-S285 watch GET_HPD submit failed (%d), #%lu\n", ret,
++                   nwsvc.submit_fails);
++    }
+ }
+ 
++/* NWOAS g285A: launcher switches of the watch (NWOAS_HPDW_FIX_*); 0 = g284A. */
++void display_nwoas_svc_configure_watch(unsigned int fix)
++{
++    nwsvc.watch_fix = fix & (NWOAS_HPDW_FIX_CCNT | NWOAS_HPDW_FIX_DEFER);
++}
++
+ bool display_nwoas_svc_reserve_iova(u64 size, u64 alignment, u64 *iova)
+ {
+     if (!iova || !size || !alignment || (alignment & (alignment - 1)) || alignment > SZ_16K ||
+@@ -2032,6 +2145,7 @@
+         nwmode.stage = NWMODE_IDLE;
+         if (r > 0) {
+             /* the sequence's swap showed the POST fb (APPLIED, ids set in SEQ_SWAP) */
++            nwsvc_watch_seq_done(); /* NWOAS g285A */
+             nwsvc.active = nwsvc.fb;
+             nwsvc.quiesce_after = timeout_calculate(NWSVC_QUIESCE_US);
+             return 0;
+@@ -2126,6 +2240,8 @@
+         return -1;
+     }
+     nwsvc.powered = nwsvc.power_target;
++    if (nwsvc.powered)
++        nwsvc_watch_seq_done(); /* NWOAS g285A */
+     printf("display: NWOAS-DCP-S251 display power %s done in %lu us\n",
+            nwsvc.powered ? "on" : "off", ticks_to_usecs(get_ticks() - nwsvc.seq_start));
+     return 1;
+@@ -2228,6 +2344,7 @@
+     nwsvc.seq = NWSVC_SEQ_IDLE;
+     if (nwmode.stage == NWMODE_SETTING) {
+         if (r > 0) {
++            nwsvc_watch_seq_done(); /* NWOAS g285A */
+             nwmode.stage = NWMODE_IDLE;
+             nwmode.fallback_ok = true;
+             nwmode.sets++;
+@@ -2258,13 +2375,14 @@
+     /* NWMODE_RESTORING ended (r != 0) */
+     nwmode.stage = NWMODE_IDLE;
+     if (r > 0) {
++        nwsvc_watch_seq_done(); /* NWOAS g285A */
+         *detail = HV_AGX_SCANOUT_MODE_RESTORED;
+         printf("display: NWOAS-DCP-S284 restored %ux%u\n", nwsvc.tmode.width, nwsvc.tmode.height);
+     } else {
+         /* DCP state unknown: report the previous mode, let the 1 s watch redo it */
+         nwsvc.tmode = nwmode.prev_tmode;
+         nwsvc.active = nwmode.prev_active;
+-        nwsvc.watch_lost = true;
++        nwsvc.hw.lost = true;
+         *detail = HV_AGX_SCANOUT_MODE_RESTORE_FAILED;
+         printf("display: NWOAS-DCP-S284 restoring %ux%u FAILED; the reconnect watch retries\n",
+                nwsvc.tmode.width, nwsvc.tmode.height);
+diff -ruN --exclude=build a/src/display.h b/src/display.h
+--- a/src/display.h	2026-11-27 10:40:51
++++ b/src/display.h	2026-11-27 21:14:36
+@@ -64,6 +64,8 @@
+ int display_nwoas_svc_power_poll(u64 cookie);
+ /* NWOAS S254: HDMI reconnect watch, every HV tick after the service step. */
+ void display_nwoas_svc_watch_tick(void);
++/* NWOAS g285A: watch switches (nwoas_hpd_watch.h NWOAS_HPDW_FIX_*; 0 = g284A). */
++void display_nwoas_svc_configure_watch(unsigned int fix);
+ /* NWOAS g284A: panel modes (CAP_DISPLAY_MODES, nwoas_display_modes.h). */
+ struct nwoas_dmode_table;
+ void display_nwoas_svc_enable_modes(u64 pool_bytes, bool largest_preferred);
+diff -ruN --exclude=build a/src/nwoas_agx.h b/src/nwoas_agx.h
+--- a/src/nwoas_agx.h	2026-11-27 10:40:51
++++ b/src/nwoas_agx.h	2026-11-27 21:14:36
+@@ -83,6 +83,13 @@
+ /* NWOAS g284A (needs FLAG_DISPLAY_MODES): the EDID declares the largest settable mode
+  * native (Windows then switches to it on its own).  Unset: 1920x1080@60 is native. */
+ #define NWOAS_AGX_CFG_FLAG_DISPLAY_LARGEST_NATIVE 0x10u
++/* NWOAS g285A (S285, need FLAG_DCP_SERVICE, not FLAG_DISPLAY_MODES): switches of the S254
++ * reconnect watch (src/nwoas_hpd_watch.h).  Unset = g284A's watch; the S285 record lines
++ * are always on.  g284A and older refuse the config with either bit.
++ *   0x20: a change of a nonzero colour-mode count counts like a timing-count change.
++ *   0x40: a changed GET_HPD answer read by nwsvc_watch_drain() is kept for the next one. */
++#define NWOAS_AGX_CFG_FLAG_WATCH_CCNT     0x20u
++#define NWOAS_AGX_CFG_FLAG_WATCH_DEFER    0x40u
+ #define NWOAS_AGX_CFG_SIZE_CM_W_SHIFT     16u
+ #define NWOAS_AGX_CFG_SIZE_CM_H_SHIFT     24u
+ #define NWOAS_AGX_CFG_SIZE_CM_MASK        0xffff0000u
+diff -ruN --exclude=build a/src/nwoas_agx_broker.c b/src/nwoas_agx_broker.c
+--- a/src/nwoas_agx_broker.c	2026-11-27 10:40:51
++++ b/src/nwoas_agx_broker.c	2026-11-27 21:14:36
+@@ -152,7 +152,11 @@
+     /* NWOAS S251: dcp_latch_us was "reserved" (must stay 0 without the service). */
+     if ((c.flags & ~(NWOAS_AGX_CFG_FLAGS_KNOWN | NWOAS_AGX_CFG_POOL_UNITS_MASK |
+                      NWOAS_AGX_CFG_FLAG_DISPLAY_MODES | NWOAS_AGX_CFG_FLAG_DISPLAY_LARGEST_NATIVE |
+-                     NWOAS_AGX_CFG_SIZE_CM_MASK)) ||
++                     NWOAS_AGX_CFG_SIZE_CM_MASK | NWOAS_AGX_CFG_FLAG_WATCH_CCNT |
++                     NWOAS_AGX_CFG_FLAG_WATCH_DEFER)) ||
++        /* NWOAS g285A: the watch switches need the service */
++        ((c.flags & (NWOAS_AGX_CFG_FLAG_WATCH_CCNT | NWOAS_AGX_CFG_FLAG_WATCH_DEFER)) &&
++         !(c.flags & NWOAS_AGX_CFG_FLAG_DCP_SERVICE)) ||
+         /* NWOAS g284A: modes need the service, a size needs modes */
+         ((c.flags & NWOAS_AGX_CFG_FLAG_DISPLAY_MODES) &&
+          !(c.flags & NWOAS_AGX_CFG_FLAG_DCP_SERVICE)) ||
+@@ -207,6 +211,10 @@
+         printf(PFX "config: DCP scanout service requested (latch %u us, cache clean %u)\n",
+                c.dcp_latch_us ? c.dcp_latch_us : NWOAS_AGX_DCP_LATCH_US_DEFAULT,
+                !(c.flags & NWOAS_AGX_CFG_FLAG_DCP_NO_CLEAN));
++    if (c.flags & (NWOAS_AGX_CFG_FLAG_WATCH_CCNT | NWOAS_AGX_CFG_FLAG_WATCH_DEFER))
++        printf(PFX "config: G285A watch switches requested (colour-count %u, drain-defer %u)\n",
++               !!(c.flags & NWOAS_AGX_CFG_FLAG_WATCH_CCNT),
++               !!(c.flags & NWOAS_AGX_CFG_FLAG_WATCH_DEFER));
+     if (c.flags & NWOAS_AGX_CFG_FLAG_DISPLAY_MODES)
+         printf(PFX "config: G284A display modes requested (monitor size %u x %u cm, "
+                    "0 = unknown; native mode %s)\n",
+@@ -698,6 +706,13 @@
+     }
+     latch_us = cfg.dcp_latch_us ? cfg.dcp_latch_us : NWOAS_AGX_DCP_LATCH_US_DEFAULT;
+     display_nwoas_svc_configure(latch_us, !(cfg.flags & NWOAS_AGX_CFG_FLAG_DCP_NO_CLEAN));
++    /* NWOAS g285A: watch switches (0 = g284A); the S285 record lines are always on */
++    display_nwoas_svc_configure_watch(((cfg.flags & NWOAS_AGX_CFG_FLAG_WATCH_CCNT) ? 0x1u : 0u) |
++                                      ((cfg.flags & NWOAS_AGX_CFG_FLAG_WATCH_DEFER) ? 0x2u : 0u));
++    printf(PFX "G285A HPD watch record on (S285 lines), switches: colour-count %u, "
++               "drain-defer %u\n",
++           !!(cfg.flags & NWOAS_AGX_CFG_FLAG_WATCH_CCNT),
++           !!(cfg.flags & NWOAS_AGX_CFG_FLAG_WATCH_DEFER));
+     hv_agx_scanout_service_init(&scanout_service, &scanout_service_ops, NULL);
+     scanout_service_on = true;
+     printf(PFX "DCP scanout service armed: ABI v%u caps 0x%x pool IPA 0x%lx bytes 0x%lx "
+diff -ruN --exclude=build a/src/nwoas_hpd_watch.h b/src/nwoas_hpd_watch.h
+--- a/src/nwoas_hpd_watch.h	1970-01-01 09:00:00
++++ b/src/nwoas_hpd_watch.h	2026-11-27 21:13:12
+@@ -0,0 +1,144 @@
++/* NWOAS g285A (S285): the decision of the S254 HDMI reconnect watch and of its record
++ * lines, kept free of hardware access so the host test
++ * (nwoas_scripts/display-s285/hosttest/test_hpd_watch.c) compiles the same code.
++ *
++ * Background (2026-11-27 20:27): the monitor (32" 4K, HDMI) was switched off and on with
++ * its own power button and stayed black; the HV console had no NWOAS-DCP-S254 line at all,
++ * so it is not known whether the watch asked GET_HPD then and what DCP answered.
++ *
++ * nwoas_hpdw_decide() with fix == 0 is g284A's nwsvc_watch_finish() (display.c of g284A,
++ * lines 1737-1761) line for line; the host test checks that against a transcription.
++ * Switches (launcher flags, each off by default):
++ *   NWOAS_HPDW_FIX_CCNT   a change of a nonzero colour-mode count counts like a change of
++ *                         the timing-mode count (g284A compares the timing count only).
++ *   NWOAS_HPDW_FIX_DEFER  a changed answer read by nwsvc_watch_drain() (which hides
++ *                         "powered" so that the caller keeps the endpoint) is kept for the
++ *                         next answer instead of being dropped (g284A drops a timing-count
++ *                         change read there: watch_tcnt is updated, no reconnect). */
++#ifndef NWOAS_HPD_WATCH_H
++#define NWOAS_HPD_WATCH_H
++
++#include <stdbool.h>
++
++#define NWOAS_HPDW_FIX_CCNT  0x1u
++#define NWOAS_HPDW_FIX_DEFER 0x2u
++
++struct nwoas_hpd_watch {
++    bool lost;     /* g284A watch_lost: HPD seen low (or the last reconnect failed) */
++    bool deferred; /* g285A: a change read with powered == false (FIX_DEFER only) */
++    int tcnt;      /* g284A watch_tcnt: timing-mode count of the last connected answer */
++    int ccnt;      /* g285A: colour-mode count of the last connected answer */
++};
++
++enum nwoas_hpdw_action {
++    NWOAS_HPDW_ERROR = 0,  /* no answer (hpd < 0): state unchanged */
++    NWOAS_HPDW_LOST_NEW,   /* not connected, first time: g284A prints "monitor disconnected" */
++    NWOAS_HPDW_LOST,       /* not connected again (no line) */
++    NWOAS_HPDW_SAME,       /* connected, nothing to do */
++    NWOAS_HPDW_RECONNECT,  /* the caller runs nwsvc_watch_reconnect() */
++    NWOAS_HPDW_KEPT,       /* changed, not powered, but lost stays set: the next answer redoes it */
++    NWOAS_HPDW_SWALLOWED,  /* changed, not powered, nothing kept (g284A, timing count changed) */
++    NWOAS_HPDW_DEFERRED,   /* changed, not powered, kept in deferred (FIX_DEFER) */
++};
++
++/* Why a connected answer counts as changed (log only). */
++#define NWOAS_HPDW_WHY_LOST     0x1u
++#define NWOAS_HPDW_WHY_TCNT     0x2u
++#define NWOAS_HPDW_WHY_CCNT     0x4u
++#define NWOAS_HPDW_WHY_DEFERRED 0x8u
++
++static inline enum nwoas_hpdw_action nwoas_hpdw_decide(struct nwoas_hpd_watch *w, int hpd,
++                                                        int tcnt, int ccnt, bool powered,
++                                                        unsigned int fix, unsigned int *why)
++{
++    unsigned int reason = 0;
++
++    if (why)
++        *why = 0;
++    if (hpd < 0)
++        return NWOAS_HPDW_ERROR;
++    if (!(hpd > 0 && tcnt > 0 && ccnt > 0)) {
++        bool was = w->lost;
++        w->lost = true;
++        return was ? NWOAS_HPDW_LOST : NWOAS_HPDW_LOST_NEW;
++    }
++    if (w->lost)
++        reason |= NWOAS_HPDW_WHY_LOST;
++    if (w->tcnt && tcnt != w->tcnt)
++        reason |= NWOAS_HPDW_WHY_TCNT;
++    if ((fix & NWOAS_HPDW_FIX_CCNT) && w->ccnt && ccnt != w->ccnt)
++        reason |= NWOAS_HPDW_WHY_CCNT;
++    if ((fix & NWOAS_HPDW_FIX_DEFER) && w->deferred)
++        reason |= NWOAS_HPDW_WHY_DEFERRED;
++    w->tcnt = tcnt;
++    w->ccnt = ccnt;
++    if (why)
++        *why = reason;
++    if (!reason)
++        return NWOAS_HPDW_SAME;
++    if (powered)
++        return NWOAS_HPDW_RECONNECT; /* the caller clears deferred and runs the reconnect */
++    if (fix & NWOAS_HPDW_FIX_DEFER) {
++        w->deferred = true;
++        return NWOAS_HPDW_DEFERRED;
++    }
++    return w->lost ? NWOAS_HPDW_KEPT : NWOAS_HPDW_SWALLOWED;
++}
++
++/* ---- record lines (always on, few) ----
++ * One line when (hpd, timing count, colour count) differs from the last line's values, one
++ * when only the auxiliary values (3 unparsed GET_HPD bytes, reply size, unsolicited iBoot
++ * messages) differ, and a heartbeat every NWOAS_HPDW_HEARTBEAT_POLLS answers.  Change lines
++ * stop after NWOAS_HPDW_CHANGE_LINES (a flapping monitor), aux lines after
++ * NWOAS_HPDW_AUX_LINES; the heartbeat never stops. */
++#define NWOAS_HPDW_HEARTBEAT_POLLS 300u
++#define NWOAS_HPDW_CHANGE_LINES    256u
++#define NWOAS_HPDW_AUX_LINES       32u
++
++struct nwoas_hpdw_rec {
++    bool have;
++    int hpd, tcnt, ccnt;
++    unsigned int aux_a, aux_b;
++    unsigned int change_lines, aux_lines;
++};
++
++enum nwoas_hpdw_rec_kind {
++    NWOAS_HPDW_REC_NONE = 0,
++    NWOAS_HPDW_REC_FIRST,
++    NWOAS_HPDW_REC_CHANGE,
++    NWOAS_HPDW_REC_AUX,
++    NWOAS_HPDW_REC_HEARTBEAT,
++};
++
++/* polls = answers counted so far including this one (errors too). */
++static inline enum nwoas_hpdw_rec_kind nwoas_hpdw_record(struct nwoas_hpdw_rec *r, int hpd,
++                                                          int tcnt, int ccnt, unsigned int aux_a,
++                                                          unsigned int aux_b, unsigned long polls)
++{
++    bool main_diff = !r->have || r->hpd != hpd || r->tcnt != tcnt || r->ccnt != ccnt;
++    bool aux_diff = r->have && (r->aux_a != aux_a || r->aux_b != aux_b);
++    bool first = !r->have;
++    enum nwoas_hpdw_rec_kind kind = NWOAS_HPDW_REC_NONE;
++
++    r->have = true;
++    r->hpd = hpd;
++    r->tcnt = tcnt;
++    r->ccnt = ccnt;
++    r->aux_a = aux_a;
++    r->aux_b = aux_b;
++    if (first)
++        kind = NWOAS_HPDW_REC_FIRST;
++    else if (main_diff && r->change_lines < NWOAS_HPDW_CHANGE_LINES)
++        kind = NWOAS_HPDW_REC_CHANGE;
++    else if (aux_diff && !main_diff && r->aux_lines < NWOAS_HPDW_AUX_LINES)
++        kind = NWOAS_HPDW_REC_AUX;
++    if (kind == NWOAS_HPDW_REC_CHANGE)
++        r->change_lines++;
++    if (kind == NWOAS_HPDW_REC_AUX)
++        r->aux_lines++;
++    if (kind == NWOAS_HPDW_REC_NONE && polls && !(polls % NWOAS_HPDW_HEARTBEAT_POLLS))
++        kind = NWOAS_HPDW_REC_HEARTBEAT;
++    return kind;
++}
++
++#endif

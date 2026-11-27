@@ -131,3 +131,13 @@
 - 큰 창으로 Windows가 켜지는지, KMD가 `segment_mib=6144`를 받는지 (실기 전).
 - 구역 3의 GPU 주소가 구역 1·2와 겹치지 않는지(이 보드의 구역 1·2 실제 주소 미확인, P53과 같음).
 - `tools-hv2/hosttest`의 S251 부분이 g252 이후 어긋난 까닭(이번 변경과 무관, g262U에서도 같음).
+
+## 9. 실기 결과 (2026-11-27, 지휘 세션, 콘치님 재석) [사실]
+
+| 단계 | 결과 |
+|---|---|
+| 1. g283A 기본값(15:43~15:45) | `config mode=2 ret=1`, `pool window v1 … bytes=0x100000000`, `GPU broker table 294912 system pages`, `MEDIATE armed … pool=1`, `pool armed=1`, D28 뒤 EL2 예외 0, `S283 DONE`. S283 크기 줄 없음. 콘치님 눈: 부팅 정상. 기록 `runs/run-s283-20261127-154328.txt` 계열(`wrap-step1-154328.txt`) |
+| 2. 6144 MiB(16:09~16:11) | `S283 pool window size 6144 MiB flags=0x6002 ret=1`, `bytes=0x180000000`, `GPU broker table 425984 system pages (30752768 bytes)`, `MEDIATE armed … pool=1`, `pool armed=1 (want window 0x180000000, broker 425984 pages)`, EL2 예외 0, `S283 DONE`. 기록 `runs/run-s283-20261127-160914.txt` |
+| 2의 Windows 쪽(19:49, 3시간 반 켜 둔 뒤) | `segment_mib=6144 admit_mib=5888 base_segment_mib=6144`, `broker_mib=6656 broker_bound_mib=6400 share_bound_mib=6415`, `peak_reserved_mib=3813 reserve_failures=0 segment_refusals=0`, DXGI `local_budget_mib=6328`, 드라이버 30.0.2793.0 상태 OK, 1920x1080. 원문 `apps-s282/runs/P3-pool-receipt-20261127-194923.txt` |
+
+기대값(5장 2)과 전부 일치합니다. 무거운 장면에서의 거절 수 비교(B26)는 아직 돌리지 않았습니다. 주의: `run-s283.sh`는 `S283 DONE`을 찍은 뒤에도 실행기를 자식으로 둔 채 끝나지 않으므로, 끝났는지는 결과 파일의 DONE 줄로 봐야 합니다(지휘 세션이 종료 알림을 기다리다 3시간 반을 허비함).

@@ -1,4 +1,38 @@
 #!/bin/bash
+# P54 turn 11 (2798): the same steps; the sources give texture SRV views the shader's 2D form (a Texture2DArray read of
+# a one-layer texture got a PIPE_TEXTURE_2D view and read only the clear colour on hardware: 2797 G1 x-sm6-tonemap-*-2da
+# FAIL, Godot Mobile's tonemap), turn the queue GPU wait on by default, reuse draw sampler views within a submission,
+# and add the probe's x-sm6-tonemap-godot-order / -array2-l1-2d / -2da and x-perf-400-draws stages. Turn 10 built 2797.
+# P54 turn 10 (2797): the same steps; the sources clear partial rectangles (ClearDepthStencilView /
+# ClearRenderTargetView with NumRects > 0, Godot's shadow atlas cells; 2796 refused them with E_NOTIMPL) and add the
+# probe's r-clear-* stages, x-sm6-rgb10a2(-d24s8) and x-sm6-tonemap-* (Godot Mobile's R10G10B10A2 colour buffer read
+# back with Texture2DArray.Load; godot_load.hlsl). Turn 9 built 2796.
+# P54 turn 9 (2796): the same steps; the sources add the VS-halving NIR diagnostics DIAG 0x10000 / 0x20000 / 0x40000
+# (a DIAG target VS's texture / buffer-texture / image, UBO / SSBO, or vertex-input reads zero) and the probe's
+# x-sm6-vs-srv3/8/9/11/16 and x-sm6-attr-unorm16 stages. Turn 8 built 2795.
+# P54 turn 8 (2795): the same steps; the sources add DIAG 0x8000 (measure-d3d12-asahi-draw: the values a DIAG target
+# draw hands Asahi) and the probe's z-* stages (Godot 4.7.2's call order). Turn 7 built 2794.
+# P54 turn 7 (2794): the same steps; the sources add the translation dump (APPLE_AGX_D3D12_DUMP_TAG: SPIR-V, frontend
+# NIR, Asahi's preprocessed NIR, shader info and machine code per PSO tag), the NIR diagnostics DIAG 0x1000 (original
+# VS, position from the vertex ID) and 0x2000 (original VS, other outputs zero), DIAG 0x4000 (depth average after
+# depth-only passes) and the probe's x-sm6-godot-io stage. Turn 6 built 2793.
+# P54 turn 6 (2793): the same steps; the sources add APPLE_AGX_D3D12_DIAG 0x800 (a DIAG target draw's arguments,
+# its first 3 indices and their positions read GPU-side, the instance record, the scene matrices and an approximate
+# clip position) and the probe's y-* stages (vertex fetch and VS inputs a few MB into large buffers). Turn 5 built 2792.
+# P54 turn 5 (2792): the same steps; the sources fix the refused DIAG shader swap (ResolveRoot skips a replaced stage),
+# add DIAG 0x200 (measure-d3d12-pass-submit: each render's command VA with the D3D12 draws and PS tags it carried) and
+# 0x400 (measure-d3d12-bind-dump: the buffers bound to a DIAG target draw, address and first bytes), and the probe's
+# x-sm6-diag-swap stage (NWGI_DIAG_SWAP / --diag-swap, runs alone). Turn 4 built 2791.
+# P54 turn 4 (2791): the same steps; the sources add APPLE_AGX_D3D12_DIAG 0x40 / 0x80 (a DIAG target PSO's PS / VS
+# replaced by DXBC solid-colour / full-viewport ones), 0x100 (RT0 of the scene pass read back, average colour receipt),
+# APPLE_AGX_D3D12_DIAG_TAG, and the probe's x-sm6 face / cull-emulation / wave / half stages. After the build a
+# delivery list (delivery-p54.json: the 8 package files and both probe exes, arm64 and x64, with sha256) is written
+# into the out dir. Turn 3 built 2790.
+# P54 turn 3 (2790): the same steps; the sources add APPLE_AGX_D3D12_DIAG 0x20 (dump each graphics PSO's shader
+# code to files) and the probe's DXIL (SM 6, dxc at build time) and copy/swapchain stages. Turn 2 built 2789.
+# P54 turn 2 (2789): the same steps; the sources add the turn-2 D3D12 changes (1D textures of every 4-byte format,
+# accepted-draw receipts budgeted, measure-d3d12-draw-state / -pso-state receipts, APPLE_AGX_D3D12_DIAG switches) and
+# the probe's Godot-state draw stages (godot_stages.inc). Turn 1 built 2788 with PACKAGE_BUILD=2788.
 # P54 (2788): build-p53.sh (2787) with the P54 sources (D3D12 UMD: placed 1D/3D textures, render targets above
 # 8192x8192 as ordinary owner textures, reject-d3d12-device-error / -ddi-failure / -create-resource receipts, owner
 # E_OUTOFMEMORY reported through the owner's error callback during a creation returned as its HRESULT (other errors still
@@ -52,7 +86,7 @@
 # Uses the Parallels "Windows 11" VM; one step at a time, each with a time limit (perl alarm).
 set -u
 cd /Users/angigyeom/Desktop/DEV/NWOAS
-PB=${PACKAGE_BUILD:-2788}
+PB=${PACKAGE_BUILD:-2798}
 MS=/Users/angigyeom/Desktop/DEV/NWOAS/vm-share/media/nwoas
 rsync -a --delete --exclude out/ --exclude .git --exclude .baton port-j274/gpu/driver-p15/ $MS/gpu-driver/ || { echo "STOP rsync"; exit 1; }
 mkdir -p $MS/agx-build/scripts-p47 $MS/agx-build/scripts-p53 $MS/agx-build/scripts-p49 $MS/agx-build/scripts-p54 $MS/build-logs || { echo "STOP mkdir"; exit 1; }
@@ -93,3 +127,12 @@ run 900 "${PS[@]}" "$S8\\14-probe-p53.ps1" -Stamp $STAMP
 run 900 "${PS[@]}" "$S9\\15-d3d11-probe-p49.ps1" -Stamp $STAMP
 run 900 "${PS[@]}" "$S4\\16-d3d12-godotinit-p54.ps1" -Stamp $STAMP
 echo "BUILD DONE stamp=$STAMP run=$RUN"; ls -la $MS/out/j274-full-$STAMP/ $MS/out/j274-full-$STAMP/package/
+# P54 turn 4: the files to deliver, in the delivery manifests' schema (both probe exes: 2790 delivered arm64 only)
+O=$MS/out/j274-full-$STAMP
+{ echo '{'; echo ' "version": 1,'; echo ' "artifacts": ['; first=1
+  for f in $O/package/* $O/nwd3d12_godotinit-arm64.exe $O/nwd3d12_godotinit-x64.exe; do
+    [ -f "$f" ] || { echo "STOP missing $f" >&2; exit 1; }
+    [ $first = 1 ] || echo '  ,'; first=0
+    printf '  {"name": "%s", "path": "%s", "bytes": %s, "sha256": "%s"}\n' "$(basename $f)" "$f" "$(stat -f %z $f)" "$(shasum -a 256 $f | cut -d' ' -f1)"
+  done; echo ' ]'; echo '}'; } > $O/delivery-p54.json || { echo "STOP delivery list"; exit 1; }
+python3 -I -c "import json,sys; d=json.load(open(sys.argv[1])); print('delivery', len(d['artifacts']), 'files')" $O/delivery-p54.json

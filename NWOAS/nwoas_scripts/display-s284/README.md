@@ -186,3 +186,12 @@
 - 이 모니터의 실제 이름·물리 크기·원래 해상도(iBoot 통로에 없음). EDID의 제조사 코드 "NWO"가 PNP ID로 다른 회사에 배정돼 있는지 확인하지 않았습니다.
 - 만든 EDID를 Windows가 받아 배율을 권장하는지, 독립된 EDID 해석기로 검사하지 않았습니다(맥북에 프로그램을 설치하지 않음. 호스트 시험의 해석만).
 - `display.c`의 모드 바꾸기·되돌리기·해제 되돌리기 부분은 호스트 시험이 없습니다(m1n1 헤더에 묶임).
+
+## 8. 실기 결과 (2026-11-27 19:50~19:54, 지휘 세션, 콘치님 재석) [사실]
+
+| 단계 | 결과 |
+|---|---|
+| 1-가 g284A 기능 끔, 드라이버 2793 | `DCP scanout service armed: ABI v2 caps 0x37f … surface 1920x1080`, G284A·S284 줄 없음, `modes armed=0`, `pool armed=1`, EL2 예외 0, `S284 DONE`. 기록 `runs/wrap-1a-*.txt` |
+| 1-나 기능 켬(`NWOAS_DISPLAY_MODES=1 NWOAS_DISPLAY_SIZE_CM=71x40`), 드라이버 2793 | `G284A display modes armed: CAP_DISPLAY_MODES, window 0xf8, monitor size 710 x 400 mm …, EDID synthesized`, `caps 0x77f`, `modes armed=1`, EL2 예외 0, `S284 DONE`. `.vuart`에 `NWOAS-DCP-S284` 51줄: timing[0..44] 45줄 + `mode table #1: 29 modes from 45 DCP entries, 5 settable` + 5줄(3840x2160@60.00 594000 kHz flags=0x6111, 3840x2160@59.94, 2560x1440@59.95 241500 kHz, 1920x1080@60.00, 1920x1080@59.94). `broker REFUSED`·`set mode` 줄 없음. 기록 `runs/wrap-1b-*.txt`, `logs/agxmed1g-s249-20261127-195220.i0i5Uo.vuart` |
+
+기대값(5장 1)과 일치합니다(29개·5개도 호스트 시험과 같음). pad: 대부분 0이고 24·28·32·36·37·39·43·44번만 0이 아닙니다. 4K60이 여러 번 나온 줄(9~16, 25~30, 42·43) 가운데 28·43번만 pad가 다릅니다 — 중복 줄이기 규칙을 다시 볼 자료입니다. **모니터가 3840x2160@60을 알려 온다는 것(DCP 목록)까지가 사실이고, 실제로 4K 신호가 나가는지는 드라이버 P55를 설치해 모드를 바꿔 봐야 압니다(2·3단계, 아직 안 함).** `run-s284.sh`도 DONE 뒤에 끝나지 않으므로 결과 파일의 DONE 줄로 판정할 것.

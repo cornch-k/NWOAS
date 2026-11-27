@@ -1,0 +1,217 @@
+diff -ru m1n1-gpu-hv2-s285/g285A-1/src-g285A/src/display.c m1n1-gpu-hv2-s286/src-g286A/src/display.c
+--- m1n1-gpu-hv2-s285/g285A-1/src-g285A/src/display.c	2026-11-27 21:18:21
++++ m1n1-gpu-hv2-s286/src-g286A/src/display.c	2026-11-27 23:01:02
+@@ -1174,8 +1174,26 @@
+     u64 drained, submit_fails, swallowed, deferrals, kept;
+     u32 note_logs, seq_hpd_logs;
+     int seq_hpd, seq_tcnt, seq_ccnt; /* last not-connected answer of an on-sequence HPD step */
++    /* NWOAS g286A (S286): start and keep running without a monitor.  headless_ok is the
++     * launcher switch (off = g285A).  headless: no monitor is driven; presents retire like
++     * display-off presents (nothing is sent to DCP) and the S254 watch keeps asking GET_HPD,
++     * so a monitor that appears gets the power-on modeset with the surface shown last. */
++    bool headless_ok, headless;
++    bool fail_no_display; /* the last power-on sequence ended at "no display reported" */
++    u64 headless_enters, headless_leaves;
+ } nwsvc;
+ 
++/* NWOAS g286A: enter the no-monitor state (only called with headless_ok). */
++static void nwsvc_headless_enter(const char *why)
++{
++    nwsvc.headless = true;
++    nwsvc.hw.lost = true; /* the next connected GET_HPD answer runs the reconnect modeset */
++    nwsvc.headless_enters++;
++    printf("display: NWOAS-DCP-S286 headless (%s): presents retire without DCP until a monitor "
++           "answers GET_HPD (#%lu)\n",
++           why, nwsvc.headless_enters);
++}
++
+ #define NWSVC_WATCH_US       1000000u /* one GET_HPD per second */
+ #define NWSVC_WATCH_DRAIN_US 20000u   /* bound for waiting out a watch GET_HPD */
+ 
+@@ -1448,6 +1466,7 @@
+ {
+     nwsvc.hpd_tries = 0;
+     nwsvc.mode_retried = false;
++    nwsvc.fail_no_display = false; /* NWOAS g286A */
+     nwsvc.seq_start = get_ticks();
+     int ret = dcp_ib_get_hpd_async(nwsvc.cmd, iboot);
+     if (ret)
+@@ -1496,8 +1515,10 @@
+         nwsvc.seq_hpd = hpd; /* NWOAS g285A (log only) */
+         nwsvc.seq_tcnt = timing_cnt;
+         nwsvc.seq_ccnt = color_cnt;
+-        if (++nwsvc.hpd_tries >= NWSVC_HPD_TRIES)
++        if (++nwsvc.hpd_tries >= NWSVC_HPD_TRIES) {
++            nwsvc.fail_no_display = true; /* NWOAS g286A */
+             return nwsvc_fail("hpd (no display reported)", hpd);
++        }
+         nwsvc_wait(NWSVC_SEQ_HPD_WAIT, NWSVC_HPD_RETRY_US);
+         return 0;
+     }
+@@ -1631,6 +1652,12 @@
+         nwsvc.applied_swap_id = nwsvc.swap->swap_id;
+         nwsvc.applied_ticks = get_ticks();
+         nwsvc.seq_us = ticks_to_usecs(get_ticks() - nwsvc.seq_start);
++        if (nwsvc.headless) { /* NWOAS g286A: a monitor is driven again */
++            nwsvc.headless = false;
++            nwsvc.headless_leaves++;
++            printf("display: NWOAS-DCP-S286 headless ended by this modeset (#%lu)\n",
++                   nwsvc.headless_leaves);
++        }
+         printf("display: NWOAS-DCP-S251 modeset %ux%u %u.%02u Hz bpp=%u, surface iova=%#lx "
+                "swap_id=%u in %lu us\n",
+                nwsvc.tmode.width, nwsvc.tmode.height, nwsvc.tmode.fps >> 16,
+@@ -1715,6 +1742,29 @@
+     int r = nwsvc_seq_step();
+     if (r == 0)
+         return 0;
++    if (r < 0 && nwsvc.headless_ok && nwsvc.fail_no_display) {
++        /* NWOAS g286A: no monitor at the takeover.  The service stands with the default
++         * 1920x1080 panel geometry so that the guest driver starts; nothing is scanned out.
++         * The POST framebuffer of a boot without a monitor is not 1920x1080: only the part
++         * of it that fits is ever shown (reconnect before the first present, RELEASE). */
++        nwsvc.tmode = (dcp_timing_mode_t){.valid = 1,
++                                          .width = NWOAS_DMODE_DEFAULT_W,
++                                          .height = NWOAS_DMODE_DEFAULT_H,
++                                          .fps = NWOAS_DMODE_DEFAULT_FPS};
++        if (nwsvc.fb.width > NWOAS_DMODE_DEFAULT_W)
++            nwsvc.fb.width = NWOAS_DMODE_DEFAULT_W;
++        if (nwsvc.fb.height > NWOAS_DMODE_DEFAULT_H)
++            nwsvc.fb.height = NWOAS_DMODE_DEFAULT_H;
++        nwsvc.active = nwsvc.fb;
++        nwsvc.powered = true;
++        nwsvc.seq = NWSVC_SEQ_IDLE;
++        nwsvc_owner = 2;
++        nwsvc_headless_enter("no monitor at the takeover");
++        printf("display: NWOAS-DCP-S286 DCP owned by the hypervisor WITHOUT a monitor (virtual "
++               "%ux%u, POST fb %ux%u)\n",
++               nwsvc.tmode.width, nwsvc.tmode.height, nwsvc.fb.width, nwsvc.fb.height);
++        return 1;
++    }
+     if (r < 0) {
+         nwsvc_owner = -1;
+         printf("display: NWOAS-DCP-S251 takeover FAILED; scanout requests fail closed\n");
+@@ -1818,8 +1868,14 @@
+     case NWOAS_HPDW_LOST_NEW:
+         printf("display: NWOAS-DCP-S254 monitor disconnected (hpd %d, modes %d/%d)\n", hpd,
+                tcnt, ccnt);
+-        return;
++        /* fall through */
+     case NWOAS_HPDW_LOST:
++        /* NWOAS g286A: stop sending swaps to a DCP without a monitor (g285A keeps sending).
++         * Not from a drain (its caller is about to use the endpoint as a powered one): the
++         * next answer of the watch itself does it. */
++        if (nwsvc.headless_ok && !nwsvc.headless && nwsvc.powered && !drained)
++            nwsvc_headless_enter("monitor disconnected");
++        return;
+     case NWOAS_HPDW_SAME:
+         return;
+     case NWOAS_HPDW_RECONNECT:
+@@ -1930,6 +1986,12 @@
+     nwsvc.watch_fix = fix & (NWOAS_HPDW_FIX_CCNT | NWOAS_HPDW_FIX_DEFER);
+ }
+ 
++/* NWOAS g286A: launcher switch NWOAS_DISPLAY_HEADLESS (false = g285A). */
++void display_nwoas_svc_configure_headless(bool on)
++{
++    nwsvc.headless_ok = on;
++}
++
+ bool display_nwoas_svc_reserve_iova(u64 size, u64 alignment, u64 *iova)
+ {
+     if (!iova || !size || !alignment || (alignment & (alignment - 1)) || alignment > SZ_16K ||
+@@ -2001,7 +2063,7 @@
+                                            .dst_h = dst_h};
+     if (nwsvc.clean)
+         dc_civac_range((void *)(uintptr_t)pa, (size_t)stride * height);
+-    nwsvc.present_synthetic = !nwsvc.powered || reconnect;
++    nwsvc.present_synthetic = !nwsvc.powered || reconnect || nwsvc.headless; /* g286A */
+     if (!nwsvc.present_synthetic && (!nwsvc_watch_drain() || nwsvc_swap_begin(&nwsvc.pending)))
+         return false;
+     nwsvc.present_active = true;
+@@ -2087,7 +2149,7 @@
+     if (!cookie || !nwsvc_ready() || !nwsvc_watch_drain())
+         return false;
+     nwsvc.pending = nwsvc.fb;
+-    nwsvc.quiesce_synthetic = !nwsvc.powered;
++    nwsvc.quiesce_synthetic = !nwsvc.powered || nwsvc.headless; /* NWOAS g286A */
+     /* NWOAS g284A: a driver-set mode lives as long as its pool registration.  Back to
+      * 1920x1080@60 (+ POST fb) before the pool goes, so the POST framebuffer and a later
+      * driver (also an ABI v2 one) find the panel g283A leaves. */
+@@ -2234,6 +2296,16 @@
+     if (r == 0)
+         return 0;
+     nwsvc.seq = NWSVC_SEQ_IDLE;
++    if (r < 0 && nwsvc.power_target && nwsvc.headless_ok && nwsvc.fail_no_display) {
++        /* NWOAS g286A: "on" without a monitor is an on display nobody sees */
++        nwsvc.powered = true;
++        if (!nwsvc.headless)
++            nwsvc_headless_enter("power on without a monitor");
++        else
++            nwsvc.hw.lost = true;
++        printf("display: NWOAS-DCP-S286 display power on done without a monitor\n");
++        return 1;
++    }
+     if (r < 0) {
+         printf("display: NWOAS-DCP-S251 display power %s FAILED\n",
+                nwsvc.power_target ? "on" : "off");
+@@ -2275,7 +2347,8 @@
+     if (!cookie || !detail)
+         return false;
+     *detail = HV_AGX_SCANOUT_MODE_RESTORED; /* "nothing changed" */
+-    if (!nwmode.enabled || !nwsvc_ready() || !nwsvc.powered || nwsvc.reconnecting ||
++    if (!nwmode.enabled || !nwsvc_ready() || !nwsvc.powered || nwsvc.headless ||
++        nwsvc.reconnecting ||
+         nwmode.stage != NWMODE_IDLE || !nwsvc_watch_drain())
+         return false;
+     idx = nwoas_dmode_find(&nwmode.table, width, height, fps);
+diff -ru m1n1-gpu-hv2-s285/g285A-1/src-g285A/src/display.h m1n1-gpu-hv2-s286/src-g286A/src/display.h
+--- m1n1-gpu-hv2-s285/g285A-1/src-g285A/src/display.h	2026-11-27 21:18:21
++++ m1n1-gpu-hv2-s286/src-g286A/src/display.h	2026-11-27 23:00:48
+@@ -66,6 +66,7 @@
+ void display_nwoas_svc_watch_tick(void);
+ /* NWOAS g285A: watch switches (nwoas_hpd_watch.h NWOAS_HPDW_FIX_*; 0 = g284A). */
+ void display_nwoas_svc_configure_watch(unsigned int fix);
++void display_nwoas_svc_configure_headless(bool on); /* NWOAS g286A */
+ /* NWOAS g284A: panel modes (CAP_DISPLAY_MODES, nwoas_display_modes.h). */
+ struct nwoas_dmode_table;
+ void display_nwoas_svc_enable_modes(u64 pool_bytes, bool largest_preferred);
+diff -ru m1n1-gpu-hv2-s285/g285A-1/src-g285A/src/nwoas_agx.h m1n1-gpu-hv2-s286/src-g286A/src/nwoas_agx.h
+--- m1n1-gpu-hv2-s285/g285A-1/src-g285A/src/nwoas_agx.h	2026-11-27 21:18:21
++++ m1n1-gpu-hv2-s286/src-g286A/src/nwoas_agx.h	2026-11-27 23:00:48
+@@ -90,6 +90,9 @@
+  *   0x40: a changed GET_HPD answer read by nwsvc_watch_drain() is kept for the next one. */
+ #define NWOAS_AGX_CFG_FLAG_WATCH_CCNT     0x20u
+ #define NWOAS_AGX_CFG_FLAG_WATCH_DEFER    0x40u
++/* NWOAS g286A (S286): the scanout service starts and keeps running without a monitor
++ * (needs DCP_SERVICE; 0 = g285A: a takeover without a monitor fails closed). */
++#define NWOAS_AGX_CFG_FLAG_HEADLESS       0x80u
+ #define NWOAS_AGX_CFG_SIZE_CM_W_SHIFT     16u
+ #define NWOAS_AGX_CFG_SIZE_CM_H_SHIFT     24u
+ #define NWOAS_AGX_CFG_SIZE_CM_MASK        0xffff0000u
+diff -ru m1n1-gpu-hv2-s285/g285A-1/src-g285A/src/nwoas_agx_broker.c m1n1-gpu-hv2-s286/src-g286A/src/nwoas_agx_broker.c
+--- m1n1-gpu-hv2-s285/g285A-1/src-g285A/src/nwoas_agx_broker.c	2026-11-27 21:18:21
++++ m1n1-gpu-hv2-s286/src-g286A/src/nwoas_agx_broker.c	2026-11-27 23:00:48
+@@ -153,7 +153,9 @@
+     if ((c.flags & ~(NWOAS_AGX_CFG_FLAGS_KNOWN | NWOAS_AGX_CFG_POOL_UNITS_MASK |
+                      NWOAS_AGX_CFG_FLAG_DISPLAY_MODES | NWOAS_AGX_CFG_FLAG_DISPLAY_LARGEST_NATIVE |
+                      NWOAS_AGX_CFG_SIZE_CM_MASK | NWOAS_AGX_CFG_FLAG_WATCH_CCNT |
+-                     NWOAS_AGX_CFG_FLAG_WATCH_DEFER)) ||
++                     NWOAS_AGX_CFG_FLAG_WATCH_DEFER | NWOAS_AGX_CFG_FLAG_HEADLESS)) ||
++        /* NWOAS g286A: headless needs the service */
++        ((c.flags & NWOAS_AGX_CFG_FLAG_HEADLESS) && !(c.flags & NWOAS_AGX_CFG_FLAG_DCP_SERVICE)) ||
+         /* NWOAS g285A: the watch switches need the service */
+         ((c.flags & (NWOAS_AGX_CFG_FLAG_WATCH_CCNT | NWOAS_AGX_CFG_FLAG_WATCH_DEFER)) &&
+          !(c.flags & NWOAS_AGX_CFG_FLAG_DCP_SERVICE)) ||
+@@ -713,6 +715,11 @@
+                "drain-defer %u\n",
+            !!(cfg.flags & NWOAS_AGX_CFG_FLAG_WATCH_CCNT),
+            !!(cfg.flags & NWOAS_AGX_CFG_FLAG_WATCH_DEFER));
++    /* NWOAS g286A: off = g285A (no line) */
++    display_nwoas_svc_configure_headless(cfg.flags & NWOAS_AGX_CFG_FLAG_HEADLESS);
++    if (cfg.flags & NWOAS_AGX_CFG_FLAG_HEADLESS)
++        printf(PFX "G286A headless armed: without a monitor the service stands with a virtual "
++                   "1920x1080 panel (S286 lines)\n");
+     hv_agx_scanout_service_init(&scanout_service, &scanout_service_ops, NULL);
+     scanout_service_on = true;
+     printf(PFX "DCP scanout service armed: ABI v%u caps 0x%x pool IPA 0x%lx bytes 0x%lx "

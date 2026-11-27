@@ -1,0 +1,1992 @@
+diff -ruN m1n1-gpu-hv2-s286/src-g286B/src/dcp/dptx_phy.c m1n1-gpu-hv2-s287/src-g287A/src/dcp/dptx_phy.c
+--- m1n1-gpu-hv2-s286/src-g286B/src/dcp/dptx_phy.c	2026-09-10 11:00:38
++++ m1n1-gpu-hv2-s287/src-g287A/src/dcp/dptx_phy.c	2026-11-27 23:11:06
+@@ -4,6 +4,7 @@
+ #include "malloc.h"
+ 
+ #include "../adt.h"
++#include "../nwoas_atcphy.h"
+ #include "../utils.h"
+ 
+ #define DPTX_MAX_LANES    4
+@@ -14,6 +15,7 @@
+ enum dptx_type {
+     DPTX_PHY_T8112,
+     DPTX_PHY_T602X,
++    DPTX_PHY_NWOAS_ATC, /* NWOAS g287A: nwoas_atcphy.c does the register work */
+ };
+ 
+ typedef struct dptx_phy {
+@@ -25,6 +27,10 @@
+ 
+ int dptx_phy_activate(dptx_phy_t *phy)
+ {
++    if (phy->type == DPTX_PHY_NWOAS_ATC) { /* NWOAS g287A */
++        printf("NWOAS-ATC1: activate\n");
++        return 0;
++    }
+     // MMIO: R.4   0x23c500010 (dptx-phy[1], offset 0x10) = 0x0
+     // MMIO: W.4   0x23c500010 (dptx-phy[1], offset 0x10) = 0x0
+     read32(phy->regs[1] + 0x10);
+@@ -209,6 +215,12 @@
+ {
+     u32 l;
+ 
++    if (phy->type == DPTX_PHY_NWOAS_ATC) { /* NWOAS g287A: all four lanes are set up as DP */
++        printf("NWOAS-ATC1: active lane count %u\n", num_lanes);
++        phy->active_lanes = num_lanes;
++        return 0;
++    }
++
+     dprintf("DPTX-PHY: set_active_lane_count(%u) phy_regs = {0x%lx, 0x%lx}\n", num_lanes,
+             phy->regs[0], phy->regs[1]);
+ 
+@@ -252,9 +264,11 @@
+ 
+ int dptx_phy_set_link_rate(dptx_phy_t *phy, u32 link_rate)
+ {
+-    UNUSED(link_rate);
+     u32 sts_1008, sts_1014;
+ 
++    if (phy->type == DPTX_PHY_NWOAS_ATC) /* NWOAS g287A */
++        return nwoas_atcphy_dp_set_rate(link_rate);
++
+     // MMIO: R.4   0x23c544004 (dptx-phy[0], offset 0x4004) = 0x49
+     // MMIO: W.4   0x23c544004 (dptx-phy[0], offset 0x4004) = 0x49
+     set32(phy->regs[0] + 0x4004, 0x08);
+@@ -447,9 +461,25 @@
+     return 0;
+ }
+ 
++/* NWOAS g287A */
++bool dptx_phy_is_atc(dptx_phy_t *phy)
++{
++    return phy && phy->type == DPTX_PHY_NWOAS_ATC;
++}
++
++/* NWOAS g287A: Linux selects the display crossbar here (after the link rate is set) */
++int dptx_phy_did_change_link_config(dptx_phy_t *phy)
++{
++    if (!dptx_phy_is_atc(phy))
++        return 0;
++    return nwoas_dpxbar_select(true);
++}
++
+ u32 dptx_phy_dcp_output(dptx_phy_t *phy)
+ {
+     switch (phy->type) {
++        case DPTX_PHY_NWOAS_ATC:
++            return 1; /* ATC1 (ADT atc1-dpphy: dp-switch-dfp-endpoint = 1) */
+         case DPTX_PHY_T8112:
+             return 5;
+         case DPTX_PHY_T602X:
+@@ -474,7 +504,13 @@
+         type = DPTX_PHY_T8112;
+     else if (adt_is_compatible(adt, node, "dptx-phy,t602x"))
+         type = DPTX_PHY_T602X;
+-    else {
++    else if (adt_is_compatible(adt, node, "atc-phy,t8103")) {
++        /* NWOAS g287A: nwoas_atcphy_dp_init() only accepts port 1 */
++        extern bool nwoas_dpalt_flipped;
++        if (nwoas_atcphy_dp_init(phy_node, nwoas_dpalt_flipped))
++            return NULL;
++        type = DPTX_PHY_NWOAS_ATC;
++    }    else {
+         printf("DPtx-phy: dptx-phy node %s is not compatible\n", phy_node);
+         return NULL;
+     }
+diff -ruN m1n1-gpu-hv2-s286/src-g286B/src/dcp/dptx_phy.h m1n1-gpu-hv2-s287/src-g287A/src/dcp/dptx_phy.h
+--- m1n1-gpu-hv2-s286/src-g286B/src/dcp/dptx_phy.h	2026-09-10 11:00:38
++++ m1n1-gpu-hv2-s287/src-g287A/src/dcp/dptx_phy.h	2026-11-27 23:11:06
+@@ -15,5 +15,8 @@
+ 
+ dptx_phy_t *dptx_phy_init(const char *phy_path, u32 dcp_index);
+ void dptx_phy_shutdown(dptx_phy_t *phy);
++/* NWOAS g287A: ATC PHY 1 in DisplayPort mode (USB-C DP alt mode) behind the same interface */
++bool dptx_phy_is_atc(dptx_phy_t *phy);
++int dptx_phy_did_change_link_config(dptx_phy_t *phy);
+ 
+ #endif /* DCP_DPTX_PHY_H */
+diff -ruN m1n1-gpu-hv2-s286/src-g286B/src/dcp/dptx_port_ep.c m1n1-gpu-hv2-s287/src-g287A/src/dcp/dptx_port_ep.c
+--- m1n1-gpu-hv2-s286/src-g286B/src/dcp/dptx_port_ep.c	2026-09-10 11:00:38
++++ m1n1-gpu-hv2-s287/src-g287A/src/dcp/dptx_port_ep.c	2026-11-27 23:11:06
+@@ -321,6 +321,10 @@
+     mdelay(100);
+     // dispext0,0 -> atcph1,dpphy
+     // mux_control_select(dptx->mux, 0);
++    /* NWOAS g287A: that mux select, for the ATC PHY backend only */
++    struct dptx_port *nwport = service->cookie;
++    if (nwport && nwport->phy)
++        dptx_phy_did_change_link_config(nwport->phy);
+ 
+     return 0;
+ }
+diff -ruN m1n1-gpu-hv2-s286/src-g286B/src/dcp.c m1n1-gpu-hv2-s287/src-g287A/src/dcp.c
+--- m1n1-gpu-hv2-s286/src-g286B/src/dcp.c	2026-11-16 17:55:33
++++ m1n1-gpu-hv2-s287/src-g287A/src/dcp.c	2026-11-27 23:11:06
+@@ -30,12 +30,15 @@
+ 
+ static int dcp_hdmi_dptx_init(dcp_dev_t *dcp, const display_config_t *cfg)
+ {
+-    int node = adt_path_offset(adt, cfg->dp2hdmi_gpio);
+-    if (node < 0) {
++    /* NWOAS g287A: a USB-C DP alt mode output has no DP-to-HDMI converter to power */
++    int node = cfg->dp2hdmi_gpio[0] ? adt_path_offset(adt, cfg->dp2hdmi_gpio) : -1;
++    if (node < 0 && cfg->dp2hdmi_gpio[0]) {
+         printf("dcp: failed to find dp2hdmi-gpio node '%s'\n", cfg->dp2hdmi_gpio);
+         return -1;
+     }
+     struct adt_function_smc_gpio dp2hdmi_pwr, hdmi_pwr;
++    if (node < 0)
++        goto nwoas_no_gpio;
+ 
+     int err =
+         adt_getprop_copy(adt, node, "function-dp2hdmi_pwr_en", &dp2hdmi_pwr, sizeof(dp2hdmi_pwr));
+@@ -58,6 +61,7 @@
+         }
+     }
+ 
++nwoas_no_gpio:
+     dcp->die = cfg->die;
+ 
+     dcp->phy = dptx_phy_init(cfg->dptx_phy, cfg->dcp_index);
+@@ -98,7 +102,14 @@
+ int dcp_connect_dptx(dcp_dev_t *dcp)
+ {
+     if (dcp->dptx_ep && dcp->phy) {
+-        return dcp_dptx_connect(dcp->dptx_ep, dcp->phy, dcp->die, 0);
++        int ret = dcp_dptx_connect(dcp->dptx_ep, dcp->phy, dcp->die, 0);
++        /* NWOAS g287A: on a USB-C port the hot plug level comes from the port controller
++         * (CD3217 Data Status), not from a pin of the DCP: tell DCP it is high. */
++        if (ret >= 0 && dptx_phy_is_atc(dcp->phy)) {
++            int h = dcp_dptx_hpd(dcp->dptx_ep, 0, true);
++            printf("NWOAS-ATC1: DP port connect ret=%d, set_hpd(1) ret=%d\n", ret, h);
++        }
++        return ret;
+     }
+ 
+     return 0;
+diff -ruN m1n1-gpu-hv2-s286/src-g286B/src/display.c m1n1-gpu-hv2-s287/src-g287A/src/display.c
+--- m1n1-gpu-hv2-s286/src-g286B/src/display.c	2026-11-27 23:12:10
++++ m1n1-gpu-hv2-s287/src-g287A/src/display.c	2026-11-27 23:13:53
+@@ -48,6 +48,22 @@
+     .dcp_alias = "dcp",
+ };
+ 
++/* NWOAS g287A (S287): USB-C DisplayPort alt mode output of the J274: the external display
++ * coprocessor (dcpext) through the display crossbar and ATC PHY 1 (nwoas_atcphy.c).  Selected
++ * instead of display_config_m1 while nwoas_dpalt_on is set (proxy request P_HV_NWOAS_USBC). */
++static const display_config_t display_config_j274_dpalt = {
++    .dcp = "/arm-io/dcpext",
++    .dcp_dart = "/arm-io/dart-dcpext",
++    .disp_dart = "/arm-io/dart-dispext0",
++    .dptx_phy = "/arm-io/atc-phy1",
++    .pmgr_dev = "DISPEXT_CPU0",
++    .dcp_alias = "dcpext",
++    .dcp_index = 0,
++    .num_dptxports = 1,
++};
++bool nwoas_dpalt_on;
++bool nwoas_dpalt_flipped; /* CD3217 Status bit 4 (plug upside down), given by the launcher */
++
+ #define USE_DCPEXT 1
+ 
+ static const display_config_t display_config_m2 = {
+@@ -258,6 +274,8 @@
+         conf = &display_config_m2_pro_max;
+     else if (adt_is_compatible(adt, 0, "J180dAP") || adt_is_compatible(adt, 0, "J475dAP"))
+         conf = &display_config_m2_ultra;
++    else if (nwoas_dpalt_on && adt_is_compatible(adt, 0, "J274AP")) /* NWOAS g287A */
++        conf = &display_config_j274_dpalt;
+     else
+         conf = &display_config_m1;
+ 
+@@ -2518,4 +2536,68 @@
+         }
+         iboot = NULL;
+     }
++}
++
++/* ---- NWOAS g287A (S287): USB-C DisplayPort alt mode probe, proxy request P_HV_NWOAS_USBC ----
++ * Only meant for the idle proxy (no guest running).  op:
++ *   0  print the ATC PHY 1 state (read only)
++ *   1  a0 bit 0 = plug upside down.  Select the dcpext + ATC PHY 1 output and run the stock
++ *      display_configure(): PHY in DP mode, dcpext started, DP port service connected (link rate
++ *      callbacks go to nwoas_atcphy.c, the crossbar is selected at "did change link config"),
++ *      HPD / mode list, mode set, the m1n1 framebuffer shown.  Returns (hpd << 32) | (timing
++ *      modes << 16) | colour modes, or a negative value.
++ *   2  everything off again (DCP quiesced, crossbar disconnected, PHY off, main-DCP config back)
++ *   3  only arm the selection (a0 bit 0 = flipped, bit 1 = on) for a later display_start_dcp() */
++u64 nwoas_usbc_proxy(u64 op, u64 a0)
++{
++    extern void nwoas_atcphy_dump(const char *tag);
++    extern int nwoas_atcphy_dp_off(void);
++    extern int nwoas_dpxbar_select(bool enable);
++    int ret, timing_cnt = 0, color_cnt = 0, hpd;
++
++    switch (op) {
++        case 0:
++            nwoas_atcphy_dump("probe");
++            return 0;
++        case 1:
++            printf("NWOAS-USBC S287 step 0: selecting dcpext + ATC PHY 1 (flipped=%lu)\n", a0 & 1);
++            if (iboot) {
++                printf("NWOAS-USBC S287 step 0: a DCP is running, quiescing it first\n");
++                display_shutdown(DCP_QUIESCED);
++            }
++            nwoas_dpalt_flipped = a0 & 1;
++            nwoas_dpalt_on = true;
++            ret = display_configure(NULL);
++            printf("NWOAS-USBC S287 display_configure() = %d (dcp %s, iboot %s, dptx %d)\n", ret,
++                   dcp ? "up" : "DOWN", iboot ? "up" : "DOWN", display_is_dptx);
++            if (!iboot) {
++                printf("NWOAS-USBC S287 RESULT FAIL: dcpext / iBoot interface did not start\n");
++                return (u64)-1;
++            }
++            dcp_work(dcp);
++            hpd = dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt);
++            nwoas_atcphy_dump("end");
++            printf("NWOAS-USBC S287 RESULT %s: hpd=%d timing modes=%d colour modes=%d "
++                   "display_configure=%d\n",
++                   (hpd > 0 && timing_cnt > 0 && ret >= 0) ? "PASS (monitor seen by dcpext)"
++                                                         : "FAIL (no monitor reported)",
++                   hpd, timing_cnt, color_cnt, ret);
++            if (hpd < 0)
++                return (u64)(s64)hpd;
++            return ((u64)(hpd > 0) << 32) | ((u64)(timing_cnt & 0xffff) << 16) | (color_cnt & 0xffff);
++        case 2:
++            if (iboot)
++                display_shutdown(DCP_QUIESCED);
++            nwoas_dpxbar_select(false);
++            ret = nwoas_atcphy_dp_off();
++            nwoas_dpalt_on = false;
++            printf("NWOAS-USBC S287 off (phy off ret=%d)\n", ret);
++            return (u64)(s64)ret;
++        case 3:
++            nwoas_dpalt_flipped = a0 & 1;
++            nwoas_dpalt_on = !!(a0 & 2);
++            printf("NWOAS-USBC S287 armed=%d flipped=%d\n", nwoas_dpalt_on, nwoas_dpalt_flipped);
++            return 0;
++    }
++    return (u64)-1;
+ }
+diff -ruN m1n1-gpu-hv2-s286/src-g286B/src/nwoas_atcphy.c m1n1-gpu-hv2-s287/src-g287A/src/nwoas_atcphy.c
+--- m1n1-gpu-hv2-s286/src-g286B/src/nwoas_atcphy.c	1970-01-01 09:00:00
++++ m1n1-gpu-hv2-s287/src-g287A/src/nwoas_atcphy.c	2026-11-27 23:11:06
+@@ -0,0 +1,1662 @@
++// SPDX-License-Identifier: BSD-2-Clause
++/*
++ * NWOAS g287A: DisplayPort mode of the Apple Type-C PHY ("ATC PHY") of USB-C port 1 of the J274.
++ *
++ * The register definitions, the mode / link-rate tables and the functions atcphy_* below are taken
++ * from Linux drivers/phy/apple/atc.c ("Apple Type-C PHY driver", SPDX "GPL-2.0 OR BSD-2-Clause",
++ * Copyright (C) The Asahi Linux Contributors, Author: Sven Peter <sven@kernel.org>), used here under
++ * the BSD-2-Clause option.  They are unmodified except for the shims in this header part (m1n1 MMIO
++ * helpers instead of the Linux ones, no USB2 / USB3 / USB4 / pipehandler / typec parts).  The tunable
++ * handling and the nwoas_atcphy_* entry points at the end are NWOAS code (tunable layout and fuse
++ * table as in m1n1 src/kboot_atc.c, MIT).
++ *
++ * Redistribution and use in source and binary forms, with or without modification, are permitted
++ * provided that the following conditions are met:
++ * 1. Redistributions of source code must retain the above copyright notice, this list of
++ *    conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright notice, this list of
++ *    conditions and the following disclaimer in the documentation and/or other materials provided
++ *    with the distribution.
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
++ * FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
++ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER
++ * IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
++ * OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ *
++ * HARDWARE-UNVERIFIED.  Only ever touches port 1 (core 0x503000000): nwoas_atcphy_dp_init() refuses
++ * any other base, so the MacBook link (ATC PHY 0, 0x383000000) cannot be reached from here.
++ */
++#include "nwoas_atcphy.h"
++#include "adt.h"
++#include "string.h"
++#include "types.h"
++#include "utils.h"
++
++/* ---- shims: Linux helper names on m1n1 primitives ---- */
++#define __iomem
++#define readl(a)     read32(a)
++#define writel(v, a) write32(a, v)
++#define dev_err(dev, ...)  printf("NWOAS-ATC1: " __VA_ARGS__)
++#define dev_warn(dev, ...) printf("NWOAS-ATC1: " __VA_ARGS__)
++#define lockdep_assert_held(l) ((void)(l))
++#define guard(x)               (void)
++#define EINVAL    22
++#define ETIMEDOUT 110
++#define core_mask32(a, reg, mask, set) mask32((a)->regs.core + (reg), mask, set)
++#define core_set32(a, reg, set)        set32((a)->regs.core + (reg), set)
++#define core_clear32(a, reg, clear)    clear32((a)->regs.core + (reg), clear)
++/* (cond) is evaluated with (val) = the register value; 0 or -ETIMEDOUT */
++#define readl_poll_timeout(addr, val, cond, sleep_us, timeout_us)                                  \
++    ({                                                                                             \
++        int __ret = -ETIMEDOUT;                                                                    \
++        for (u64 __t = 0; __t <= (u64)(timeout_us); __t += (sleep_us)) {                           \
++            (val) = read32(addr);                                                                  \
++            if (cond) {                                                                            \
++                __ret = 0;                                                                         \
++                break;                                                                             \
++            }                                                                                      \
++            udelay(sleep_us);                                                                      \
++        }                                                                                          \
++        __ret;                                                                                     \
++    })
++struct apple_atcphy;
++/* USB2 is left exactly as m1n1's usb_phy_bringup() set it up (the guest's xHCI uses it). */
++#define atcphy_usb2_power_on(a)  ((void)(a))
++#define atcphy_usb2_power_off(a) ((void)(a))
++
++
++/* ---- register definitions, enums, configuration structs: Linux atc.c lines 47-557 ---- */
++
++#define AUSPLL_FSM_CTRL 0x1014
++
++#define AUSPLL_APB_CMD_OVERRIDE 0x2000
++#define AUSPLL_APB_CMD_OVERRIDE_REQ BIT(0)
++#define AUSPLL_APB_CMD_OVERRIDE_ACK BIT(1)
++#define AUSPLL_APB_CMD_OVERRIDE_UNK28 BIT(28)
++#define AUSPLL_APB_CMD_OVERRIDE_CMD GENMASK(27, 3)
++
++#define AUSPLL_FREQ_DESC_A 0x2080
++#define AUSPLL_FD_FREQ_COUNT_TARGET GENMASK(9, 0)
++#define AUSPLL_FD_FBDIVN_HALF BIT(10)
++#define AUSPLL_FD_REV_DIVN GENMASK(13, 11)
++#define AUSPLL_FD_KI_MAN GENMASK(17, 14)
++#define AUSPLL_FD_KI_EXP GENMASK(21, 18)
++#define AUSPLL_FD_KP_MAN GENMASK(25, 22)
++#define AUSPLL_FD_KP_EXP GENMASK(29, 26)
++#define AUSPLL_FD_KPKI_SCALE_HBW GENMASK(31, 30)
++
++#define AUSPLL_FREQ_DESC_B 0x2084
++#define AUSPLL_FD_FBDIVN_FRAC_DEN GENMASK(13, 0)
++#define AUSPLL_FD_FBDIVN_FRAC_NUM GENMASK(27, 14)
++
++#define AUSPLL_FREQ_DESC_C 0x2088
++#define AUSPLL_FD_SDM_SSC_STEP GENMASK(7, 0)
++#define AUSPLL_FD_SDM_SSC_EN BIT(8)
++#define AUSPLL_FD_PCLK_DIV_SEL GENMASK(13, 9)
++#define AUSPLL_FD_LFSDM_DIV GENMASK(15, 14)
++#define AUSPLL_FD_LFCLK_CTRL GENMASK(19, 16)
++#define AUSPLL_FD_VCLK_OP_DIVN GENMASK(21, 20)
++#define AUSPLL_FD_VCLK_PRE_DIVN BIT(22)
++
++#define AUSPLL_DCO_EFUSE_SPARE 0x222c
++#define AUSPLL_RODCO_ENCAP_EFUSE GENMASK(10, 9)
++#define AUSPLL_RODCO_BIAS_ADJUST_EFUSE GENMASK(14, 12)
++
++#define AUSPLL_FRACN_CAN 0x22a4
++#define AUSPLL_DLL_START_CAPCODE GENMASK(18, 17)
++
++#define AUSPLL_CLKOUT_MASTER 0x2200
++#define AUSPLL_CLKOUT_MASTER_PCLK_DRVR_EN BIT(2)
++#define AUSPLL_CLKOUT_MASTER_PCLK2_DRVR_EN BIT(4)
++#define AUSPLL_CLKOUT_MASTER_REFBUFCLK_DRVR_EN BIT(6)
++
++#define AUSPLL_CLKOUT_DIV 0x2208
++#define AUSPLL_CLKOUT_PLLA_REFBUFCLK_DI GENMASK(20, 16)
++
++#define AUSPLL_BGR 0x2214
++#define AUSPLL_BGR_CTRL_AVAIL BIT(0)
++
++#define AUSPLL_CLKOUT_DTC_VREG 0x2220
++#define AUSPLL_DTC_VREG_ADJUST GENMASK(16, 14)
++#define AUSPLL_DTC_VREG_BYPASS BIT(7)
++
++#define AUSPLL_FREQ_CFG 0x2224
++#define AUSPLL_FREQ_REFCLK GENMASK(1, 0)
++
++#define AUS_COMMON_SHIM_BLK_VREG 0x0a04
++#define AUS_VREG_TRIM GENMASK(6, 2)
++
++#define AUS_UNK_A20 0x0a20
++#define AUS_UNK_A20_TX_CAL_CODE GENMASK(23, 20)
++
++#define ACIOPHY_CMN_SHM_STS_REG0 0x0a74
++#define ACIOPHY_CMN_SHM_STS_REG0_CMD_READY BIT(0)
++
++#define CIO3PLL_CLK_CTRL 0x2a00
++#define CIO3PLL_CLK_PCLK_EN BIT(1)
++#define CIO3PLL_CLK_REFCLK_EN BIT(5)
++
++#define CIO3PLL_DCO_NCTRL 0x2a38
++#define CIO3PLL_DCO_COARSEBIN_EFUSE0 GENMASK(6, 0)
++#define CIO3PLL_DCO_COARSEBIN_EFUSE1 GENMASK(23, 17)
++
++#define CIO3PLL_FRACN_CAN 0x2aa4
++#define CIO3PLL_DLL_CAL_START_CAPCODE GENMASK(18, 17)
++
++#define CIO3PLL_DTC_VREG 0x2a20
++#define CIO3PLL_DTC_VREG_ADJUST GENMASK(16, 14)
++
++#define ACIOPHY_CFG0 0x08
++#define ACIOPHY_CFG0_COMMON_BIG_OV BIT(1)
++#define ACIOPHY_CFG0_COMMON_SMALL_OV BIT(3)
++#define ACIOPHY_CFG0_COMMON_CLAMP_OV BIT(5)
++#define ACIOPHY_CFG0_RX_SMALL_OV GENMASK(9, 8)
++#define ACIOPHY_CFG0_RX_BIG_OV GENMASK(13, 12)
++#define ACIOPHY_CFG0_RX_CLAMP_OV GENMASK(17, 16)
++
++#define ACIOPHY_CROSSBAR 0x4c
++#define ACIOPHY_CROSSBAR_PROTOCOL GENMASK(4, 0)
++#define ACIOPHY_CROSSBAR_PROTOCOL_USB4 0x0
++#define ACIOPHY_CROSSBAR_PROTOCOL_USB4_SWAPPED 0x1
++#define ACIOPHY_CROSSBAR_PROTOCOL_USB3 0xa
++#define ACIOPHY_CROSSBAR_PROTOCOL_USB3_SWAPPED 0xb
++#define ACIOPHY_CROSSBAR_PROTOCOL_USB3_DP 0x10
++#define ACIOPHY_CROSSBAR_PROTOCOL_USB3_DP_SWAPPED 0x11
++#define ACIOPHY_CROSSBAR_PROTOCOL_DP 0x14
++#define ACIOPHY_CROSSBAR_DP_SINGLE_PMA GENMASK(16, 5)
++#define ACIOPHY_CROSSBAR_DP_SINGLE_PMA_NONE 0x0000
++#define ACIOPHY_CROSSBAR_DP_SINGLE_PMA_UNK100 0x100
++#define ACIOPHY_CROSSBAR_DP_SINGLE_PMA_UNK008 0x008
++#define ACIOPHY_CROSSBAR_DP_BOTH_PMA BIT(17)
++
++#define ACIOPHY_LANE_MODE 0x48
++#define ACIOPHY_LANE_MODE_RX0 GENMASK(2, 0)
++#define ACIOPHY_LANE_MODE_TX0 GENMASK(5, 3)
++#define ACIOPHY_LANE_MODE_RX1 GENMASK(8, 6)
++#define ACIOPHY_LANE_MODE_TX1 GENMASK(11, 9)
++
++enum atcphy_lane_mode {
++	ACIOPHY_LANE_MODE_USB4 = 0,
++	ACIOPHY_LANE_MODE_USB3 = 1,
++	ACIOPHY_LANE_MODE_DP = 2,
++	ACIOPHY_LANE_MODE_OFF = 3,
++};
++
++#define ACIOPHY_TOP_BIST_CIOPHY_CFG1 0x84
++#define ACIOPHY_TOP_BIST_CIOPHY_CFG1_CLK_EN BIT(27)
++#define ACIOPHY_TOP_BIST_CIOPHY_CFG1_BIST_EN BIT(28)
++
++#define ACIOPHY_TOP_BIST_OV_CFG 0x8c
++#define ACIOPHY_TOP_BIST_OV_CFG_LN0_RESET_N_OV BIT(13)
++#define ACIOPHY_TOP_BIST_OV_CFG_LN0_PWR_DOWN_OV BIT(25)
++
++#define ACIOPHY_TOP_BIST_READ_CTRL 0x90
++#define ACIOPHY_TOP_BIST_READ_CTRL_LN0_PHY_STATUS_RE BIT(2)
++
++#define ACIOPHY_TOP_PHY_STAT 0x9c
++#define ACIOPHY_TOP_PHY_STAT_LN0_UNK0 BIT(0)
++#define ACIOPHY_TOP_PHY_STAT_LN0_UNK23 BIT(23)
++
++#define ACIOPHY_TOP_BIST_PHY_CFG0 0xa8
++#define ACIOPHY_TOP_BIST_PHY_CFG0_LN0_RESET_N BIT(0)
++
++#define ACIOPHY_TOP_BIST_PHY_CFG1 0xac
++#define ACIOPHY_TOP_BIST_PHY_CFG1_LN0_PWR_DOWN GENMASK(13, 10)
++
++#define ACIOPHY_SLEEP_CTRL 0x1b0
++#define ACIOPHY_SLEEP_CTRL_TX_BIG_OV GENMASK(3, 2)
++#define ACIOPHY_SLEEP_CTRL_TX_SMALL_OV GENMASK(7, 6)
++#define ACIOPHY_SLEEP_CTRL_TX_CLAMP_OV GENMASK(11, 10)
++
++#define ACIOPHY_PLL_PCTL_FSM_CTRL1 0x1014
++#define ACIOPHY_PLL_APB_REQ_OV_SEL GENMASK(21, 13)
++#define ACIOPHY_PLL_COMMON_CTRL 0x1028
++#define ACIOPHY_PLL_WAIT_FOR_CMN_READY_BEFORE_RESET_EXIT BIT(24)
++
++#define ATCPHY_POWER_CTRL 0x20000
++#define ATCPHY_POWER_STAT 0x20004
++#define ATCPHY_POWER_SLEEP_SMALL BIT(0)
++#define ATCPHY_POWER_SLEEP_BIG BIT(1)
++#define ATCPHY_POWER_CLAMP_EN BIT(2)
++#define ATCPHY_POWER_APB_RESET_N BIT(3)
++#define ATCPHY_POWER_PHY_RESET_N BIT(4)
++
++#define ATCPHY_MISC 0x20008
++#define ATCPHY_MISC_RESET_N BIT(0)
++#define ATCPHY_MISC_LANE_SWAP BIT(2)
++
++#define ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0 0x7000
++#define DP_PMA_BYTECLK_RESET BIT(0)
++#define DP_MAC_DIV20_CLK_SEL BIT(1)
++#define DPTXPHY_PMA_LANE_RESET_N BIT(2)
++#define DPTXPHY_PMA_LANE_RESET_N_OV BIT(3)
++#define DPTX_PCLK1_SELECT GENMASK(6, 4)
++#define DPTX_PCLK2_SELECT GENMASK(9, 7)
++#define DPRX_PCLK_SELECT GENMASK(12, 10)
++#define DPTX_PCLK1_ENABLE BIT(13)
++#define DPTX_PCLK2_ENABLE BIT(14)
++#define DPRX_PCLK_ENABLE BIT(15)
++
++#define ACIOPHY_DP_PCLK_STAT 0x7044
++#define ACIOPHY_AUSPLL_LOCK BIT(3)
++
++#define LN0_AUSPMA_RX_TOP 0x9000
++#define LN0_AUSPMA_RX_EQ 0xA000
++#define LN0_AUSPMA_RX_SHM 0xB000
++#define LN0_AUSPMA_TX_TOP 0xC000
++#define LN0_AUSPMA_TX_SHM 0xD000
++
++#define LN1_AUSPMA_RX_TOP 0x10000
++#define LN1_AUSPMA_RX_EQ 0x11000
++#define LN1_AUSPMA_RX_SHM 0x12000
++#define LN1_AUSPMA_TX_TOP 0x13000
++#define LN1_AUSPMA_TX_SHM 0x14000
++
++#define LN_AUSPMA_RX_TOP_PMAFSM 0x0010
++#define LN_AUSPMA_RX_TOP_PMAFSM_PCS_OV BIT(0)
++#define LN_AUSPMA_RX_TOP_PMAFSM_PCS_REQ BIT(9)
++
++#define LN_AUSPMA_RX_TOP_TJ_CFG_RX_TXMODE 0x00F0
++#define LN_RX_TXMODE BIT(0)
++
++#define LN_AUSPMA_RX_SHM_TJ_RXA_CTLE_CTRL0 0x00
++#define LN_TX_CLK_EN BIT(20)
++#define LN_TX_CLK_EN_OV BIT(21)
++
++#define LN_AUSPMA_RX_SHM_TJ_RXA_AFE_CTRL1 0x04
++#define LN_RX_DIV20_RESET_N_OV BIT(29)
++#define LN_RX_DIV20_RESET_N BIT(30)
++
++#define LN_AUSPMA_RX_SHM_TJ_RXA_UNK_CTRL2 0x08
++#define LN_AUSPMA_RX_SHM_TJ_RXA_UNK_CTRL3 0x0C
++#define LN_AUSPMA_RX_SHM_TJ_RXA_UNK_CTRL4 0x10
++#define LN_AUSPMA_RX_SHM_TJ_RXA_UNK_CTRL5 0x14
++#define LN_AUSPMA_RX_SHM_TJ_RXA_UNK_CTRL6 0x18
++#define LN_AUSPMA_RX_SHM_TJ_RXA_UNK_CTRL7 0x1C
++#define LN_AUSPMA_RX_SHM_TJ_RXA_UNK_CTRL8 0x20
++#define LN_AUSPMA_RX_SHM_TJ_RXA_UNK_CTRL9 0x24
++#define LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL10 0x28
++#define LN_DTVREG_ADJUST GENMASK(31, 27)
++
++#define LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11 0x2C
++#define LN_DTVREG_BIG_EN BIT(23)
++#define LN_DTVREG_BIG_EN_OV BIT(24)
++#define LN_DTVREG_SML_EN BIT(25)
++#define LN_DTVREG_SML_EN_OV BIT(26)
++
++#define LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12 0x30
++#define LN_TX_BYTECLK_RESET_SYNC_CLR BIT(22)
++#define LN_TX_BYTECLK_RESET_SYNC_CLR_OV BIT(23)
++#define LN_TX_BYTECLK_RESET_SYNC_EN BIT(24)
++#define LN_TX_BYTECLK_RESET_SYNC_EN_OV BIT(25)
++#define LN_TX_HRCLK_SEL BIT(28)
++#define LN_TX_HRCLK_SEL_OV BIT(29)
++#define LN_TX_PBIAS_EN BIT(30)
++#define LN_TX_PBIAS_EN_OV BIT(31)
++
++#define LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL13 0x34
++#define LN_TX_PRE_EN BIT(0)
++#define LN_TX_PRE_EN_OV BIT(1)
++#define LN_TX_PST1_EN BIT(2)
++#define LN_TX_PST1_EN_OV BIT(3)
++#define LN_DTVREG_ADJUST_OV BIT(15)
++
++#define LN_AUSPMA_RX_SHM_TJ_UNK_CTRL14A 0x38
++#define LN_AUSPMA_RX_SHM_TJ_UNK_CTRL14B 0x3C
++#define LN_AUSPMA_RX_SHM_TJ_UNK_CTRL15A 0x40
++#define LN_AUSPMA_RX_SHM_TJ_UNK_CTRL15B 0x44
++#define LN_AUSPMA_RX_SHM_TJ_RXA_SAVOS_CTRL16 0x48
++#define LN_RXTERM_EN BIT(21)
++#define LN_RXTERM_EN_OV BIT(22)
++#define LN_RXTERM_PULLUP_LEAK_EN BIT(23)
++#define LN_RXTERM_PULLUP_LEAK_EN_OV BIT(24)
++#define LN_TX_CAL_CODE GENMASK(29, 25)
++#define LN_TX_CAL_CODE_OV BIT(30)
++
++#define LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL17 0x4C
++#define LN_TX_MARGIN GENMASK(19, 15)
++#define LN_TX_MARGIN_OV BIT(20)
++#define LN_TX_MARGIN_LSB BIT(21)
++#define LN_TX_MARGIN_LSB_OV BIT(22)
++#define LN_TX_MARGIN_P1 GENMASK(26, 23)
++#define LN_TX_MARGIN_P1_OV BIT(27)
++#define LN_TX_MARGIN_P1_LSB GENMASK(29, 28)
++#define LN_TX_MARGIN_P1_LSB_OV BIT(30)
++
++#define LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18 0x50
++#define LN_TX_P1_CODE GENMASK(3, 0)
++#define LN_TX_P1_CODE_OV BIT(4)
++#define LN_TX_P1_LSB_CODE GENMASK(6, 5)
++#define LN_TX_P1_LSB_CODE_OV BIT(7)
++#define LN_TX_MARGIN_PRE GENMASK(10, 8)
++#define LN_TX_MARGIN_PRE_OV BIT(11)
++#define LN_TX_MARGIN_PRE_LSB GENMASK(13, 12)
++#define LN_TX_MARGIN_PRE_LSB_OV BIT(14)
++#define LN_TX_PRE_LSB_CODE GENMASK(16, 15)
++#define LN_TX_PRE_LSB_CODE_OV BIT(17)
++#define LN_TX_PRE_CODE GENMASK(21, 18)
++#define LN_TX_PRE_CODE_OV BIT(22)
++
++#define LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19 0x54
++#define LN_TX_TEST_EN BIT(21)
++#define LN_TX_TEST_EN_OV BIT(22)
++#define LN_TX_EN BIT(23)
++#define LN_TX_EN_OV BIT(24)
++#define LN_TX_CLK_DLY_CTRL_TAPGEN GENMASK(27, 25)
++#define LN_TX_CLK_DIV2_EN BIT(28)
++#define LN_TX_CLK_DIV2_EN_OV BIT(29)
++#define LN_TX_CLK_DIV2_RST BIT(30)
++#define LN_TX_CLK_DIV2_RST_OV BIT(31)
++
++#define LN_AUSPMA_RX_SHM_TJ_RXA_UNK_CTRL20 0x58
++#define LN_AUSPMA_RX_SHM_TJ_RXA_UNK_CTRL21 0x5C
++#define LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22 0x60
++#define LN_VREF_ADJUST_GRAY GENMASK(11, 7)
++#define LN_VREF_ADJUST_GRAY_OV BIT(12)
++#define LN_VREF_BIAS_SEL GENMASK(14, 13)
++#define LN_VREF_BIAS_SEL_OV BIT(15)
++#define LN_VREF_BOOST_EN BIT(16)
++#define LN_VREF_BOOST_EN_OV BIT(17)
++#define LN_VREF_EN BIT(18)
++#define LN_VREF_EN_OV BIT(19)
++#define LN_VREF_LPBKIN_DATA GENMASK(29, 28)
++#define LN_VREF_TEST_RXLPBKDT_EN BIT(30)
++#define LN_VREF_TEST_RXLPBKDT_EN_OV BIT(31)
++
++#define LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG0 0x00
++#define LN_BYTECLK_RESET_SYNC_EN_OV BIT(2)
++#define LN_BYTECLK_RESET_SYNC_EN BIT(3)
++#define LN_BYTECLK_RESET_SYNC_CLR_OV BIT(4)
++#define LN_BYTECLK_RESET_SYNC_CLR BIT(5)
++#define LN_BYTECLK_RESET_SYNC_SEL_OV BIT(6)
++
++#define LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1 0x04
++#define LN_TXA_DIV2_EN_OV BIT(8)
++#define LN_TXA_DIV2_EN BIT(9)
++#define LN_TXA_DIV2_RESET_OV BIT(10)
++#define LN_TXA_DIV2_RESET BIT(11)
++#define LN_TXA_CLK_EN_OV BIT(22)
++#define LN_TXA_CLK_EN BIT(23)
++
++#define LN_AUSPMA_TX_SHM_TXA_IMP_REG0 0x08
++#define LN_TXA_CAL_CTRL_OV BIT(0)
++#define LN_TXA_CAL_CTRL GENMASK(18, 1)
++#define LN_TXA_CAL_CTRL_BASE_OV BIT(19)
++#define LN_TXA_CAL_CTRL_BASE GENMASK(23, 20)
++#define LN_TXA_HIZ_OV BIT(29)
++#define LN_TXA_HIZ BIT(30)
++
++#define LN_AUSPMA_TX_SHM_TXA_IMP_REG1 0x0C
++#define LN_AUSPMA_TX_SHM_TXA_IMP_REG2 0x10
++#define LN_TXA_MARGIN_OV BIT(0)
++#define LN_TXA_MARGIN GENMASK(18, 1)
++#define LN_TXA_MARGIN_2R_OV BIT(19)
++#define LN_TXA_MARGIN_2R BIT(20)
++
++#define LN_AUSPMA_TX_SHM_TXA_IMP_REG3 0x14
++#define LN_TXA_MARGIN_POST_OV BIT(0)
++#define LN_TXA_MARGIN_POST GENMASK(10, 1)
++#define LN_TXA_MARGIN_POST_2R_OV BIT(11)
++#define LN_TXA_MARGIN_POST_2R BIT(12)
++#define LN_TXA_MARGIN_POST_4R_OV BIT(13)
++#define LN_TXA_MARGIN_POST_4R BIT(14)
++#define LN_TXA_MARGIN_PRE_OV BIT(15)
++#define LN_TXA_MARGIN_PRE GENMASK(21, 16)
++#define LN_TXA_MARGIN_PRE_2R_OV BIT(22)
++#define LN_TXA_MARGIN_PRE_2R BIT(23)
++#define LN_TXA_MARGIN_PRE_4R_OV BIT(24)
++#define LN_TXA_MARGIN_PRE_4R BIT(25)
++
++#define LN_AUSPMA_TX_SHM_TXA_UNK_REG0 0x18
++#define LN_AUSPMA_TX_SHM_TXA_UNK_REG1 0x1C
++#define LN_AUSPMA_TX_SHM_TXA_UNK_REG2 0x20
++
++#define LN_AUSPMA_TX_SHM_TXA_LDOCLK 0x24
++#define LN_LDOCLK_BYPASS_SML_OV BIT(8)
++#define LN_LDOCLK_BYPASS_SML BIT(9)
++#define LN_LDOCLK_BYPASS_BIG_OV BIT(10)
++#define LN_LDOCLK_BYPASS_BIG BIT(11)
++#define LN_LDOCLK_EN_SML_OV BIT(12)
++#define LN_LDOCLK_EN_SML BIT(13)
++#define LN_LDOCLK_EN_BIG_OV BIT(14)
++#define LN_LDOCLK_EN_BIG BIT(15)
++
++/* LPDPTX registers */
++#define LPDPTX_AUX_CFG_BLK_AUX_CTRL 0x0000
++#define LPDPTX_BLK_AUX_CTRL_PWRDN BIT(4)
++#define LPDPTX_BLK_AUX_RXOFFSET GENMASK(25, 22)
++
++#define LPDPTX_AUX_CFG_BLK_AUX_LDO_CTRL 0x0008
++
++#define LPDPTX_AUX_CFG_BLK_AUX_MARGIN 0x000c
++#define LPDPTX_MARGIN_RCAL_RXOFFSET_EN BIT(5)
++#define LPDPTX_AUX_MARGIN_RCAL_TXSWING GENMASK(10, 6)
++
++#define LPDPTX_AUX_SHM_CFG_BLK_AUX_CTRL_REG0 0x0204
++#define LPDPTX_CFG_PMA_AUX_SEL_LF_DATA BIT(15)
++
++#define LPDPTX_AUX_SHM_CFG_BLK_AUX_CTRL_REG1 0x0208
++#define LPDPTX_CFG_PMA_PHYS_ADJ GENMASK(22, 20)
++#define LPDPTX_CFG_PMA_PHYS_ADJ_OV BIT(19)
++
++#define LPDPTX_AUX_CONTROL 0x4000
++#define LPDPTX_AUX_PWN_DOWN 0x10
++#define LPDPTX_AUX_CLAMP_EN 0x04
++#define LPDPTX_SLEEP_B_BIG_IN 0x02
++#define LPDPTX_SLEEP_B_SML_IN 0x01
++#define LPDPTX_TXTERM_CODEMSB 0x400
++#define LPDPTX_TXTERM_CODE GENMASK(9, 5)
++
++/* pipehandler registers */
++#define PIPEHANDLER_OVERRIDE 0x00
++#define PIPEHANDLER_OVERRIDE_RXVALID BIT(0)
++#define PIPEHANDLER_OVERRIDE_RXDETECT BIT(2)
++
++#define PIPEHANDLER_OVERRIDE_VALUES 0x04
++#define PIPEHANDLER_OVERRIDE_VAL_RXDETECT0 BIT(1)
++#define PIPEHANDLER_OVERRIDE_VAL_RXDETECT1 BIT(2)
++#define PIPEHANDLER_OVERRIDE_VAL_PHY_STATUS BIT(4)
++
++#define PIPEHANDLER_MUX_CTRL 0x0c
++#define PIPEHANDLER_MUX_CTRL_CLK GENMASK(5, 3)
++#define PIPEHANDLER_MUX_CTRL_DATA GENMASK(2, 0)
++#define PIPEHANDLER_MUX_CTRL_CLK_OFF 0
++#define PIPEHANDLER_MUX_CTRL_CLK_USB3 1
++#define PIPEHANDLER_MUX_CTRL_CLK_USB4 2
++#define PIPEHANDLER_MUX_CTRL_CLK_DUMMY 4
++
++#define PIPEHANDLER_MUX_CTRL_DATA_USB3 0
++#define PIPEHANDLER_MUX_CTRL_DATA_USB4 1
++#define PIPEHANDLER_MUX_CTRL_DATA_DUMMY 2
++
++#define PIPEHANDLER_LOCK_REQ 0x10
++#define PIPEHANDLER_LOCK_ACK 0x14
++#define PIPEHANDLER_LOCK_EN BIT(0)
++
++#define PIPEHANDLER_AON_GEN 0x1C
++#define PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN BIT(4)
++#define PIPEHANDLER_AON_GEN_DWC3_RESET_N BIT(0)
++
++#define PIPEHANDLER_NONSELECTED_OVERRIDE 0x20
++#define PIPEHANDLER_NATIVE_RESET BIT(12)
++#define PIPEHANDLER_DUMMY_PHY_EN BIT(15)
++#define PIPEHANDLER_NATIVE_POWER_DOWN GENMASK(3, 0)
++
++#define PIPEHANDLER_LOCK_ACK_TIMEOUT_US 1000
++
++/* USB2 PHY regs */
++#define USB2PHY_USBCTL 0x00
++#define USB2PHY_USBCTL_RUN 2
++#define USB2PHY_USBCTL_ISOLATION 4
++
++#define USB2PHY_CTL 0x04
++#define USB2PHY_CTL_RESET BIT(0)
++#define USB2PHY_CTL_PORT_RESET BIT(1)
++#define USB2PHY_CTL_APB_RESET_N BIT(2)
++#define USB2PHY_CTL_SIDDQ BIT(3)
++
++#define USB2PHY_SIG 0x08
++#define USB2PHY_SIG_VBUSDET_FORCE_VAL BIT(0)
++#define USB2PHY_SIG_VBUSDET_FORCE_EN BIT(1)
++#define USB2PHY_SIG_VBUSVLDEXT_FORCE_VAL BIT(2)
++#define USB2PHY_SIG_VBUSVLDEXT_FORCE_EN BIT(3)
++#define USB2PHY_SIG_HOST (7 << 12)
++
++#define USB2PHY_MISCTUNE 0x1c
++#define USB2PHY_MISCTUNE_APBCLK_GATE_OFF BIT(29)
++#define USB2PHY_MISCTUNE_REFCLK_GATE_OFF BIT(30)
++
++enum atcphy_dp_link_rate {
++	ATCPHY_DP_LINK_RATE_RBR,
++	ATCPHY_DP_LINK_RATE_HBR,
++	ATCPHY_DP_LINK_RATE_HBR2,
++	ATCPHY_DP_LINK_RATE_HBR3,
++};
++
++/**
++ * enum atcphy_pipehandler_state - States of the PIPE mux interface ("pipehandler")
++ * @ATCPHY_PIPEHANDLER_STATE_DUMMY: "Dummy PHY" (disables USB3, USB2 only)
++ * @ATCPHY_PIPEHANDLER_STATE_USB3: USB3 directly connected to the Type-C port
++ * @ATCPHY_PIPEHANDLER_STATE_USB4: USB3 tunneled via USB4/Thunderbolt
++ *
++ * DWC3's USB3 PIPE interface is connected to a multiplexer inside this PHY
++ * which can switch between a dummy state (which effectively disables any USB3
++ * support and falls back to USB2 only operation via the separate ULPI interface),
++ * a USB3 state (for regular USB3 or USB3+DisplayPort operation) and a USB4 state
++ * (for USB3 tunneled via USB4/Thunderbolt).
++ */
++enum atcphy_pipehandler_state {
++	ATCPHY_PIPEHANDLER_STATE_DUMMY,
++	ATCPHY_PIPEHANDLER_STATE_USB3,
++	ATCPHY_PIPEHANDLER_STATE_USB4,
++};
++
++/**
++ * enum atcphy_mode - Operating modes of the PHY
++ * @APPLE_ATCPHY_MODE_OFF: all PHYs powered off
++ * @APPLE_ATCPHY_MODE_USB2: Nothing on the four SS lanes (i.e. USB2 only on D-/+)
++ * @APPLE_ATCPHY_MODE_USB3: USB3 on two lanes, nothing on the other two
++ * @APPLE_ATCPHY_MODE_USB3_DP: USB3 on two lanes and DisplayPort on the other two
++ * @APPLE_ATCPHY_MODE_TBT: Thunderbolt on all lanes
++ * @APPLE_ATCPHY_MODE_USB4: USB4 on all lanes
++ * @APPLE_ATCPHY_MODE_DP: DisplayPort on all lanes
++ */
++enum atcphy_mode {
++	APPLE_ATCPHY_MODE_OFF,
++	APPLE_ATCPHY_MODE_USB2,
++	APPLE_ATCPHY_MODE_USB3,
++	APPLE_ATCPHY_MODE_USB3_DP,
++	APPLE_ATCPHY_MODE_TBT,
++	APPLE_ATCPHY_MODE_USB4,
++	APPLE_ATCPHY_MODE_DP,
++};
++
++enum atcphy_lane {
++	APPLE_ATCPHY_LANE_0,
++	APPLE_ATCPHY_LANE_1,
++};
++
++/* Link rate configuration, field names are taken from XNU debug output or register names */
++struct atcphy_dp_link_rate_configuration {
++	u16 freqinit_count_target;
++	u16 fbdivn_frac_den;
++	u16 fbdivn_frac_num;
++	u16 pclk_div_sel;
++	u8 lfclk_ctrl;
++	u8 vclk_op_divn;
++	bool plla_clkout_vreg_bypass;
++	bool txa_ldoclk_bypass;
++	bool txa_div2_en;
++};
++
++/* Crossbar and lane configuration */
++struct atcphy_mode_configuration {
++	u32 crossbar;
++	u32 crossbar_dp_single_pma;
++	bool crossbar_dp_both_pma;
++	enum atcphy_lane_mode lane_mode[2];
++	bool dp_lane[2];
++	bool set_swap;
++};
++
++/* NWOAS: the part of Linux struct apple_atcphy the DisplayPort path uses (u64 MMIO bases) */
++struct apple_atcphy {
++    void *dev;
++    enum atcphy_mode mode;
++    bool swap_lanes;
++    int dp_link_rate;
++    bool pipehandler_up;
++    struct {
++        u64 core;
++        u64 axi2af;
++        u64 usb2phy;
++        u64 pipehandler;
++        u64 lpdptx;
++    } regs;
++    int lock;
++    int adt_node;
++};
++
++
++/* ---- mode and link rate tables: Linux atc.c lines 632-830 ---- */
++
++static const struct {
++	const struct atcphy_mode_configuration normal;
++	const struct atcphy_mode_configuration swapped;
++	bool enable_dp_aux;
++	enum atcphy_pipehandler_state pipehandler_state;
++} atcphy_modes[] = {
++	[APPLE_ATCPHY_MODE_OFF] = {
++		.normal = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_USB3,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_NONE,
++			.crossbar_dp_both_pma = false,
++			.lane_mode = {ACIOPHY_LANE_MODE_OFF, ACIOPHY_LANE_MODE_OFF},
++			.dp_lane = {false, false},
++			.set_swap = false,
++		},
++		.swapped = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_USB3_SWAPPED,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_NONE,
++			.crossbar_dp_both_pma = false,
++			.lane_mode = {ACIOPHY_LANE_MODE_OFF, ACIOPHY_LANE_MODE_OFF},
++			.dp_lane = {false, false},
++			.set_swap = false, /* doesn't matter since the SS lanes are off */
++		},
++		.enable_dp_aux = false,
++		.pipehandler_state = ATCPHY_PIPEHANDLER_STATE_DUMMY,
++	},
++	[APPLE_ATCPHY_MODE_USB2] = {
++		.normal = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_USB3,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_NONE,
++			.crossbar_dp_both_pma = false,
++			.lane_mode = {ACIOPHY_LANE_MODE_OFF, ACIOPHY_LANE_MODE_OFF},
++			.dp_lane = {false, false},
++			.set_swap = false,
++		},
++		.swapped = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_USB3_SWAPPED,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_NONE,
++			.crossbar_dp_both_pma = false,
++			.lane_mode = {ACIOPHY_LANE_MODE_OFF, ACIOPHY_LANE_MODE_OFF},
++			.dp_lane = {false, false},
++			.set_swap = false, /* doesn't matter since the SS lanes are off */
++		},
++		.enable_dp_aux = false,
++		.pipehandler_state = ATCPHY_PIPEHANDLER_STATE_DUMMY,
++	},
++	[APPLE_ATCPHY_MODE_USB3] = {
++		/*
++		 * Setting up the lanes as DP/USB3 is intentional here, USB3/USB3 does not work
++		 * and isn't required since this PHY does not support 20GBps mode anyway.
++		 * The only difference to APPLE_ATCPHY_MODE_USB3_DP is that DP Aux is not enabled.
++		 */
++		.normal = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_USB3_DP,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_UNK008,
++			.crossbar_dp_both_pma = false,
++			.lane_mode = {ACIOPHY_LANE_MODE_USB3, ACIOPHY_LANE_MODE_DP},
++			.dp_lane = {false, true},
++			.set_swap = false,
++		},
++		.swapped = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_USB3_DP_SWAPPED,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_UNK008,
++			.crossbar_dp_both_pma = false,
++			.lane_mode = {ACIOPHY_LANE_MODE_DP, ACIOPHY_LANE_MODE_USB3},
++			.dp_lane = {true, false},
++			.set_swap = true,
++		},
++		.enable_dp_aux = false,
++		.pipehandler_state = ATCPHY_PIPEHANDLER_STATE_USB3,
++	},
++	[APPLE_ATCPHY_MODE_USB3_DP] = {
++		.normal = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_USB3_DP,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_UNK008,
++			.crossbar_dp_both_pma = false,
++			.lane_mode = {ACIOPHY_LANE_MODE_USB3, ACIOPHY_LANE_MODE_DP},
++			.dp_lane = {false, true},
++			.set_swap = false,
++		},
++		.swapped = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_USB3_DP_SWAPPED,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_UNK008,
++			.crossbar_dp_both_pma = false,
++			.lane_mode = {ACIOPHY_LANE_MODE_DP, ACIOPHY_LANE_MODE_USB3},
++			.dp_lane = {true, false},
++			.set_swap = true,
++		},
++		.enable_dp_aux = true,
++		.pipehandler_state = ATCPHY_PIPEHANDLER_STATE_USB3,
++	},
++	[APPLE_ATCPHY_MODE_TBT] = {
++		.normal = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_USB4,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_NONE,
++			.crossbar_dp_both_pma = false,
++			.lane_mode = {ACIOPHY_LANE_MODE_USB4, ACIOPHY_LANE_MODE_USB4},
++			.dp_lane = {false, false},
++			.set_swap = false,
++		},
++		.swapped = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_USB4_SWAPPED,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_NONE,
++			.crossbar_dp_both_pma = false,
++			.lane_mode = {ACIOPHY_LANE_MODE_USB4, ACIOPHY_LANE_MODE_USB4},
++			.dp_lane = {false, false},
++			.set_swap = false, /* intentionally false */
++		},
++		.enable_dp_aux = false,
++		.pipehandler_state = ATCPHY_PIPEHANDLER_STATE_DUMMY,
++	},
++	[APPLE_ATCPHY_MODE_USB4] = {
++		.normal = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_USB4,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_NONE,
++			.crossbar_dp_both_pma = false,
++			.lane_mode = {ACIOPHY_LANE_MODE_USB4, ACIOPHY_LANE_MODE_USB4},
++			.dp_lane = {false, false},
++			.set_swap = false,
++		},
++		.swapped = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_USB4_SWAPPED,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_NONE,
++			.crossbar_dp_both_pma = false,
++			.lane_mode = {ACIOPHY_LANE_MODE_USB4, ACIOPHY_LANE_MODE_USB4},
++			.dp_lane = {false, false},
++			.set_swap = false, /* intentionally false */
++		},
++		.enable_dp_aux = false,
++		.pipehandler_state = ATCPHY_PIPEHANDLER_STATE_USB4,
++	},
++	[APPLE_ATCPHY_MODE_DP] = {
++		.normal = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_DP,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_UNK100,
++			.crossbar_dp_both_pma = true,
++			.lane_mode = {ACIOPHY_LANE_MODE_DP, ACIOPHY_LANE_MODE_DP},
++			.dp_lane = {true, true},
++			.set_swap = false,
++		},
++		.swapped = {
++			.crossbar = ACIOPHY_CROSSBAR_PROTOCOL_DP,
++			.crossbar_dp_single_pma = ACIOPHY_CROSSBAR_DP_SINGLE_PMA_UNK008,
++			.crossbar_dp_both_pma = false, /* intentionally false */
++			.lane_mode = {ACIOPHY_LANE_MODE_DP, ACIOPHY_LANE_MODE_DP},
++			.dp_lane = {true, true},
++			.set_swap = false, /* intentionally false */
++		},
++		.enable_dp_aux = true,
++		.pipehandler_state = ATCPHY_PIPEHANDLER_STATE_DUMMY,
++	},
++};
++
++static const struct atcphy_dp_link_rate_configuration dp_lr_config[] = {
++	[ATCPHY_DP_LINK_RATE_RBR] = {
++		.freqinit_count_target = 0x21c,
++		.fbdivn_frac_den = 0x0,
++		.fbdivn_frac_num = 0x0,
++		.pclk_div_sel = 0x13,
++		.lfclk_ctrl = 0x5,
++		.vclk_op_divn = 0x2,
++		.plla_clkout_vreg_bypass = true,
++		.txa_ldoclk_bypass = true,
++		.txa_div2_en = true,
++	},
++	[ATCPHY_DP_LINK_RATE_HBR] = {
++		.freqinit_count_target = 0x1c2,
++		.fbdivn_frac_den = 0x3ffe,
++		.fbdivn_frac_num = 0x1fff,
++		.pclk_div_sel = 0x9,
++		.lfclk_ctrl = 0x5,
++		.vclk_op_divn = 0x2,
++		.plla_clkout_vreg_bypass = true,
++		.txa_ldoclk_bypass = true,
++		.txa_div2_en = false,
++	},
++	[ATCPHY_DP_LINK_RATE_HBR2] = {
++		.freqinit_count_target = 0x1c2,
++		.fbdivn_frac_den = 0x3ffe,
++		.fbdivn_frac_num = 0x1fff,
++		.pclk_div_sel = 0x4,
++		.lfclk_ctrl = 0x5,
++		.vclk_op_divn = 0x0,
++		.plla_clkout_vreg_bypass = true,
++		.txa_ldoclk_bypass = true,
++		.txa_div2_en = false,
++	},
++	[ATCPHY_DP_LINK_RATE_HBR3] = {
++		.freqinit_count_target = 0x2a3,
++		.fbdivn_frac_den = 0x3ffc,
++		.fbdivn_frac_num = 0x2ffd,
++		.pclk_div_sel = 0x4,
++		.lfclk_ctrl = 0x6,
++		.vclk_op_divn = 0x0,
++		.plla_clkout_vreg_bypass = false,
++		.txa_ldoclk_bypass = false,
++		.txa_div2_en = false,
++	},
++};
++
++static const struct atcphy_mode_configuration *atcphy_get_mode_config(struct apple_atcphy *atcphy,
++								      enum atcphy_mode mode)
++{
++	if (atcphy->swap_lanes)
++		return &atcphy_modes[mode].swapped;
++	else
++		return &atcphy_modes[mode].normal;
++}
++
++/* ---- NWOAS: tunables straight from the ADT (layout and offsets: m1n1 src/kboot_atc.c) ---- */
++struct nwoas_atc_tunable {
++    u32 offset : 24;
++    u32 size : 8;
++    u32 mask;
++    u32 value;
++} PACKED;
++
++static u32 nwoas_atc_tunable_count, nwoas_atc_tunable_bad;
++
++static void nwoas_atc_apply_adt(struct apple_atcphy *atcphy, const char *name, u64 base, u32 limit,
++                                bool required)
++{
++    u32 len = 0;
++    const struct nwoas_atc_tunable *t = adt_getprop(adt, atcphy->adt_node, name, &len);
++    if (!t || !len) {
++        if (required) {
++            printf("NWOAS-ATC1: tunable %s missing\n", name);
++            nwoas_atc_tunable_bad++;
++        }
++        return;
++    }
++    if (len % sizeof(*t)) {
++        printf("NWOAS-ATC1: tunable %s has length %u\n", name, len);
++        nwoas_atc_tunable_bad++;
++        return;
++    }
++    for (u32 i = 0; i < len / sizeof(*t); i++) {
++        if (t[i].size != 32 || (t[i].offset & 3) || t[i].offset + 4 > limit) {
++            printf("NWOAS-ATC1: tunable %s[%u] offset %x size %u refused\n", name, i, t[i].offset,
++                   t[i].size);
++            nwoas_atc_tunable_bad++;
++            continue;
++        }
++        mask32(base + t[i].offset, t[i].mask, t[i].value & t[i].mask);
++        nwoas_atc_tunable_count++;
++    }
++}
++
++/* port 1 of the t8103 (m1n1 src/kboot_atc.c atc_fuses_t8103_port1); reading any other fuse
++ * address raises an SError */
++static const struct {
++    u64 addr;
++    u8 bit, len;
++    u32 reg, mask;
++} nwoas_atc1_fuses[] = {
++    {0x23d2bc438, 19, 6, 0x2a38, GENMASK(6, 0)},   {0x23d2bc438, 25, 6, 0x2a38, GENMASK(23, 17)},
++    {0x23d2bc438, 31, 1, 0x2aa4, GENMASK(18, 17)}, {0x23d2bc438, 14, 5, 0x0a04, GENMASK(6, 2)},
++    {0x23d2bc43c, 0, 1, 0x2aa4, GENMASK(18, 17)},  {0x23d2bc43c, 1, 3, 0x2a20, GENMASK(16, 14)},
++    {0x23d2bc438, 7, 2, 0x222c, GENMASK(10, 9)},   {0x23d2bc438, 4, 3, 0x222c, GENMASK(14, 12)},
++    {0x23d2bc438, 12, 2, 0x22a4, GENMASK(18, 17)}, {0x23d2bc438, 9, 3, 0x2220, GENMASK(16, 14)},
++    {0x23d2bc438, 14, 4, 0x0a04, GENMASK(6, 2)},
++};
++
++/* Linux applies common-a, axi2af, common-b, then the lane tunables of the mode.  Which of m1n1's
++ * "common" groups Linux calls a / b was not checked: here every common ADT tunable goes first (in
++ * m1n1's order), then axi2af, then the fuses (per-chip calibration, so that nothing overwrites
++ * them), then the two DP lane tunables.  HYPOTHESIS as far as the order matters. */
++static void atcphy_apply_tunables(struct apple_atcphy *atcphy, enum atcphy_mode mode)
++{
++    static const struct {
++        const char *name;
++        u32 off;
++        bool required;
++    } common[] = {
++        {"tunable_ATC_FABRIC", 0x45000, true},   {"tunable_USB_ACIOPHY_TOP", 0x0, true},
++        {"tunable_AUS_CMN_SHM", 0xa00, true},    {"tunable_AUS_CMN_TOP", 0x800, true},
++        {"tunable_AUSPLL_CORE", 0x2200, true},   {"tunable_AUSPLL_TOP", 0x2000, true},
++        {"tunable_CIO3PLL_CORE", 0x2a00, true},  {"tunable_CIO3PLL_TOP", 0x2800, true},
++        {"tunable_CIO_CIO3PLL_TOP", 0x2800, false},
++    };
++    nwoas_atc_tunable_count = nwoas_atc_tunable_bad = 0;
++    for (u32 i = 0; i < ARRAY_SIZE(common); i++)
++        nwoas_atc_apply_adt(atcphy, common[i].name, atcphy->regs.core + common[i].off, 0x4000,
++                            common[i].required);
++    nwoas_atc_apply_adt(atcphy, "tunable_ATC0AXI2AF", atcphy->regs.axi2af, 0x4000, true);
++    for (u32 i = 0; i < ARRAY_SIZE(nwoas_atc1_fuses); i++) {
++        u64 v = read32(nwoas_atc1_fuses[i].addr) | ((u64)read32(nwoas_atc1_fuses[i].addr + 4) << 32);
++        v = (v >> nwoas_atc1_fuses[i].bit) & ((1ULL << nwoas_atc1_fuses[i].len) - 1);
++        mask32(atcphy->regs.core + nwoas_atc1_fuses[i].reg, nwoas_atc1_fuses[i].mask,
++               FIELD_PREP(nwoas_atc1_fuses[i].mask, v));
++    }
++    if (mode == APPLE_ATCPHY_MODE_DP) {
++        nwoas_atc_apply_adt(atcphy, "tunable_DP_LN0_AUSPMA_TX_TOP", atcphy->regs.core + 0xc000, 0x1000,
++                            true);
++        nwoas_atc_apply_adt(atcphy, "tunable_DP_LN1_AUSPMA_TX_TOP", atcphy->regs.core + 0x13000,
++                            0x1000, true);
++    }
++    printf("NWOAS-ATC1: tunables applied: %u ADT entries, %lu fuses, %u refused\n",
++           nwoas_atc_tunable_count, ARRAY_SIZE(nwoas_atc1_fuses), nwoas_atc_tunable_bad);
++}
++
++
++static int atcphy_power_on(struct apple_atcphy *atcphy)
++{
++	u32 reg;
++	int ret;
++
++	atcphy_usb2_power_on(atcphy);
++
++	core_set32(atcphy, ATCPHY_MISC, ATCPHY_MISC_RESET_N);
++
++	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_SMALL);
++	ret = readl_poll_timeout(atcphy->regs.core + ATCPHY_POWER_STAT, reg,
++				 reg & ATCPHY_POWER_SLEEP_SMALL, 100, 100000);
++	if (ret) {
++		dev_err(atcphy->dev, "failed to wakeup atcphy \"small\"\n");
++		return ret;
++	}
++
++	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_BIG);
++	ret = readl_poll_timeout(atcphy->regs.core + ATCPHY_POWER_STAT, reg,
++				 reg & ATCPHY_POWER_SLEEP_BIG, 100, 100000);
++	if (ret) {
++		dev_err(atcphy->dev, "failed to wakeup atcphy \"big\"\n");
++		return ret;
++	}
++
++	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
++	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
++
++	return 0;
++}
++
++static void atcphy_enable_dp_aux(struct apple_atcphy *atcphy)
++{
++	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTXPHY_PMA_LANE_RESET_N);
++	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTXPHY_PMA_LANE_RESET_N_OV);
++
++	core_mask32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPRX_PCLK_SELECT,
++		    FIELD_PREP(DPRX_PCLK_SELECT, 1));
++	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPRX_PCLK_ENABLE);
++
++	core_mask32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTX_PCLK1_SELECT,
++		    FIELD_PREP(DPTX_PCLK1_SELECT, 1));
++	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTX_PCLK1_ENABLE);
++
++	core_mask32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTX_PCLK2_SELECT,
++		    FIELD_PREP(DPTX_PCLK2_SELECT, 1));
++	core_set32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTX_PCLK2_ENABLE);
++
++	core_set32(atcphy, ACIOPHY_PLL_COMMON_CTRL,
++		   ACIOPHY_PLL_WAIT_FOR_CMN_READY_BEFORE_RESET_EXIT);
++
++	set32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_AUX_CLAMP_EN);
++	set32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_SLEEP_B_SML_IN);
++	udelay(10);
++	set32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_SLEEP_B_BIG_IN);
++	udelay(10);
++	clear32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_AUX_CLAMP_EN);
++	clear32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_AUX_PWN_DOWN);
++	clear32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_TXTERM_CODEMSB);
++	mask32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_TXTERM_CODE,
++	       FIELD_PREP(LPDPTX_TXTERM_CODE, 0x16));
++
++	set32(atcphy->regs.lpdptx + LPDPTX_AUX_CFG_BLK_AUX_LDO_CTRL, 0x1c00);
++	mask32(atcphy->regs.lpdptx + LPDPTX_AUX_SHM_CFG_BLK_AUX_CTRL_REG1, LPDPTX_CFG_PMA_PHYS_ADJ,
++	       FIELD_PREP(LPDPTX_CFG_PMA_PHYS_ADJ, 5));
++	set32(atcphy->regs.lpdptx + LPDPTX_AUX_SHM_CFG_BLK_AUX_CTRL_REG1,
++	      LPDPTX_CFG_PMA_PHYS_ADJ_OV);
++
++	clear32(atcphy->regs.lpdptx + LPDPTX_AUX_CFG_BLK_AUX_MARGIN,
++		LPDPTX_MARGIN_RCAL_RXOFFSET_EN);
++
++	clear32(atcphy->regs.lpdptx + LPDPTX_AUX_CFG_BLK_AUX_CTRL, LPDPTX_BLK_AUX_CTRL_PWRDN);
++	set32(atcphy->regs.lpdptx + LPDPTX_AUX_SHM_CFG_BLK_AUX_CTRL_REG0,
++	      LPDPTX_CFG_PMA_AUX_SEL_LF_DATA);
++	mask32(atcphy->regs.lpdptx + LPDPTX_AUX_CFG_BLK_AUX_CTRL, LPDPTX_BLK_AUX_RXOFFSET,
++	       FIELD_PREP(LPDPTX_BLK_AUX_RXOFFSET, 3));
++
++	mask32(atcphy->regs.lpdptx + LPDPTX_AUX_CFG_BLK_AUX_MARGIN, LPDPTX_AUX_MARGIN_RCAL_TXSWING,
++	       FIELD_PREP(LPDPTX_AUX_MARGIN_RCAL_TXSWING, 12));
++
++	atcphy->dp_link_rate = -1;
++}
++
++static void atcphy_disable_dp_aux(struct apple_atcphy *atcphy)
++{
++	set32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_AUX_PWN_DOWN);
++	set32(atcphy->regs.lpdptx + LPDPTX_AUX_CFG_BLK_AUX_CTRL, LPDPTX_BLK_AUX_CTRL_PWRDN);
++	set32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_AUX_CLAMP_EN);
++	clear32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_SLEEP_B_SML_IN);
++	udelay(10);
++	clear32(atcphy->regs.lpdptx + LPDPTX_AUX_CONTROL, LPDPTX_SLEEP_B_BIG_IN);
++	udelay(10);
++
++	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTXPHY_PMA_LANE_RESET_N);
++	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPRX_PCLK_ENABLE);
++	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTX_PCLK1_ENABLE);
++	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DPTX_PCLK2_ENABLE);
++}
++
++static int atcphy_power_off(struct apple_atcphy *atcphy)
++{
++	u32 reg;
++	int ret;
++
++	atcphy_disable_dp_aux(atcphy);
++
++	/* Enable all reset lines */
++	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
++	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_CLAMP_EN);
++	core_clear32(atcphy, ATCPHY_MISC, ATCPHY_MISC_RESET_N | ATCPHY_MISC_LANE_SWAP);
++	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_APB_RESET_N);
++
++	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_BIG);
++	ret = readl_poll_timeout(atcphy->regs.core + ATCPHY_POWER_STAT, reg,
++				 !(reg & ATCPHY_POWER_SLEEP_BIG), 10, 1000);
++	if (ret) {
++		dev_err(atcphy->dev, "Failed to sleep atcphy \"big\"\n");
++		return ret;
++	}
++
++	core_clear32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_SLEEP_SMALL);
++	ret = readl_poll_timeout(atcphy->regs.core + ATCPHY_POWER_STAT, reg,
++				 !(reg & ATCPHY_POWER_SLEEP_SMALL), 10, 1000);
++	if (ret) {
++		dev_err(atcphy->dev, "Failed to sleep atcphy \"small\"\n");
++		return ret;
++	}
++
++	return 0;
++}
++
++static void atcphy_configure_lanes(struct apple_atcphy *atcphy, enum atcphy_mode mode)
++{
++	const struct atcphy_mode_configuration *mode_cfg = atcphy_get_mode_config(atcphy, mode);
++
++	core_mask32(atcphy, ACIOPHY_LANE_MODE, ACIOPHY_LANE_MODE_RX0,
++		    FIELD_PREP(ACIOPHY_LANE_MODE_RX0, mode_cfg->lane_mode[0]));
++	core_mask32(atcphy, ACIOPHY_LANE_MODE, ACIOPHY_LANE_MODE_TX0,
++		    FIELD_PREP(ACIOPHY_LANE_MODE_TX0, mode_cfg->lane_mode[0]));
++	core_mask32(atcphy, ACIOPHY_LANE_MODE, ACIOPHY_LANE_MODE_RX1,
++		    FIELD_PREP(ACIOPHY_LANE_MODE_RX1, mode_cfg->lane_mode[1]));
++	core_mask32(atcphy, ACIOPHY_LANE_MODE, ACIOPHY_LANE_MODE_TX1,
++		    FIELD_PREP(ACIOPHY_LANE_MODE_TX1, mode_cfg->lane_mode[1]));
++	core_mask32(atcphy, ACIOPHY_CROSSBAR, ACIOPHY_CROSSBAR_PROTOCOL,
++		    FIELD_PREP(ACIOPHY_CROSSBAR_PROTOCOL, mode_cfg->crossbar));
++
++	if (mode_cfg->set_swap)
++		core_set32(atcphy, ATCPHY_MISC, ATCPHY_MISC_LANE_SWAP);
++	else
++		core_clear32(atcphy, ATCPHY_MISC, ATCPHY_MISC_LANE_SWAP);
++
++	core_mask32(atcphy, ACIOPHY_CROSSBAR, ACIOPHY_CROSSBAR_DP_SINGLE_PMA,
++		    FIELD_PREP(ACIOPHY_CROSSBAR_DP_SINGLE_PMA, mode_cfg->crossbar_dp_single_pma));
++	if (mode_cfg->crossbar_dp_both_pma)
++		core_set32(atcphy, ACIOPHY_CROSSBAR, ACIOPHY_CROSSBAR_DP_BOTH_PMA);
++	else
++		core_clear32(atcphy, ACIOPHY_CROSSBAR, ACIOPHY_CROSSBAR_DP_BOTH_PMA);
++
++	if (mode_cfg->dp_lane[0]) {
++		core_set32(atcphy, LN0_AUSPMA_RX_TOP + LN_AUSPMA_RX_TOP_PMAFSM,
++			   LN_AUSPMA_RX_TOP_PMAFSM_PCS_OV);
++		udelay(10);
++		core_clear32(atcphy, LN0_AUSPMA_RX_TOP + LN_AUSPMA_RX_TOP_PMAFSM,
++			     LN_AUSPMA_RX_TOP_PMAFSM_PCS_REQ);
++	} else {
++		core_clear32(atcphy, LN0_AUSPMA_RX_TOP + LN_AUSPMA_RX_TOP_PMAFSM,
++			     LN_AUSPMA_RX_TOP_PMAFSM_PCS_OV);
++		udelay(10);
++	}
++
++	if (mode_cfg->dp_lane[1]) {
++		core_set32(atcphy, LN1_AUSPMA_RX_TOP + LN_AUSPMA_RX_TOP_PMAFSM,
++			   LN_AUSPMA_RX_TOP_PMAFSM_PCS_OV);
++		udelay(10);
++		core_clear32(atcphy, LN1_AUSPMA_RX_TOP + LN_AUSPMA_RX_TOP_PMAFSM,
++			     LN_AUSPMA_RX_TOP_PMAFSM_PCS_REQ);
++	} else {
++		core_clear32(atcphy, LN1_AUSPMA_RX_TOP + LN_AUSPMA_RX_TOP_PMAFSM,
++			     LN_AUSPMA_RX_TOP_PMAFSM_PCS_OV);
++		udelay(10);
++	}
++}
++
++static int atcphy_configure(struct apple_atcphy *atcphy, enum atcphy_mode mode)
++{
++	int ret = 0;
++
++	lockdep_assert_held(&atcphy->lock);
++
++	if (mode == APPLE_ATCPHY_MODE_OFF) {
++		ret = atcphy_power_off(atcphy);
++		atcphy->mode = mode;
++		return ret;
++	}
++
++	ret = atcphy_power_on(atcphy);
++	if (ret)
++		return ret;
++
++	atcphy_apply_tunables(atcphy, mode);
++
++	core_set32(atcphy, AUSPLL_FSM_CTRL, 0x1fe000);
++	core_set32(atcphy, AUSPLL_APB_CMD_OVERRIDE, AUSPLL_APB_CMD_OVERRIDE_UNK28);
++
++	set32(atcphy->regs.core + ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_SMALL_OV);
++	udelay(10);
++	set32(atcphy->regs.core + ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_BIG_OV);
++	udelay(10);
++	set32(atcphy->regs.core + ACIOPHY_CFG0, ACIOPHY_CFG0_COMMON_CLAMP_OV);
++	udelay(10);
++
++	mask32(atcphy->regs.core + ACIOPHY_SLEEP_CTRL, ACIOPHY_SLEEP_CTRL_TX_SMALL_OV,
++	       FIELD_PREP(ACIOPHY_SLEEP_CTRL_TX_SMALL_OV, 3));
++	udelay(10);
++	mask32(atcphy->regs.core + ACIOPHY_SLEEP_CTRL, ACIOPHY_SLEEP_CTRL_TX_BIG_OV,
++	       FIELD_PREP(ACIOPHY_SLEEP_CTRL_TX_BIG_OV, 3));
++	udelay(10);
++	mask32(atcphy->regs.core + ACIOPHY_SLEEP_CTRL, ACIOPHY_SLEEP_CTRL_TX_CLAMP_OV,
++	       FIELD_PREP(ACIOPHY_SLEEP_CTRL_TX_CLAMP_OV, 3));
++	udelay(10);
++
++	mask32(atcphy->regs.core + ACIOPHY_CFG0, ACIOPHY_CFG0_RX_BIG_OV,
++	       FIELD_PREP(ACIOPHY_CFG0_RX_BIG_OV, 3));
++	udelay(10);
++	mask32(atcphy->regs.core + ACIOPHY_CFG0, ACIOPHY_CFG0_RX_SMALL_OV,
++	       FIELD_PREP(ACIOPHY_CFG0_RX_SMALL_OV, 3));
++	udelay(10);
++	mask32(atcphy->regs.core + ACIOPHY_CFG0, ACIOPHY_CFG0_RX_CLAMP_OV,
++	       FIELD_PREP(ACIOPHY_CFG0_RX_CLAMP_OV, 3));
++	udelay(10);
++
++	/* Setup AUX channel if DP altmode is requested */
++	if (atcphy_modes[mode].enable_dp_aux)
++		atcphy_enable_dp_aux(atcphy);
++
++	/* Enable clocks and configure lanes */
++	core_set32(atcphy, CIO3PLL_CLK_CTRL, CIO3PLL_CLK_PCLK_EN);
++	core_set32(atcphy, CIO3PLL_CLK_CTRL, CIO3PLL_CLK_REFCLK_EN);
++	atcphy_configure_lanes(atcphy, mode);
++
++	/* Take the USB3 PHY out of reset */
++	core_set32(atcphy, ATCPHY_POWER_CTRL, ATCPHY_POWER_PHY_RESET_N);
++
++	atcphy->mode = mode;
++
++	return 0;
++}
++
++static int atcphy_dp_configure_lane(struct apple_atcphy *atcphy, enum atcphy_lane lane,
++				    const struct atcphy_dp_link_rate_configuration *cfg)
++{
++	u64 tx_shm, rx_shm, rx_top; /* NWOAS: u64 MMIO addresses */
++	unsigned int tx_cal_code;
++
++	lockdep_assert_held(&atcphy->lock);
++
++	switch (lane) {
++	case APPLE_ATCPHY_LANE_0:
++		tx_shm = atcphy->regs.core + LN0_AUSPMA_TX_SHM;
++		rx_shm = atcphy->regs.core + LN0_AUSPMA_RX_SHM;
++		rx_top = atcphy->regs.core + LN0_AUSPMA_RX_TOP;
++		break;
++	case APPLE_ATCPHY_LANE_1:
++		tx_shm = atcphy->regs.core + LN1_AUSPMA_TX_SHM;
++		rx_shm = atcphy->regs.core + LN1_AUSPMA_RX_SHM;
++		rx_top = atcphy->regs.core + LN1_AUSPMA_RX_TOP;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_EN_SML);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_EN_SML_OV);
++	udelay(10);
++
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_EN_BIG);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_EN_BIG_OV);
++	udelay(10);
++
++	if (cfg->txa_ldoclk_bypass) {
++		set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_SML);
++		set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_SML_OV);
++		udelay(10);
++
++		set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_BIG);
++		set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_BIG_OV);
++		udelay(10);
++	} else {
++		clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_SML);
++		clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_SML_OV);
++		udelay(10);
++
++		clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_BIG);
++		clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_LDOCLK, LN_LDOCLK_BYPASS_BIG_OV);
++		udelay(10);
++	}
++
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG0, LN_BYTECLK_RESET_SYNC_SEL_OV);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG0, LN_BYTECLK_RESET_SYNC_EN);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG0, LN_BYTECLK_RESET_SYNC_EN_OV);
++	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG0, LN_BYTECLK_RESET_SYNC_CLR);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG0, LN_BYTECLK_RESET_SYNC_CLR_OV);
++
++	if (cfg->txa_div2_en)
++		set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_DIV2_EN);
++	else
++		clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_DIV2_EN);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_DIV2_EN_OV);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_CLK_EN);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_CLK_EN_OV);
++	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_DIV2_RESET);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_CFG_MAIN_REG1, LN_TXA_DIV2_RESET_OV);
++
++	mask32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG0, LN_TXA_CAL_CTRL_BASE,
++	       FIELD_PREP(LN_TXA_CAL_CTRL_BASE, 0xf));
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG0, LN_TXA_CAL_CTRL_BASE_OV);
++
++	tx_cal_code = FIELD_GET(AUS_UNK_A20_TX_CAL_CODE, readl(atcphy->regs.core + AUS_UNK_A20));
++	mask32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG0, LN_TXA_CAL_CTRL,
++	       FIELD_PREP(LN_TXA_CAL_CTRL, (1 << tx_cal_code) - 1));
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG0, LN_TXA_CAL_CTRL_OV);
++
++	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG2, LN_TXA_MARGIN);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG2, LN_TXA_MARGIN_OV);
++	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG2, LN_TXA_MARGIN_2R);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG2, LN_TXA_MARGIN_2R_OV);
++
++	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG3, LN_TXA_MARGIN_POST);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG3, LN_TXA_MARGIN_POST_OV);
++	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG3, LN_TXA_MARGIN_POST_2R);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG3, LN_TXA_MARGIN_POST_2R_OV);
++	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG3, LN_TXA_MARGIN_POST_4R);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG3, LN_TXA_MARGIN_POST_4R_OV);
++	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG3, LN_TXA_MARGIN_PRE);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG3, LN_TXA_MARGIN_PRE_OV);
++	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG3, LN_TXA_MARGIN_PRE_2R);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG3, LN_TXA_MARGIN_PRE_2R_OV);
++	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG3, LN_TXA_MARGIN_PRE_4R);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG3, LN_TXA_MARGIN_PRE_4R_OV);
++
++	clear32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG0, LN_TXA_HIZ);
++	set32(tx_shm + LN_AUSPMA_TX_SHM_TXA_IMP_REG0, LN_TXA_HIZ_OV);
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_AFE_CTRL1, LN_RX_DIV20_RESET_N);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_AFE_CTRL1, LN_RX_DIV20_RESET_N_OV);
++	udelay(10);
++
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_AFE_CTRL1, LN_RX_DIV20_RESET_N);
++
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_BYTECLK_RESET_SYNC_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_BYTECLK_RESET_SYNC_EN_OV);
++
++	mask32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_SAVOS_CTRL16, LN_TX_CAL_CODE,
++	       FIELD_PREP(LN_TX_CAL_CODE, tx_cal_code));
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_SAVOS_CTRL16, LN_TX_CAL_CODE_OV);
++
++	mask32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_CLK_DLY_CTRL_TAPGEN,
++	       FIELD_PREP(LN_TX_CLK_DLY_CTRL_TAPGEN, 3));
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL10, LN_DTVREG_ADJUST);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL13, LN_DTVREG_ADJUST_OV);
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_SAVOS_CTRL16, LN_RXTERM_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_SAVOS_CTRL16, LN_RXTERM_EN_OV);
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_TEST_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_TEST_EN_OV);
++
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_TEST_RXLPBKDT_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_TEST_RXLPBKDT_EN_OV);
++	mask32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_LPBKIN_DATA,
++	       FIELD_PREP(LN_VREF_LPBKIN_DATA, 3));
++	mask32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_BIAS_SEL,
++	       FIELD_PREP(LN_VREF_BIAS_SEL, 2));
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_BIAS_SEL_OV);
++	mask32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_ADJUST_GRAY,
++	       FIELD_PREP(LN_VREF_ADJUST_GRAY, 0x18));
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_ADJUST_GRAY_OV);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_EN_OV);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_BOOST_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_BOOST_EN_OV);
++	udelay(10);
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_BOOST_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_VREF_CTRL22, LN_VREF_BOOST_EN_OV);
++	udelay(10);
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL13, LN_TX_PRE_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL13, LN_TX_PRE_EN_OV);
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL13, LN_TX_PST1_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL13, LN_TX_PST1_EN_OV);
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_PBIAS_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_PBIAS_EN_OV);
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_SAVOS_CTRL16, LN_RXTERM_PULLUP_LEAK_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_SAVOS_CTRL16, LN_RXTERM_PULLUP_LEAK_EN_OV);
++
++	set32(rx_top + LN_AUSPMA_RX_TOP_TJ_CFG_RX_TXMODE, LN_RX_TXMODE);
++
++	if (cfg->txa_div2_en)
++		set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_CLK_DIV2_EN);
++	else
++		clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_CLK_DIV2_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_CLK_DIV2_EN_OV);
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_CLK_DIV2_RST);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_CLK_DIV2_RST_OV);
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_HRCLK_SEL);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_HRCLK_SEL_OV);
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL17, LN_TX_MARGIN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL17, LN_TX_MARGIN_OV);
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL17, LN_TX_MARGIN_LSB);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL17, LN_TX_MARGIN_LSB_OV);
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL17, LN_TX_MARGIN_P1);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL17, LN_TX_MARGIN_P1_OV);
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL17, LN_TX_MARGIN_P1_LSB);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL17, LN_TX_MARGIN_P1_LSB_OV);
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18, LN_TX_P1_CODE);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18, LN_TX_P1_CODE_OV);
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18, LN_TX_P1_LSB_CODE);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18, LN_TX_P1_LSB_CODE_OV);
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18, LN_TX_MARGIN_PRE);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18, LN_TX_MARGIN_PRE_OV);
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18, LN_TX_MARGIN_PRE_LSB);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18, LN_TX_MARGIN_PRE_LSB_OV);
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18, LN_TX_PRE_LSB_CODE);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18, LN_TX_PRE_LSB_CODE_OV);
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18, LN_TX_PRE_CODE);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TX_CTRL18, LN_TX_PRE_CODE_OV);
++
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11, LN_DTVREG_SML_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11, LN_DTVREG_SML_EN_OV);
++	udelay(10);
++
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11, LN_DTVREG_BIG_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL11, LN_DTVREG_BIG_EN_OV);
++	udelay(10);
++
++	mask32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL10, LN_DTVREG_ADJUST,
++	       FIELD_PREP(LN_DTVREG_ADJUST, 0xa));
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL13, LN_DTVREG_ADJUST_OV);
++	udelay(10);
++
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_TERM_CTRL19, LN_TX_EN_OV);
++	udelay(10);
++
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_CTLE_CTRL0, LN_TX_CLK_EN);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_CTLE_CTRL0, LN_TX_CLK_EN_OV);
++
++	clear32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_BYTECLK_RESET_SYNC_CLR);
++	set32(rx_shm + LN_AUSPMA_RX_SHM_TJ_RXA_DFE_CTRL12, LN_TX_BYTECLK_RESET_SYNC_CLR_OV);
++
++	return 0;
++}
++
++static int atcphy_auspll_apb_command(struct apple_atcphy *atcphy, u32 command)
++{
++	int ret;
++	u32 reg;
++
++	reg = readl(atcphy->regs.core + AUSPLL_APB_CMD_OVERRIDE);
++	reg &= ~AUSPLL_APB_CMD_OVERRIDE_CMD;
++	reg |= FIELD_PREP(AUSPLL_APB_CMD_OVERRIDE_CMD, command);
++	reg |= AUSPLL_APB_CMD_OVERRIDE_REQ;
++	reg |= AUSPLL_APB_CMD_OVERRIDE_UNK28;
++	writel(reg, atcphy->regs.core + AUSPLL_APB_CMD_OVERRIDE);
++
++	ret = readl_poll_timeout(atcphy->regs.core + AUSPLL_APB_CMD_OVERRIDE, reg,
++				 (reg & AUSPLL_APB_CMD_OVERRIDE_ACK), 10, 10000);
++	if (ret)
++		dev_warn(atcphy->dev, "AUSPLL APB command was not acked\n");
++
++	core_clear32(atcphy, AUSPLL_APB_CMD_OVERRIDE, AUSPLL_APB_CMD_OVERRIDE_REQ);
++
++	return 0;
++}
++
++static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_rate lr)
++{
++	const struct atcphy_dp_link_rate_configuration *cfg;
++	const struct atcphy_mode_configuration *mode_cfg;
++	int ret;
++	u32 reg;
++
++	guard(mutex)(&atcphy->lock);
++	mode_cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
++	cfg = &dp_lr_config[lr];
++
++	if (atcphy->dp_link_rate == lr)
++		return 0;
++
++	ret = readl_poll_timeout(atcphy->regs.core + ACIOPHY_CMN_SHM_STS_REG0, reg,
++				 (reg & ACIOPHY_CMN_SHM_STS_REG0_CMD_READY), 10, 10000);
++	if (ret) {
++		dev_err(atcphy->dev, "ACIOPHY_CMN_SHM_STS_REG0_CMD_READY not set.\n");
++		return ret;
++	}
++
++	core_clear32(atcphy, AUSPLL_FREQ_CFG, AUSPLL_FREQ_REFCLK);
++
++	core_mask32(atcphy, AUSPLL_FREQ_DESC_A, AUSPLL_FD_FREQ_COUNT_TARGET,
++		    FIELD_PREP(AUSPLL_FD_FREQ_COUNT_TARGET, cfg->freqinit_count_target));
++	core_clear32(atcphy, AUSPLL_FREQ_DESC_A, AUSPLL_FD_FBDIVN_HALF);
++	core_clear32(atcphy, AUSPLL_FREQ_DESC_A, AUSPLL_FD_REV_DIVN);
++	core_mask32(atcphy, AUSPLL_FREQ_DESC_A, AUSPLL_FD_KI_MAN, FIELD_PREP(AUSPLL_FD_KI_MAN, 8));
++	core_mask32(atcphy, AUSPLL_FREQ_DESC_A, AUSPLL_FD_KI_EXP, FIELD_PREP(AUSPLL_FD_KI_EXP, 3));
++	core_mask32(atcphy, AUSPLL_FREQ_DESC_A, AUSPLL_FD_KP_MAN, FIELD_PREP(AUSPLL_FD_KP_MAN, 8));
++	core_mask32(atcphy, AUSPLL_FREQ_DESC_A, AUSPLL_FD_KP_EXP, FIELD_PREP(AUSPLL_FD_KP_EXP, 7));
++	core_clear32(atcphy, AUSPLL_FREQ_DESC_A, AUSPLL_FD_KPKI_SCALE_HBW);
++
++	core_mask32(atcphy, AUSPLL_FREQ_DESC_B, AUSPLL_FD_FBDIVN_FRAC_DEN,
++		    FIELD_PREP(AUSPLL_FD_FBDIVN_FRAC_DEN, cfg->fbdivn_frac_den));
++	core_mask32(atcphy, AUSPLL_FREQ_DESC_B, AUSPLL_FD_FBDIVN_FRAC_NUM,
++		    FIELD_PREP(AUSPLL_FD_FBDIVN_FRAC_NUM, cfg->fbdivn_frac_num));
++
++	core_clear32(atcphy, AUSPLL_FREQ_DESC_C, AUSPLL_FD_SDM_SSC_STEP);
++	core_clear32(atcphy, AUSPLL_FREQ_DESC_C, AUSPLL_FD_SDM_SSC_EN);
++	core_mask32(atcphy, AUSPLL_FREQ_DESC_C, AUSPLL_FD_PCLK_DIV_SEL,
++		    FIELD_PREP(AUSPLL_FD_PCLK_DIV_SEL, cfg->pclk_div_sel));
++	core_mask32(atcphy, AUSPLL_FREQ_DESC_C, AUSPLL_FD_LFSDM_DIV,
++		    FIELD_PREP(AUSPLL_FD_LFSDM_DIV, 1));
++	core_mask32(atcphy, AUSPLL_FREQ_DESC_C, AUSPLL_FD_LFCLK_CTRL,
++		    FIELD_PREP(AUSPLL_FD_LFCLK_CTRL, cfg->lfclk_ctrl));
++	core_mask32(atcphy, AUSPLL_FREQ_DESC_C, AUSPLL_FD_VCLK_OP_DIVN,
++		    FIELD_PREP(AUSPLL_FD_VCLK_OP_DIVN, cfg->vclk_op_divn));
++	core_set32(atcphy, AUSPLL_FREQ_DESC_C, AUSPLL_FD_VCLK_PRE_DIVN);
++
++	core_mask32(atcphy, AUSPLL_CLKOUT_DIV, AUSPLL_CLKOUT_PLLA_REFBUFCLK_DI,
++		    FIELD_PREP(AUSPLL_CLKOUT_PLLA_REFBUFCLK_DI, 7));
++
++	if (cfg->plla_clkout_vreg_bypass)
++		core_set32(atcphy, AUSPLL_CLKOUT_DTC_VREG, AUSPLL_DTC_VREG_BYPASS);
++	else
++		core_clear32(atcphy, AUSPLL_CLKOUT_DTC_VREG, AUSPLL_DTC_VREG_BYPASS);
++
++	core_set32(atcphy, AUSPLL_BGR, AUSPLL_BGR_CTRL_AVAIL);
++
++	core_set32(atcphy, AUSPLL_CLKOUT_MASTER, AUSPLL_CLKOUT_MASTER_PCLK_DRVR_EN);
++	core_set32(atcphy, AUSPLL_CLKOUT_MASTER, AUSPLL_CLKOUT_MASTER_PCLK2_DRVR_EN);
++	core_set32(atcphy, AUSPLL_CLKOUT_MASTER, AUSPLL_CLKOUT_MASTER_REFBUFCLK_DRVR_EN);
++
++	ret = atcphy_auspll_apb_command(atcphy, 0);
++	if (ret)
++		return ret;
++
++	ret = readl_poll_timeout(atcphy->regs.core + ACIOPHY_DP_PCLK_STAT, reg,
++				 (reg & ACIOPHY_AUSPLL_LOCK), 10, 10000);
++	if (ret) {
++		dev_err(atcphy->dev, "ACIOPHY_DP_PCLK did not lock.\n");
++		return ret;
++	}
++
++	ret = atcphy_auspll_apb_command(atcphy, 0x2800);
++	if (ret)
++		return ret;
++
++	if (mode_cfg->dp_lane[0]) {
++		ret = atcphy_dp_configure_lane(atcphy, APPLE_ATCPHY_LANE_0, cfg);
++		if (ret)
++			return ret;
++	}
++
++	if (mode_cfg->dp_lane[1]) {
++		ret = atcphy_dp_configure_lane(atcphy, APPLE_ATCPHY_LANE_1, cfg);
++		if (ret)
++			return ret;
++	}
++
++	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DP_PMA_BYTECLK_RESET);
++	core_clear32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0, DP_MAC_DIV20_CLK_SEL);
++
++	atcphy->dp_link_rate = lr;
++	return 0;
++}
++
++/* ---- NWOAS entry points ---- */
++#define NWOAS_ATC1_CORE     0x503000000UL
++#define NWOAS_ATC1_LPDPTX   0x503050000UL
++#define NWOAS_ATC1_AXI2AF   0x500000000UL
++#define NWOAS_ATC1_USB2PHY  0x502a90000UL
++#define NWOAS_ATC1_PIPE     0x502a84000UL
++
++static struct apple_atcphy nwoas_atc1;
++static bool nwoas_atc1_up;
++
++void nwoas_atcphy_dump(const char *tag)
++{
++    u64 c = NWOAS_ATC1_CORE;
++    printf("NWOAS-ATC1: %s LANE_MODE=%x CROSSBAR=%x POWER_CTRL=%x POWER_STAT=%x MISC=%x "
++           "DP_PCLK_STAT=%x CMN_STS=%x\n",
++           tag, read32(c + ACIOPHY_LANE_MODE), read32(c + ACIOPHY_CROSSBAR),
++           read32(c + ATCPHY_POWER_CTRL), read32(c + ATCPHY_POWER_STAT), read32(c + ATCPHY_MISC),
++           read32(c + ACIOPHY_DP_PCLK_STAT), read32(c + ACIOPHY_CMN_SHM_STS_REG0));
++}
++
++/* Power the PHY of port 1 up in DisplayPort-only mode (4 lanes = pin assignment C/E) with the AUX
++ * channel.  flipped = plug orientation of the CD3217 Status bit 4.  0 = done. */
++int nwoas_atcphy_dp_init(const char *adt_path, bool flipped)
++{
++    int path[8];
++    u64 base = 0;
++    int node = adt_path_offset_trace(adt, adt_path, path);
++
++    /* ADT reg[3] of atc-phy<n> is the core block; only port 1 is ever accepted */
++    if (node < 0 || !adt_is_compatible(adt, node, "atc-phy,t8103") ||
++        adt_get_reg(adt, path, "reg", 3, &base, NULL) < 0 || base != NWOAS_ATC1_CORE) {
++        printf("NWOAS-ATC1: REFUSED %s (core %lx): only ATC PHY 1 of a t8103 is handled\n", adt_path,
++               base);
++        return -1;
++    }
++    memset(&nwoas_atc1, 0, sizeof(nwoas_atc1));
++    nwoas_atc1.adt_node = node;
++    nwoas_atc1.regs.core = NWOAS_ATC1_CORE;
++    nwoas_atc1.regs.lpdptx = NWOAS_ATC1_LPDPTX;
++    nwoas_atc1.regs.axi2af = NWOAS_ATC1_AXI2AF;
++    nwoas_atc1.regs.usb2phy = NWOAS_ATC1_USB2PHY;
++    nwoas_atc1.regs.pipehandler = NWOAS_ATC1_PIPE;
++    nwoas_atc1.swap_lanes = flipped;
++    nwoas_atc1.dp_link_rate = -1;
++    nwoas_atc1.mode = APPLE_ATCPHY_MODE_OFF;
++    nwoas_atcphy_dump("before");
++    int ret = atcphy_configure(&nwoas_atc1, APPLE_ATCPHY_MODE_DP);
++    nwoas_atcphy_dump("after configure(DP)");
++    printf("NWOAS-ATC1: DP mode %s (flipped=%d, ret=%d)\n", ret ? "FAIL" : "PASS", flipped, ret);
++    nwoas_atc1_up = !ret;
++    return ret;
++}
++
++/* Link rate callback of the DCP DP port service: 1620 / 2700 / 5400 / 8100 (Mbit/s per lane), 0 = none */
++int nwoas_atcphy_dp_set_rate(u32 mbps)
++{
++    enum atcphy_dp_link_rate lr;
++
++    if (!nwoas_atc1_up)
++        return -1;
++    switch (mbps) {
++        case 0:
++            return 0;
++        case 1620:
++            lr = ATCPHY_DP_LINK_RATE_RBR;
++            break;
++        case 2700:
++            lr = ATCPHY_DP_LINK_RATE_HBR;
++            break;
++        case 5400:
++            lr = ATCPHY_DP_LINK_RATE_HBR2;
++            break;
++        case 8100:
++            lr = ATCPHY_DP_LINK_RATE_HBR3;
++            break;
++        default:
++            printf("NWOAS-ATC1: link rate %u refused\n", mbps);
++            return -1;
++    }
++    int ret = atcphy_dp_configure(&nwoas_atc1, lr);
++    printf("NWOAS-ATC1: link rate %u Mbit/s %s (ret=%d) DP_PCLK_STAT=%x\n", mbps, ret ? "FAIL" : "PASS",
++           ret, read32(NWOAS_ATC1_CORE + ACIOPHY_DP_PCLK_STAT));
++    return ret;
++}
++
++int nwoas_atcphy_dp_off(void)
++{
++    if (!nwoas_atc1_up)
++        return 0;
++    nwoas_atc1_up = false;
++    int ret = atcphy_configure(&nwoas_atc1, APPLE_ATCPHY_MODE_OFF);
++    nwoas_atcphy_dump("after off");
++    return ret;
++}
++
++
++/* ---- NWOAS: display crossbar of port 1 (atc1-dpxbar): dispext0,0 (dcpext) -> the ATC DP PHY ----
++ * Register names and the order of the enable sequence follow the Asahi Linux driver
++ * drivers/mux/apple-display-crossbar.c (apple_dpxbar_set, t8103 variant; SPDX "GPL-2.0-only OR MIT",
++ * Copyright (C) Asahi Linux Contributors, Author: Sven Peter), used under the MIT option; written
++ * anew for the one fixed route this board needs. */
++#define NWOAS_ATC1_DPXBAR      0x503030000UL
++#define XB_FIFO_WR_DPTX_CLK_EN 0x000
++#define XB_FIFO_WR_N_CLK_EN    0x004
++#define XB_FIFO_WR_UNK_EN      0x008
++#define XB_FIFO_RD_PCLK1_EN    0x020
++#define XB_FIFO_RD_N_CLK_EN    0x028
++#define XB_FIFO_RD_UNK_EN      0x02c
++#define XB_OUT_PCLK1_EN        0x040
++#define XB_OUT_N_CLK_EN        0x048
++#define XB_OUT_UNK_EN          0x04c
++#define XB_DISPEXT_EN          0x050
++#define XB_MUX_CTRL            0x060
++#define XB_MUX_DPPHY_SEL       (GENMASK(23, 20) | GENMASK(11, 8))
++#define XB_ATC_EN              0x070
++#define XB_UNK_TUNABLE         0xc00
++#define XB_ATC_DPPHY           BIT(8)
++
++static bool nwoas_dpxbar_selected;
++
++int nwoas_dpxbar_select(bool enable)
++{
++    u64 x = NWOAS_ATC1_DPXBAR;
++    const u32 src = BIT(0), src_en = BIT(0); /* state 0 = dispext0,0 */
++    int path[8];
++    u64 base = 0;
++
++    if (adt_path_offset_trace(adt, "/arm-io/atc1-dpxbar", path) < 0 ||
++        adt_get_reg(adt, path, "reg", 0, &base, NULL) < 0 || base != x) {
++        printf("NWOAS-ATC1: dpxbar REFUSED (ADT base %lx)\n", base);
++        return -1;
++    }
++    printf("NWOAS-ATC1: dpxbar before: MUX_CTRL=%x ATC_EN=%x DISPEXT_EN=%x\n", read32(x + XB_MUX_CTRL),
++           read32(x + XB_ATC_EN), read32(x + XB_DISPEXT_EN));
++    write32(x + XB_UNK_TUNABLE, 0); /* t8103 */
++    /* gate the output towards the PHY */
++    set32(x + XB_OUT_N_CLK_EN, XB_ATC_DPPHY);
++    clear32(x + XB_OUT_UNK_EN, XB_ATC_DPPHY);
++    clear32(x + XB_OUT_PCLK1_EN, XB_ATC_DPPHY);
++    clear32(x + XB_ATC_EN, XB_ATC_DPPHY);
++    if (nwoas_dpxbar_selected) {
++        set32(x + XB_FIFO_WR_N_CLK_EN, src);
++        set32(x + XB_FIFO_RD_N_CLK_EN, src);
++        clear32(x + XB_FIFO_WR_UNK_EN, src);
++        clear32(x + XB_FIFO_RD_UNK_EN, src_en);
++        clear32(x + XB_FIFO_WR_DPTX_CLK_EN, src);
++        clear32(x + XB_FIFO_RD_PCLK1_EN, src);
++        clear32(x + XB_DISPEXT_EN, src);
++        nwoas_dpxbar_selected = false;
++    }
++    mask32(x + XB_MUX_CTRL, XB_MUX_DPPHY_SEL, 0); /* DPPHY <- source 0 on both selects */
++    if (enable) {
++        clear32(x + XB_FIFO_WR_N_CLK_EN, src);
++        clear32(x + XB_FIFO_RD_N_CLK_EN, src);
++        clear32(x + XB_OUT_N_CLK_EN, XB_ATC_DPPHY);
++        set32(x + XB_FIFO_WR_UNK_EN, src);
++        set32(x + XB_FIFO_RD_UNK_EN, src_en);
++        set32(x + XB_OUT_UNK_EN, XB_ATC_DPPHY);
++        set32(x + XB_FIFO_WR_DPTX_CLK_EN, src);
++        set32(x + XB_FIFO_RD_PCLK1_EN, src);
++        set32(x + XB_OUT_PCLK1_EN, XB_ATC_DPPHY);
++        set32(x + XB_ATC_EN, XB_ATC_DPPHY);
++        set32(x + XB_DISPEXT_EN, src);
++        /* the read clock enable has to be toggled once or the connection does not come up */
++        clear32(x + XB_FIFO_RD_PCLK1_EN, src);
++        udelay(10);
++        set32(x + XB_FIFO_RD_PCLK1_EN, src);
++        nwoas_dpxbar_selected = true;
++    }
++    printf("NWOAS-ATC1: dpxbar %s: MUX_CTRL=%x ATC_EN=%x DISPEXT_EN=%x\n",
++           enable ? "dcpext -> DP PHY" : "disconnected", read32(x + XB_MUX_CTRL),
++           read32(x + XB_ATC_EN), read32(x + XB_DISPEXT_EN));
++    return 0;
++}
+diff -ruN m1n1-gpu-hv2-s286/src-g286B/src/nwoas_atcphy.h m1n1-gpu-hv2-s287/src-g287A/src/nwoas_atcphy.h
+--- m1n1-gpu-hv2-s286/src-g286B/src/nwoas_atcphy.h	1970-01-01 09:00:00
++++ m1n1-gpu-hv2-s287/src-g287A/src/nwoas_atcphy.h	2026-11-27 23:11:06
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: BSD-2-Clause */
++/* NWOAS g287A: DisplayPort mode of ATC PHY 1 (USB-C port 1 of the J274).  See nwoas_atcphy.c. */
++#ifndef NWOAS_ATCPHY_H
++#define NWOAS_ATCPHY_H
++
++#include "types.h"
++
++int nwoas_atcphy_dp_init(const char *adt_path, bool flipped);
++int nwoas_atcphy_dp_set_rate(u32 mbps);
++int nwoas_atcphy_dp_off(void);
++void nwoas_atcphy_dump(const char *tag);
++int nwoas_dpxbar_select(bool enable);
++
++#endif
+diff -ruN m1n1-gpu-hv2-s286/src-g286B/src/proxy.c m1n1-gpu-hv2-s287/src-g287A/src/proxy.c
+--- m1n1-gpu-hv2-s286/src-g286B/src/proxy.c	2026-11-18 16:36:19
++++ m1n1-gpu-hv2-s287/src-g287A/src/proxy.c	2026-11-27 23:11:06
+@@ -511,6 +511,11 @@
+                 request->args[4], request->args[5]);
+             break;
+         }
++        case P_HV_NWOAS_USBC: { /* NWOAS g287A */
++            extern u64 nwoas_usbc_proxy(u64 op, u64 a0);
++            reply->retval = nwoas_usbc_proxy(request->args[0], request->args[1]);
++            break;
++        }
+         case P_HV_NWOAS_PWR: {
+             extern u64 nwoas_pwr_proxy(u64 op, u64 a0, u64 a1, u64 a2, u64 a3);
+             reply->retval = nwoas_pwr_proxy(request->args[0], request->args[1], request->args[2],
+diff -ruN m1n1-gpu-hv2-s286/src-g286B/src/proxy.h m1n1-gpu-hv2-s287/src-g287A/src/proxy.h
+--- m1n1-gpu-hv2-s286/src-g286B/src/proxy.h	2026-11-18 16:36:19
++++ m1n1-gpu-hv2-s287/src-g287A/src/proxy.h	2026-11-27 23:11:06
+@@ -155,6 +155,7 @@
+     P_HV_NWOAS_NVME_IRQ = 0xc30,
+     P_HV_NWOAS_NVME_FASTPATH,
+     P_HV_NWOAS_PWR = 0xc3a, /* NWOAS S260: (op, a0..a3), src/nwoas_pwr.h */
++    P_HV_NWOAS_USBC = 0xc3b, /* NWOAS g287A: (op, a0), src/display.c nwoas_usbc_proxy() */
+ #ifdef NWOAS_AGX
+     P_HV_NWOAS_AGX_CONFIG = 0xc38, /* NWOAS gpu-hv2: args (ptr, size) of struct nwoas_agx_config */
+ #endif
+--- m1n1-gpu-hv2-s286/src-g286B/Makefile	2026-11-18 16:36:19
++++ m1n1-gpu-hv2-s287/src-g287A/Makefile	2026-11-27 23:11:06
+@@ -136,6 +136,7 @@
+ 	nwoas_frontend/model.o nwoas_frontend/admin_payload.o nwoas_frontend/admin_state.o nwoas_frontend/admin_ring.o nwoas_frontend/frontend.o \
+ 	hv.o hv_vm.o hv_exc.o hv_vuart.o hv_wdt.o hv_asm.o hv_aic.o hv_virtio.o hv_psci.o hv_vgic.o \
+ 	nwoas_pwr.o \
++	nwoas_atcphy.o \
+ 	i2c.o \
+ 	iodev.o \
+ 	iova.o \

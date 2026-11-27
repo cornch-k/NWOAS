@@ -1,8 +1,8 @@
 diff --git a/drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp b/drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp
-index 0b01d78..84daad5 100644
+index 0b01d78..fa59fcd 100644
 --- a/drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp
 +++ b/drivers/apple-agx/d3d12/agx_d3d12_ddi.cpp
-@@ -61,6 +61,81 @@ extern "C" BOOL AdmissionUmdMeasureEnabled(VOID);
+@@ -61,6 +61,109 @@ extern "C" BOOL AdmissionUmdMeasureEnabled(VOID);
  extern "C" BOOL AdmissionUmdCapsTrace(VOID); /* NWOAS-J274 PATCH P24 */
  #include "../mesa/winsys/agx_win32_wait.h"
  #include "../mesa/winsys/agx_win32_shader_stats.h"
@@ -59,6 +59,34 @@ index 0b01d78..84daad5 100644
 +    const UINT receipt[] = {site, static_cast<UINT>(hr), a, b, c, caller, static_cast<UINT>(n)};
 +    AdmissionUmdDiagnostic(stage, hr, receipt, 7);
 +}
++/* P54 turn 2: APPLE_AGX_D3D12_DIAG (CompileGraphics, ReplayDraw: diagnostic
++ * switches, default 0) */
++static UINT D3d12DiagMask() {
++    static const UINT mask = [] {
++        char v[16] = {};
++        const DWORD n = GetEnvironmentVariableA("APPLE_AGX_D3D12_DIAG", v, sizeof(v));
++        return n && n < sizeof(v) ? static_cast<UINT>(strtoul(v, nullptr, 0)) : 0u;
++    }();
++    return mask;
++}
++/* DXBC token streams (fxc 10.0.26100, SHEX payload) the DIAG bits put in
++ * place of the PSO's shaders:
++ *   ps_5_0: float4 ps_solid() : SV_Target0 { return float4(1, 0, 1, 1); }  (magenta, no inputs)
++ *   vs_5_0: float4 vs_tri(uint id : SV_VertexID) : SV_Position { k = id % 3; return
++ *           float4(k == 1 ? 3 : -1, k == 2 ? 3 : -1, 0.5, 1); }  (each 3 vertices: the whole viewport) */
++static const UINT kDiagSolidPs[] = {0x00000050u, 0x0000000fu, 0x0100086au, 0x03000065u, 0x001020f2u, 0x00000000u,
++                                    0x08000036u, 0x001020f2u, 0x00000000u, 0x00004002u, 0x3f800000u, 0x00000000u,
++                                    0x3f800000u, 0x3f800000u, 0x0100003eu};
++static const UINT kDiagTriangleVs[] = {
++    0x00010050u, 0x00000037u, 0x0100086au, 0x04000060u, 0x00101012u, 0x00000000u, 0x00000006u, 0x04000067u,
++    0x001020f2u, 0x00000000u, 0x00000001u, 0x02000068u, 0x00000001u, 0x0800004eu, 0x0000d000u, 0x00100012u,
++    0x00000000u, 0x0010100au, 0x00000000u, 0x00004001u, 0x00000003u, 0x0a000020u, 0x00100032u, 0x00000000u,
++    0x00100006u, 0x00000000u, 0x00004002u, 0x00000001u, 0x00000002u, 0x00000000u, 0x00000000u, 0x0f000037u,
++    0x00102032u, 0x00000000u, 0x00100046u, 0x00000000u, 0x00004002u, 0x40400000u, 0x40400000u, 0x00000000u,
++    0x00000000u, 0x00004002u, 0xbf800000u, 0xbf800000u, 0x00000000u, 0x00000000u, 0x08000036u, 0x001020c2u,
++    0x00000000u, 0x00004002u, 0x00000000u, 0x00000000u, 0x3f000000u, 0x3f800000u, 0x0100003eu};
++static_assert(sizeof(kDiagSolidPs) == 15 * sizeof(UINT) && sizeof(kDiagTriangleVs) == 55 * sizeof(UINT),
++              "token counts match the length tokens");
 +static void DeviceErrorReceipt(UINT site, HRESULT hr, UINT a, UINT b, UINT c, UINT caller) {
 +    static volatile LONG seen[64]; /* per site (sites are below 64) */
 +    ErrorReceipt("reject-d3d12-device-error", &seen[site & 63u], site, hr, a, b, c, caller);
@@ -84,7 +112,7 @@ index 0b01d78..84daad5 100644
  
  namespace {
  /* D3D12 A3 (EXP1343: OpenAdapter12 returned a NULL driver adapter handle
-@@ -99,10 +174,11 @@ template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0040> { static constexp
+@@ -99,10 +202,11 @@ template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0040> { static constexp
  template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0062> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
  template<> struct TableOf<D3D12DDI_COMMAND_LIST_FUNCS_3D_0074> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D; };
  template<> struct TableOf<D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001> { static constexpr UINT value = D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D; };
@@ -99,7 +127,7 @@ index 0b01d78..84daad5 100644
  template<class T, UINT Table, UINT Offset> struct Rejected;
  template<class R, class... A, UINT Table, UINT Offset> struct Rejected<R (APIENTRY *)(A...), Table, Offset> {
      static R APIENTRY call(A... args) {
-@@ -114,24 +190,52 @@ template<class R, class... A, UINT Table, UINT Offset> struct Rejected<R (APIENT
+@@ -114,24 +218,52 @@ template<class R, class... A, UINT Table, UINT Offset> struct Rejected<R (APIENT
              static_assert(sizeof...(A) > 0 &&
                            std::is_same_v<std::tuple_element_t<0, std::tuple<A...>>, D3D12DDI_HDEVICE>,
                            "rejected DEVICE_CORE DDI must start with HDEVICE");
@@ -156,7 +184,7 @@ index 0b01d78..84daad5 100644
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
  #define AGX_TILED_QUEUE(M, F) F
  #define AGX_TILED_DEVICE(T, M, F) F
-@@ -784,8 +888,10 @@ extern "C" const void *AgxD3d12ZeroCacheResolveDevice(D3D12DDI_HDEVICE handle) {
+@@ -784,8 +916,10 @@ extern "C" const void *AgxD3d12ZeroCacheResolveDevice(D3D12DDI_HDEVICE handle) {
      ReleaseSRWLockShared(&identity_registry_lock);
      return result;
  }
@@ -168,7 +196,7 @@ index 0b01d78..84daad5 100644
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
      if (device) AgxD3d12OwnerRecordError(static_cast<AGX_D3D12_OWNER *>(device->owner), error);
  #endif
-@@ -1197,7 +1303,7 @@ static SIZE_T APIENTRY CalcPrivateShaderSize(D3D12DDI_HDEVICE, const UINT *code,
+@@ -1197,7 +1331,7 @@ static SIZE_T APIENTRY CalcPrivateShaderSize(D3D12DDI_HDEVICE, const UINT *code,
  static void StoreShader(D3D12DDI_HDEVICE device, const UINT *code, D3D12DDI_HSHADER handle) {
      auto *shader = static_cast<AgxD3d12Shader *>(handle.pDrvPrivate);
      if (!code || !shader || code[1] < 2) {
@@ -177,7 +205,7 @@ index 0b01d78..84daad5 100644
          return;
      }
      shader->stage = code[0] >> 16;
-@@ -1252,7 +1358,7 @@ static VOID APIENTRY CreateGeometryShaderWithStreamOutput(
+@@ -1252,7 +1386,7 @@ static VOID APIENTRY CreateGeometryShaderWithStreamOutput(
      const D3D12DDIARG_STAGE_IO_SIGNATURES *signatures, D3D12DDI_CREATE_SHADER_FLAGS) {
      auto *shader = static_cast<AgxD3d12Shader *>(handle.pDrvPrivate);
      if (!arg || !shader) {
@@ -186,7 +214,7 @@ index 0b01d78..84daad5 100644
          return;
      }
      if (arg->pShaderCode) {
-@@ -1290,7 +1396,7 @@ static VOID APIENTRY CreateGeometryShaderWithStreamOutput(
+@@ -1290,7 +1424,7 @@ static VOID APIENTRY CreateGeometryShaderWithStreamOutput(
   * library reference names the zero-cache library, which holds nothing. */
  static bool R1ShaderReference(D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATE_SHADER_0010 *arg) {
      if (arg && SUCCEEDED(AgxD3d12ZeroCacheValidateLibraryReference(device, &arg->LibraryReference))) return true;
@@ -195,7 +223,7 @@ index 0b01d78..84daad5 100644
      return false;
  }
  static SIZE_T APIENTRY CalcPrivateShaderSize0010(D3D12DDI_HDEVICE device, const D3D12DDIARG_CREATE_SHADER_0010 *arg) {
-@@ -1353,7 +1459,7 @@ template<class Desc, UINT Kind> struct AgxD3d12State {
+@@ -1353,7 +1487,7 @@ template<class Desc, UINT Kind> struct AgxD3d12State {
      static SIZE_T APIENTRY size(D3D12DDI_HDEVICE, const Desc *) { return sizeof(Desc); }
      template<class Handle> static VOID APIENTRY create(D3D12DDI_HDEVICE device, const Desc *desc, Handle handle) {
          if (!desc || !handle.pDrvPrivate) {
@@ -204,7 +232,7 @@ index 0b01d78..84daad5 100644
              return;
          }
          memcpy(handle.pDrvPrivate, desc, sizeof(Desc));
-@@ -1374,17 +1480,17 @@ static VOID APIENTRY CreateBlendState0010(D3D12DDI_HDEVICE device,
+@@ -1374,17 +1508,17 @@ static VOID APIENTRY CreateBlendState0010(D3D12DDI_HDEVICE device,
                                            const D3D12DDI_BLEND_DESC_0010 *desc,
                                            D3D12DDI_HBLENDSTATE handle) {
      if (!desc || !handle.pDrvPrivate) {
@@ -225,7 +253,7 @@ index 0b01d78..84daad5 100644
          return;
      }
      BlendState::create(device, &projected, handle);
-@@ -1426,12 +1532,12 @@ static SIZE_T APIENTRY CalcPrivateDepthStencilStateSize0010(D3D12DDI_HDEVICE dev
+@@ -1426,12 +1560,12 @@ static SIZE_T APIENTRY CalcPrivateDepthStencilStateSize0010(D3D12DDI_HDEVICE dev
  static VOID APIENTRY CreateDepthStencilState0010(D3D12DDI_HDEVICE device,
      const D3D12DDI_DEPTH_STENCIL_DESC_0010 *desc, D3D12DDI_HDEPTHSTENCILSTATE handle) {
      if (!desc || !handle.pDrvPrivate) {
@@ -240,7 +268,7 @@ index 0b01d78..84daad5 100644
          return;
      }
      const D3D12DDI_DEPTH_STENCIL_DESC state = ProjectR1Depth(desc);
-@@ -1463,12 +1569,12 @@ static SIZE_T APIENTRY CalcPrivateRasterizerStateSize0010(D3D12DDI_HDEVICE devic
+@@ -1463,12 +1597,12 @@ static SIZE_T APIENTRY CalcPrivateRasterizerStateSize0010(D3D12DDI_HDEVICE devic
  static VOID APIENTRY CreateRasterizerState0010(D3D12DDI_HDEVICE device,
      const D3D12DDI_RASTERIZER_DESC_0010 *desc, D3D12DDI_HRASTERIZERSTATE handle) {
      if (!desc || !handle.pDrvPrivate) {
@@ -255,7 +283,7 @@ index 0b01d78..84daad5 100644
          return;
      }
      const D3D12DDI_RASTERIZER_DESC state = ProjectR1Raster(desc);
-@@ -1494,7 +1600,7 @@ static VOID APIENTRY CreateElementLayout(D3D12DDI_HDEVICE device, const D3D12DDI
+@@ -1494,7 +1628,7 @@ static VOID APIENTRY CreateElementLayout(D3D12DDI_HDEVICE device, const D3D12DDI
                                           D3D12DDI_HELEMENTLAYOUT handle) {
      auto *layout = static_cast<AgxD3d12ElementLayout *>(handle.pDrvPrivate);
      if (!arg || !layout || (arg->NumElements && !arg->pVertexElements)) {
@@ -264,7 +292,7 @@ index 0b01d78..84daad5 100644
          return;
      }
      layout->elements = arg->NumElements;
-@@ -1515,12 +1621,12 @@ static SIZE_T APIENTRY CalcPrivateElementLayoutSize0010(D3D12DDI_HDEVICE device,
+@@ -1515,12 +1649,12 @@ static SIZE_T APIENTRY CalcPrivateElementLayoutSize0010(D3D12DDI_HDEVICE device,
  static VOID APIENTRY CreateElementLayout0010(D3D12DDI_HDEVICE device,
      const D3D12DDIARG_CREATEELEMENTLAYOUT_0010 *arg, D3D12DDI_HELEMENTLAYOUT handle) {
      if (!arg || !handle.pDrvPrivate || (arg->NumElements && !arg->pVertexElements)) {
@@ -279,7 +307,18 @@ index 0b01d78..84daad5 100644
          return;
      }
      const D3D12DDIARG_CREATEELEMENTLAYOUT legacy = {arg->pVertexElements, arg->NumElements};
-@@ -2055,8 +2161,27 @@ static AGX_D3D12_BUFFER HeapBuffer(const AgxD3d12Heap *heap) {
+@@ -1579,6 +1713,10 @@ struct AgxD3d12PipelineState {
+     /* rc119 receipt-only: the same tag of the PS tokens, set by the first
+      * graphics compile; the 7th measure-d3d12-draw value */
+     UINT ps_tag;
++    /* NWOAS-J274 PATCH P54 turn 5 (2792): stages whose shader CompileGraphics
++     * replaced (DIAG 0x40 / 0x80): 1 PS, 2 VS. ResolveRoot binds nothing for
++     * them (the replacements declare no resource). */
++    UINT diag_swapped;
+     UINT cs[1]; /* the CS program, then the VS, the PS, the GS (C27), the HS and the DS (C37) */
+ };
+ static void PublishPsoIdentity(AgxD3d12PipelineState *pso, AgxD3d12Device *device) {
+@@ -2055,8 +2193,27 @@ static AGX_D3D12_BUFFER HeapBuffer(const AgxD3d12Heap *heap) {
      buffer.Bytes = heap->bytes;
      return buffer;
  }
@@ -307,7 +346,7 @@ index 0b01d78..84daad5 100644
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
      if (device) AgxD3d12OwnerRecordError(static_cast<AGX_D3D12_OWNER *>(device->owner), error);
  #endif
-@@ -2370,14 +2495,18 @@ static HRESULT EnsureHeapBacking(AgxD3d12Device *device, AgxD3d12Heap *heap) {
+@@ -2370,14 +2527,18 @@ static HRESULT EnsureHeapBacking(AgxD3d12Device *device, AgxD3d12Heap *heap) {
  static HRESULT CreateLineResource(AgxD3d12Device *device,const D3D12DDIARG_CREATEHEAP_0001 *heap_arg,
                                     AgxD3d12Heap *heap,const D3D12DDIARG_CREATERESOURCE_0003 *arg,
                                     AgxD3d12Resource *resource) {
@@ -330,7 +369,7 @@ index 0b01d78..84daad5 100644
      AGX_D3D12_OWNER *owner=EnsureOwner(device);if(!owner)return E_FAIL;
      const UINT bind=((arg->Flags&D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET)?AGX_D3D12_BIND_RENDER_TARGET:0u)|
                      ((arg->Flags&D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE)?AGX_D3D12_BIND_SAMPLER:0u);
-@@ -2397,16 +2526,20 @@ static HRESULT CreateLineResource(AgxD3d12Device *device,const D3D12DDIARG_CREAT
+@@ -2397,16 +2558,20 @@ static HRESULT CreateLineResource(AgxD3d12Device *device,const D3D12DDIARG_CREAT
  static HRESULT CreateVolumeResource(AgxD3d12Device *device,const D3D12DDIARG_CREATEHEAP_0001 *heap_arg,
                                     AgxD3d12Heap *heap,const D3D12DDIARG_CREATERESOURCE_0003 *arg,
                                     AgxD3d12Resource *resource) {
@@ -355,7 +394,7 @@ index 0b01d78..84daad5 100644
      AGX_D3D12_OWNER *owner=EnsureOwner(device);if(!owner)return E_FAIL;
      const UINT bind=((arg->Flags&D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET)?AGX_D3D12_BIND_RENDER_TARGET:0u)|
                      ((arg->Flags&D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE)?AGX_D3D12_BIND_SAMPLER:0u);
-@@ -2524,10 +2657,10 @@ static HRESULT CreateReservedTexture(AgxD3d12Device *device, AgxD3d12Heap *heap,
+@@ -2524,10 +2689,10 @@ static HRESULT CreateReservedTexture(AgxD3d12Device *device, AgxD3d12Heap *heap,
      return hr;
  }
  #endif
@@ -370,7 +409,7 @@ index 0b01d78..84daad5 100644
      AgxD3d12Device *device = DeviceOf(handle);
      auto *heap = static_cast<AgxD3d12Heap *>(heap_handle.pDrvPrivate);
      auto *resource = static_cast<AgxD3d12Resource *>(resource_handle.pDrvPrivate);
-@@ -2595,10 +2728,19 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
+@@ -2595,10 +2760,19 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
          return reason ? E_NOTIMPL : S_OK;
      }
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
@@ -392,7 +431,7 @@ index 0b01d78..84daad5 100644
      /* C6a: a committed 2D texture is one owner texture. C36: so is a placed
       * one (no heap description; ReuseBufferGPUVA names the parent heap):
       * the owner keeps textures in their own twiddled BOs, so it does not
-@@ -2626,7 +2768,13 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
+@@ -2626,7 +2800,13 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
           * (EXP1899 Portal 2: D3D9On12 presents its 4x back buffer) renders
           * into its own multisampled texture, resolved at present (EXP1829
           * C32A: never the single-sampled allocation itself). */
@@ -406,7 +445,7 @@ index 0b01d78..84daad5 100644
                                   resource_arg->MipLevels == 1 && resource_arg->DepthOrArraySize == 1 &&
                                   (resource_arg->Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
                                    resource_arg->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
-@@ -2716,6 +2864,69 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
+@@ -2716,6 +2896,69 @@ static HRESULT APIENTRY CreateHeapAndResource(D3D12DDI_HDEVICE handle, const D3D
      }
      return hr;
  }
@@ -476,7 +515,7 @@ index 0b01d78..84daad5 100644
  /* C76: runtime-opened handles and the existing D3D11 linear wire format. */
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
  static bool DecodeOpenedTexture(const D3D12DDIARG_OPENHEAP_0003 *arg, AgxD3d12SharedDescription *description) {
-@@ -3638,12 +3849,17 @@ struct AgxD3d12CommandQueue {
+@@ -3638,12 +3881,17 @@ struct AgxD3d12CommandQueue {
      HANDLE context;
      AgxD3d12Device *device;
  };
@@ -499,7 +538,7 @@ index 0b01d78..84daad5 100644
  }
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
  /* C53 B3 (D3D12-C53-tiled-buffers-plan.md): tile mappings of reserved
-@@ -3733,7 +3949,7 @@ static VOID APIENTRY UpdateTileMappings(D3D12DDI_HCOMMANDQUEUE handle, D3D12DDI_
+@@ -3733,7 +3981,7 @@ static VOID APIENTRY UpdateTileMappings(D3D12DDI_HCOMMANDQUEUE handle, D3D12DDI_
      free(kind);
      const UINT receipt[] = {regions, ranges, reserved ? reserved->tile_count : 0u, heap ? 1u : 0u};
      AdmissionUmdDiagnostic("measure-d3d12-update-tiles", hr, receipt, 4);
@@ -508,7 +547,7 @@ index 0b01d78..84daad5 100644
  }
  /* The tiling of a reserved resource: its texture geometry, or one row of
   * 64 KiB tiles for a buffer. */
-@@ -3801,7 +4017,7 @@ static VOID APIENTRY CopyTileMappings(D3D12DDI_HCOMMANDQUEUE handle, D3D12DDI_HR
+@@ -3801,7 +4049,7 @@ static VOID APIENTRY CopyTileMappings(D3D12DDI_HCOMMANDQUEUE handle, D3D12DDI_HR
      free(targets);
      const UINT receipt[] = {tiles, dst_start ? dst_start->X : 0u, src_start ? src_start->X : 0u};
      AdmissionUmdDiagnostic("measure-d3d12-copy-tile-mappings", hr, receipt, 3);
@@ -517,7 +556,32 @@ index 0b01d78..84daad5 100644
  }
  /* C53 T2D: D3D12_PACKED_MIP_INFO's NumPackedMips and NumTilesForPackedMips
   * (per array slice) of a reserved texture; 0 and 0 for anything else */
-@@ -4242,12 +4458,25 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
+@@ -3839,9 +4087,22 @@ static HRESULT APIENTRY CreateCommandQueue(D3D12DDI_HDEVICE handle, const D3D12D
+     queue->context = SUCCEEDED(hr) ? context.hContext : nullptr;
+ #if defined(APPLE_AGX_D3D12_NATIVE_OWNER) && defined(APPLE_AGX_GPUVA_WINSYS)
+     if (SUCCEEDED(hr)) {
++        /* NWOAS-J274 PATCH P54 turn 11 (2798): on by default. C83/Q11 made
++         * Execute hand the queue context a GPU wait on the owner's render
++         * fence instead of the CPU retiring every submission (2796 mobile
++         * box: retire 761 us of an 861 us submit per Execute; Godot 400
++         * draws 44.5 fps). What stays exact: the runtime's Signal/Present on
++         * this queue follow that wait, so an application fence (and the CPU
++         * reads it guards: readback maps, query data) still means "done";
++         * explicit CPU consumers (maps, staging, CPU clears, presentation)
++         * keep AgxD3d12OwnerSubmitAndWait; a zero fence, a missing callback,
++         * a failed callback or a fault fall back to the CPU retire
++         * (submit_owner). Unchanged limitation of both modes: an incoming
++         * cross-queue Wait does not hold back the owner's replay.
++         * APPLE_AGX_D3D12_GPU_WAIT=0 restores the CPU wait (2797). */
+         char option[2] = {};
+-        const bool enabled = GetEnvironmentVariableA("APPLE_AGX_D3D12_GPU_WAIT", option, sizeof(option)) == 1 &&
+-                             option[0] == '1';
++        const bool enabled = !(GetEnvironmentVariableA("APPLE_AGX_D3D12_GPU_WAIT", option, sizeof(option)) == 1 &&
++                               option[0] == '0');
+         queue->gpu_wait = enabled && device->kernel && device->kernel->pfnWaitForSynchronizationObjectFromGpuCb;
+         const UINT values[] = {enabled ? 1u : 0u, queue->gpu_wait ? 1u : 0u};
+         AdmissionUmdDiagnostic("measure-d3d12-queue-sync", queue->gpu_wait ? S_OK : S_FALSE, values, 2);
+@@ -4242,12 +4503,25 @@ static VOID APIENTRY ResetCommandList(D3D12DDI_HCOMMANDLIST handle, const D3D12D
   * list records heap-relative ranges; ExecuteCommandLists replays them on the
   * device's native owner (libagx copy kernels) and waits for completion, so
   * the runtime's later queue signal follows finished work. */
@@ -547,7 +611,751 @@ index 0b01d78..84daad5 100644
  }
  /* C8a: the next command slot, growing the array by doubling; NULL (and a
   * list error) when the heap refuses. */
-@@ -7360,6 +7589,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
+@@ -5155,6 +5429,114 @@ static void RootViews(const AgxD3d12RootSignature *root, AGX_D3D12_ROOT_VIEWS *o
+         v.Stages = stages;
+     }
+ }
++/* NWOAS-J274 PATCH P54 turn 3 (2790): APPLE_AGX_D3D12_DIAG bit 0x20 writes
++ * the stage programs of each graphics PSO (the first 256 a process
++ * compiles) to files, so the DXIL Godot hands the runtime can be read
++ * offline: <dir>\pso-<pid>-<n>-<ps_tag>-<vs|ps|gs|hs|ds>.bin hold the
++ * tokens StoreShader kept (for SM 6 the DXIL program part: the program
++ * header {version | kind << 16, size in DWORDs}, then the 'DXIL' bitcode
++ * header and the LLVM bitcode; for SM 5 the DXBC token stream), and one line
++ * per file goes to <dir>\index.txt {file, stage, DWORDs, first three DWORDs,
++ * DXIL 0/1}. <dir> = APPLE_AGX_D3D12_SHADER_DUMP_DIR, else %TEMP%\agx-d3d12-
++ * shaders. Receipt measure-d3d12-shader-dump {n, ps_tag, VS DWORDs, PS
++ * DWORDs, files written}. Diagnostic only; the PSO is not changed. */
++static void ShaderDump(const AgxD3d12PipelineState *pso) {
++    static volatile LONG dumped;
++    const LONG n = InterlockedIncrement(&dumped);
++    if (n > 256) return;
++    WCHAR dir[MAX_PATH] = {};
++    DWORD len = GetEnvironmentVariableW(L"APPLE_AGX_D3D12_SHADER_DUMP_DIR", dir, MAX_PATH);
++    if (!len || len >= MAX_PATH - 64) {
++        len = GetTempPathW(MAX_PATH - 64, dir);
++        if (!len || len >= MAX_PATH - 64) return;
++        wcscat_s(dir, L"agx-d3d12-shaders");
++    }
++    CreateDirectoryW(dir, nullptr);
++    const UINT *code = pso->cs + pso->cs_dwords;
++    const struct { const wchar_t *name; UINT dwords; } stages[] = {
++        {L"vs", pso->vs_dwords}, {L"ps", pso->ps_dwords}, {L"gs", pso->gs_dwords}, {L"hs", pso->hs_dwords},
++        {L"ds", pso->ds_dwords}};
++    UINT written = 0;
++    for (const auto &st : stages) {
++        if (!st.dwords) continue;
++        WCHAR file[MAX_PATH] = {};
++        swprintf_s(file, L"%ls\\pso-%lu-%ld-%08x-%ls.bin", dir, GetCurrentProcessId(), n, pso->ps_tag, st.name);
++        HANDLE h = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++        if (h != INVALID_HANDLE_VALUE) {
++            DWORD out = 0;
++            if (WriteFile(h, code, st.dwords * sizeof(UINT), &out, nullptr) && out == st.dwords * sizeof(UINT)) ++written;
++            CloseHandle(h);
++            WCHAR index[MAX_PATH] = {};
++            swprintf_s(index, L"%ls\\index.txt", dir);
++            HANDLE x = CreateFileW(index, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
++                                   FILE_ATTRIBUTE_NORMAL, nullptr);
++            if (x != INVALID_HANDLE_VALUE) {
++                char line[512];
++                const int m = _snprintf_s(line, sizeof(line), _TRUNCATE, "%ls %ls %u %08x %08x %08x %u\r\n", file, st.name,
++                                          st.dwords, code[0], st.dwords > 1 ? code[1] : 0u, st.dwords > 2 ? code[2] : 0u,
++                                          st.dwords > 2 && code[2] == 0x4C495844u ? 1u : 0u);
++                DWORD w = 0;
++                if (m > 0) WriteFile(x, line, static_cast<DWORD>(m), &w, nullptr);
++                CloseHandle(x);
++            }
++        }
++        code += st.dwords;
++    }
++    const UINT receipt[] = {static_cast<UINT>(n), pso->ps_tag, pso->vs_dwords, pso->ps_dwords, written};
++    AdmissionUmdDiagnostic("measure-d3d12-shader-dump", written ? S_OK : E_FAIL, receipt, 5);
++}
++/* NWOAS-J274 PATCH P54 turn 4 (2791): the PSOs the shader-replacing DIAG bits
++ * (0x40, 0x80) and the RT0 readback (0x100) act on. APPLE_AGX_D3D12_DIAG_TAG
++ * (hex, e.g. eb0d061f) picks the PSOs whose pixel-shader tag (the first
++ * pso-state field) it names; without it, every PSO with a depth test and at
++ * least one render target (Godot's scene draws: the Forward+ colour pass is
++ * EQUAL against the prepass, Mobile draws GREATER_EQUAL with write; shadow and
++ * prepass PSOs have no render target, post passes no depth test). */
++static UINT D3d12DiagTag() {
++    static const UINT tag = [] {
++        char v[16] = {};
++        const DWORD n = GetEnvironmentVariableA("APPLE_AGX_D3D12_DIAG_TAG", v, sizeof(v));
++        return n && n < sizeof(v) ? static_cast<UINT>(strtoul(v, nullptr, 16)) : 0u;
++    }();
++    return tag;
++}
++/* NWOAS-J274 PATCH P54 turn 7 (2794): APPLE_AGX_D3D12_DUMP_TAG, up to 8 PS
++ * tags (hex, separated by commas or spaces), or "all": the PSOs whose shaders
++ * the owner dumps through the translation (agx_d3d12_windows.cpp
++ * create_shader) */
++static bool D3d12DumpTag(UINT tag) {
++    static UINT tags[8];
++    static bool all;
++    static UINT count = [] {
++        char v[128] = {};
++        const DWORD n = GetEnvironmentVariableA("APPLE_AGX_D3D12_DUMP_TAG", v, sizeof(v));
++        UINT c = 0;
++        if (!n || n >= sizeof(v)) return 0u;
++        if (!_stricmp(v, "all")) {
++            all = true;
++            return 0u;
++        }
++        const char *p = v;
++        while (*p && c < 8) {
++            char *end = nullptr;
++            const unsigned long t = strtoul(p, &end, 16);
++            if (end == p) { ++p; continue; }
++            tags[c++] = static_cast<UINT>(t);
++            p = end;
++        }
++        return c;
++    }();
++    if (all) return true;
++    for (UINT i = 0; i < count; ++i)
++        if (tags[i] == tag) return true;
++    return false;
++}
++/* P54 turn 4: a PSO the DIAG bits 0x40 / 0x80 / 0x100 act on (D3d12DiagTag) */
++static bool D3d12DiagTarget(const AgxD3d12PipelineState *pso) {
++    if (!pso) return false;
++    if (const UINT tag = D3d12DiagTag()) return pso->ps_tag == tag;
++    return pso->depth_stencil.DepthEnable && pso->desc.NumRenderTargets >= 1u;
++}
+ static HRESULT CompileGraphics(AgxD3d12Device *device, AgxD3d12PipelineState *pso, const AgxD3d12RootSignature *root) {
+     AcquireSRWLockExclusive(&pso->compile_lock);
+     if (pso->compiled != S_FALSE) {
+@@ -5256,7 +5638,87 @@ static HRESULT CompileGraphics(AgxD3d12Device *device, AgxD3d12PipelineState *ps
+         desc.Element[i].StepRate = pso->element[i].InstanceDataStepRate;
+         desc.Element[i].Format = pso->element[i].Format;
+     }
++    /* NWOAS-J274 PATCH P54 turn 3 (2790): DIAG 0x20 dumps the shader code
++     * the runtime handed this PSO (ShaderDump below) */
++    if (D3d12DiagMask() & 0x20u) ShaderDump(pso);
++    UINT diag_scope = 0; /* P54 turn 7: AgxD3d12OwnerSetDiagScope flags (below) */
++    /* NWOAS-J274 PATCH P54 turn 2 (2789): diagnostic switches for one
++     * hardware run each (APPLE_AGX_D3D12_DIAG, a bit mask, default 0 = the
++     * description as given): 0x1 depth test off, 0x2 depth EQUAL compiled as
++     * GREATER_EQUAL (Godot Forward+ draws its opaque colour pass with EQUAL
++     * against the depth prepass: scene_shader_forward_clustered.cpp 451-457),
++     * 0x4 no culling, 0x8 sample mask and RT write masks all on; 0x10 (at
++     * replay) no scissor. Receipt measure-d3d12-pso-state {ps_tag, depth
++     * enable | write << 1 | stencil << 2 | depth clip << 3 | front CCW << 4 |
++     * cull << 8 | fill << 12, depth func, sample mask, RTs | samples << 8 |
++     * strip cut << 16, RTV0, RTV1, RTV2, DSV format, RT0 write mask | blend
++     * enable << 8 | RT1 write mask << 16, elements, element 0..3 format,
++     * element 0..3 slot | offset << 8 | per-instance << 31, diag mask} for the
++     * first 64 graphics pipelines a process compiles. */
++    {
++        const UINT diag = D3d12DiagMask();
++        /* the owner reads these as the D3D10 DDI values (agx_d3d12_windows.cpp
++         * comparison(), cull): EQUAL 3, GREATER_EQUAL 7, CULL_NONE 1 */
++        if (diag & 0x1u) desc.DepthEnable = FALSE;
++        if ((diag & 0x2u) && desc.DepthFunc == 3u /* EQUAL */) desc.DepthFunc = 7u /* GREATER_EQUAL */;
++        if (diag & 0x4u) desc.CullMode = 1u /* NONE */;
++        if (diag & 0x8u) {
++            desc.SampleMask = 0xffffffffu;
++            for (UINT i = 0; i < 8; ++i) desc.Rt[i].WriteMask = 0xfu;
++        }
++        /* P54 turn 4 (2791): 0x40 the pixel shader of a DIAG target PSO
++         * (D3d12DiagTarget) replaced by a magenta DXBC one without inputs;
++         * 0x80 also its vertex shader by a DXBC one that covers the viewport
++         * with every 3 vertices (the replaced PS needs no varyings), depth
++         * test off for that PSO. The
++         * receipt below keeps the original ps_tag; its diag field gets 0x40000000
++         * when this PSO's shaders were replaced. */
++        /* P54 turn 7 (2794): the owner's diagnostic scope for this PSO:
++         * 1 translation dump (APPLE_AGX_D3D12_DUMP_TAG), 2 (DIAG 0x1000) the
++         * original VS's position output replaced in NIR by a vertex-ID
++         * triangle, 4 (DIAG 0x2000) the original VS's other outputs zero.
++         * The receipt below gets 0x20000000 with 2 or 4. */
++        /* P54 turn 9 (2796): 16 (DIAG 0x10000) the VS's texture, buffer
++         * texture and image reads zero, 32 (0x20000) its UBO / SSBO reads
++         * zero, 64 (0x40000) its vertex input reads zero (dxbc_to_nir.h) */
++        const bool diag_target = D3d12DiagTarget(pso);
++        diag_scope = (D3d12DumpTag(pso->ps_tag) ? 1u : 0u) | (((diag & 0x1000u) && diag_target) ? 2u : 0u) |
++                     (((diag & 0x2000u) && diag_target) ? 4u : 0u) | (((diag & 0x10000u) && diag_target) ? 16u : 0u) |
++                     (((diag & 0x20000u) && diag_target) ? 32u : 0u) | (((diag & 0x40000u) && diag_target) ? 64u : 0u);
++        if ((diag & 0xc0u) && D3d12DiagTarget(pso)) {
++            desc.Ps = kDiagSolidPs;
++            pso->diag_swapped = 1u;
++            if (diag & 0x80u) {
++                pso->diag_swapped |= 2u;
++                desc.Vs = kDiagTriangleVs;
++                desc.DepthEnable = FALSE; /* the triangle's z 0.5 would fail an EQUAL test */
++            }
++        }
++        static volatile LONG compiled_graphics;
++        if (InterlockedIncrement(&compiled_graphics) <= 64) {
++            UINT fmt[4] = {}, place[4] = {};
++            for (UINT i = 0; i < 4 && i < pso->elements && i < kPipelineElements; ++i) {
++                fmt[i] = static_cast<UINT>(pso->element[i].Format);
++                place[i] = (pso->element[i].InputSlot & 0xffu) | ((pso->element[i].AlignedByteOffset & 0xffffffu) << 8) |
++                           (pso->element[i].InputSlotClass == D3D12DDI_INPUT_CLASSIFICIATION_PER_INSTANCE_DATA ? 0x80000000u : 0u);
++            }
++            const UINT receipt[] = {pso->ps_tag,
++                (desc.DepthEnable ? 1u : 0u) | (desc.DepthWrite ? 2u : 0u) | (desc.StencilEnable ? 4u : 0u) |
++                    (desc.DepthClipEnable ? 8u : 0u) | (desc.FrontCounterClockwise ? 0x10u : 0u) |
++                    (static_cast<UINT>(desc.CullMode) << 8) | (static_cast<UINT>(desc.FillMode) << 12),
++                static_cast<UINT>(desc.DepthFunc), desc.SampleMask,
++                pso->desc.NumRenderTargets | (pso->desc.SampleDesc.Count << 8) | (static_cast<UINT>(pso->desc.IBStripCutValue) << 16),
++                static_cast<UINT>(pso->desc.RTVFormats[0]), static_cast<UINT>(pso->desc.RTVFormats[1]),
++                static_cast<UINT>(pso->desc.RTVFormats[2]), static_cast<UINT>(pso->desc.DSVFormat),
++                (desc.Rt[0].WriteMask & 0xffu) | (desc.Rt[0].BlendEnable ? 0x100u : 0u) | ((desc.Rt[1].WriteMask & 0xffu) << 16),
++                pso->elements, fmt[0], fmt[1], fmt[2], fmt[3], place[0], place[1], place[2], place[3],
++                diag | (desc.Ps == kDiagSolidPs ? 0x40000000u : 0u) | ((diag_scope & 0x76u) ? 0x20000000u : 0u)};
++            AdmissionUmdDiagnostic("measure-d3d12-pso-state", S_OK, receipt, ARRAYSIZE(receipt));
++        }
++    }
++    if (diag_scope && owner) AgxD3d12OwnerSetDiagScope(pso->ps_tag, diag_scope); /* P54 turn 7 */
+     pso->compiled = owner && pso->elements <= kPipelineElements ? AgxD3d12OwnerCreateGraphics(owner, &desc, &pso->graphics) : E_FAIL;
++    if (diag_scope && owner) AgxD3d12OwnerSetDiagScope(0u, 0u);
+     const HRESULT result = pso->compiled;
+     ReleaseSRWLockExclusive(&pso->compile_lock);
+     return result;
+@@ -5933,6 +6395,16 @@ static UINT ResolveRoot(AgxD3d12CommandList *list, const AgxD3d12RootSignature *
+         if (stage == D3D12DDI_SHADER_VISIBILITY_GEOMETRY && !list->pso->gs_dwords) return 0u;
+         if (stage == D3D12DDI_SHADER_VISIBILITY_HULL && !list->pso->hs_dwords) return 0u; /* C37 */
+         if (stage == D3D12DDI_SHADER_VISIBILITY_DOMAIN && !list->pso->ds_dwords) return 0u;
++        /* NWOAS-J274 PATCH P54 turn 5 (2792): a DIAG-replaced stage declares no
++         * resource. Its binding map is inactive, so it used to take the
++         * identity (SM 5.0) path below, which refuses root parameters in a
++         * register space or at a register beyond the Gallium slots (return 5u:
++         * Godot's b1700000000 root constants, t100100000 root SRV) -> the
++         * draw was refused with E_NOTIMPL (2791 hardware, reject-d3d12-device-
++         * error site 0x28 = kErrList, caller RecordDraw). Nothing to bind. */
++        if ((stage == D3D12DDI_SHADER_VISIBILITY_PIXEL && (list->pso->diag_swapped & 1u)) ||
++            (stage == D3D12DDI_SHADER_VISIBILITY_VERTEX && (list->pso->diag_swapped & 2u)))
++            return 0u;
+         const struct dxbc_binding_map *map = stage == kAnyStage ? &list->pso->compute.Bindings
+             : stage == D3D12DDI_SHADER_VISIBILITY_VERTEX ? &list->pso->graphics.VsBindings
+             : stage == D3D12DDI_SHADER_VISIBILITY_GEOMETRY ? &list->pso->graphics.GsBindings
+@@ -6029,6 +6501,73 @@ static void RecordDispatch(AgxD3d12CommandList *list, UINT x, UINT y, UINT z, co
+ static VOID APIENTRY Dispatch(D3D12DDI_HCOMMANDLIST handle, UINT x, UINT y, UINT z) {
+     RecordDispatch(ListOf(handle), x, y, z, nullptr);
+ }
++/* NWOAS-J274 PATCH P54 turn 2 (2789): Godot's draws were accepted (hr 0)
++ * but the frame held only the clear colour. These receipts name the state a
++ * draw carries, so one hardware run shows what Godot binds:
++ *   measure-d3d12-draw-state {ps_tag, viewport x, y, w, h (pixels), min and
++ *     max depth x 1000, scissor left, top, right, bottom, RTVs, RTV0 format,
++ *     RTV1 format, RTV2 format, DSV kind | format << 8, VB0 stride, VB0
++ *     offset, VB1 stride, index size, index offset, start index or vertex,
++ *     base vertex, instances, start instance, vertices, VS bound slots, PS
++ *     bound slots} (bound slots: CBVs | SRVs << 8 | UAVs << 16 | samplers
++ *     << 24, after ResolveRoot; heap-indexed ranges count as SRVs)
++ * once for each new (pixel shader, RTV count, DSV format) of a process, at
++ * most 64 combinations. */
++static bool DrawReceiptsAll() {
++    static const bool all = [] {
++        char v[4] = {};
++        return GetEnvironmentVariableA("APPLE_AGX_D3D12_DRAW_RECEIPTS", v, sizeof(v)) == 3 && !memcmp(v, "all", 3);
++    }();
++    return all;
++}
++#ifdef APPLE_AGX_D3D12_NATIVE_OWNER
++static UINT BoundSlots(const AgxD3d12Dispatch &d) {
++    UINT cb = 0, srv = d.heap_ranges, uav = 0, smp = 0;
++    for (UINT i = 0; i < kCbSlots; ++i) cb += d.cb_heap[i] || d.cb_descriptor[i] || d.cb_constants[i] ? 1u : 0u;
++    for (UINT i = 0; i < kSrvSlots; ++i) srv += d.srv_heap[i] || d.srv_descriptor[i] ? 1u : 0u;
++    for (UINT i = 0; i < kUavSlots; ++i) uav += d.uav_heap[i] || d.uav_descriptor[i] ? 1u : 0u;
++    for (UINT i = 0; i < kSamplerSlots; ++i) smp += d.sampler[i] || d.static_sampler[i] ? 1u : 0u;
++    return (cb & 0xffu) | ((srv & 0xffu) << 8) | ((uav & 0xffu) << 16) | ((smp & 0xffu) << 24);
++}
++static void DrawStateReceipt(const AgxD3d12CommandList *list, const AgxD3d12PipelineState *pso, UINT vertices,
++                             UINT instances, UINT start, INT base_vertex, UINT start_instance, bool indexed,
++                             const AgxD3d12Dispatch &vs_bind, const AgxD3d12Dispatch &ps_bind) {
++    static SRWLOCK lock = SRWLOCK_INIT;
++    static UINT keys[64][3];
++    static UINT count;
++    const UINT key[3] = {pso ? pso->ps_tag : 0u, list->rtvs,
++                         list->dsv.kind == kDescriptorDsv ? static_cast<UINT>(list->dsv.format) : 0xffffffffu};
++    bool fresh = false;
++    AcquireSRWLockExclusive(&lock);
++    UINT i = 0;
++    while (i < count && memcmp(keys[i], key, sizeof(key))) ++i;
++    if (i == count && count < 64) {
++        memcpy(keys[count++], key, sizeof(key));
++        fresh = true;
++    }
++    ReleaseSRWLockExclusive(&lock);
++    if (!fresh) return;
++    const D3D12DDI_VIEWPORT &v = list->viewport;
++    const UINT receipt[] = {key[0], static_cast<UINT>(static_cast<INT>(v.TopLeftX)), static_cast<UINT>(static_cast<INT>(v.TopLeftY)),
++        static_cast<UINT>(static_cast<INT>(v.Width)), static_cast<UINT>(static_cast<INT>(v.Height)),
++        static_cast<UINT>(static_cast<INT>(v.MinDepth * 1000.0f)), static_cast<UINT>(static_cast<INT>(v.MaxDepth * 1000.0f)),
++        static_cast<UINT>(list->scissor.left), static_cast<UINT>(list->scissor.top), static_cast<UINT>(list->scissor.right),
++        static_cast<UINT>(list->scissor.bottom), list->rtvs,
++        list->rtvs > 0 && list->rtv[0].heap ? static_cast<UINT>(list->rtv[0].format) : 0xffffffffu,
++        list->rtvs > 1 && list->rtv[1].heap ? static_cast<UINT>(list->rtv[1].format) : 0xffffffffu,
++        list->rtvs > 2 && list->rtv[2].heap ? static_cast<UINT>(list->rtv[2].format) : 0xffffffffu,
++        list->dsv.kind | (list->dsv.kind == kDescriptorDsv ? static_cast<UINT>(list->dsv.format) << 8 : 0u),
++        list->vb[0].heap ? list->vb[0].stride : 0xffffffffu, static_cast<UINT>(list->vb[0].offset),
++        list->vb[1].heap ? list->vb[1].stride : 0xffffffffu, indexed ? list->index_size : 0u,
++        indexed ? static_cast<UINT>(list->index_offset) : 0u, start, static_cast<UINT>(base_vertex), instances,
++        start_instance, vertices, BoundSlots(vs_bind), BoundSlots(ps_bind)};
++    AdmissionUmdDiagnostic("measure-d3d12-draw-state", S_OK, receipt, ARRAYSIZE(receipt));
++}
++#else
++template<class D>
++static void DrawStateReceipt(const AgxD3d12CommandList *, const AgxD3d12PipelineState *, UINT, UINT, UINT, INT, UINT,
++                             bool, const D &, const D &) {}
++#endif
+ /* C6b: DrawInstanced snapshots the graphics state; C6c resolves the
+  * graphics root signature for the VS and the PS (C27: and the GS, recorded
+  * as a kCommandGsBind slot just before the draw so draws without a GS keep
+@@ -6068,9 +6607,20 @@ static void RecordDraw(AgxD3d12CommandList *list, UINT vertices, UINT instances,
+         refusal = ResolveRoot(list, list->graphics_root, list->graphics_root_va, list->graphics_root_dwords,
+                               stage.visibility, &bind_slot->dispatch);
+     }
+-    const UINT receipt[] = {refusal, vertices, instances, list->rtvs, list->topology, indexed ? list->index_size : 0u,
+-                            pso ? pso->ps_tag : 0u};
+-    AdmissionUmdDiagnostic("measure-d3d12-draw", refusal ? E_NOTIMPL : S_OK, receipt, 7);
++    /* NWOAS-J274 PATCH P54 turn 2 (2789): one line per accepted draw made the
++     * refusals-only trace of Godot 80 MB (2788: 494,784 of 563,747 lines).
++     * Accepted draws now write the first 64 of a process and then every
++     * 65536th (eighth value = how many so far); every refused draw is still
++     * written. APPLE_AGX_D3D12_DRAW_RECEIPTS=all restores one per draw. */
++    static volatile LONG accepted_draws;
++    const LONG nth = refusal ? 0 : InterlockedIncrement(&accepted_draws);
++    if (refusal || nth <= 64 || !(nth & 0xffff) || DrawReceiptsAll()) {
++        const UINT receipt[] = {refusal, vertices, instances, list->rtvs, list->topology, indexed ? list->index_size : 0u,
++                                pso ? pso->ps_tag : 0u, static_cast<UINT>(nth)};
++        AdmissionUmdDiagnostic("measure-d3d12-draw", refusal ? E_NOTIMPL : S_OK, receipt, 8);
++    }
++    if (!refusal) DrawStateReceipt(list, pso, vertices, instances, start_vertex, base_vertex, start_instance, indexed,
++                                   vs_bind, ps_bind);
+     if (refusal) {
+         list->commands = first_slot;
+         ListError(list, refusal == 3u ? E_INVALIDARG : E_NOTIMPL);
+@@ -6865,12 +7415,382 @@ static void JobDrawRanges(const AgxD3d12Draw &d, const AgxD3d12OptionalBinds &op
+     JobStageRanges(sink, d.vs_bind, vertex);
+     JobStageRanges(sink, d.ps_bind, 0u);
+ }
++/* NWOAS-J274 PATCH P54 turn 4 (2791): APPLE_AGX_D3D12_DIAG 0x100. A draw
++ * with a DIAG target PSO (D3d12DiagTarget) leaves its RT0 pending; the first
++ * later draw that is not a target, or targets another RT0, first reads the
++ * pending RT0 back (AgxD3d12OwnerTextureAverage: Asahi flushes and waits for
++ * the writer), so the values are those after the last target draw of that
++ * pass (Godot: the opaque colour pass, before the sky / tonemap pass reads it).
++ * Receipt measure-d3d12-rt-average {ps_tag, RTV format, pass number, hr, pipe
++ * format, width, height, average R, G, B, A x 1000, pixels unlike pixel (0, 0),
++ * pixel (0, 0) R, G, B, A x 1000} (0x80000000 = NaN / infinite) for passes 1-4
++ * and every 32nd, at most 40 per process. */
++static __declspec(noinline) void DiagRtAverage(AGX_D3D12_OWNER *owner, const AgxD3d12Draw &d) {
++    static SRWLOCK lock = SRWLOCK_INIT;
++    static struct {
++        bool on;
++        AGX_D3D12_BUFFER texture;
++        const void *heap;
++        UINT level, layer, tag, format;
++    } pending = {};
++    static UINT passes, receipts;
++    const bool target = d.pso && D3d12DiagTarget(d.pso) && d.rtvs && d.rtv[0].heap;
++    AcquireSRWLockExclusive(&lock);
++    if (pending.on && (!target || pending.heap != static_cast<const void *>(d.rtv[0].heap) ||
++                       pending.level != d.rtv[0].level || pending.layer != d.rtv[0].first_layer)) {
++        pending.on = false;
++        const UINT n = ++passes;
++        if ((n <= 4u || !(n & 31u)) && receipts < 40u) {
++            ++receipts;
++            UINT out[12] = {};
++            const HRESULT hr = AgxD3d12OwnerTextureAverage(owner, &pending.texture, pending.level, pending.layer, out);
++            const UINT receipt[] = {pending.tag, pending.format, n, static_cast<UINT>(hr), out[0], out[1], out[2], out[3],
++                                    out[4], out[5], out[6], out[7], out[8], out[9], out[10], out[11]};
++            AdmissionUmdDiagnostic("measure-d3d12-rt-average", hr, receipt, ARRAYSIZE(receipt));
++        }
++    }
++    if (target && !pending.on) {
++        pending.on = true;
++        pending.texture = HeapBuffer(d.rtv[0].heap);
++        pending.heap = d.rtv[0].heap;
++        pending.level = d.rtv[0].level;
++        pending.layer = d.rtv[0].first_layer;
++        pending.tag = d.pso->ps_tag;
++        pending.format = static_cast<UINT>(d.rtv[0].format);
++    }
++    ReleaseSRWLockExclusive(&lock);
++}
++/* NWOAS-J274 PATCH P54 turn 5 (2792): APPLE_AGX_D3D12_DIAG 0x400. At the
++ * 1st, 2nd, 256th and 1024th draw of a DIAG target PSO (D3d12DiagTarget; give
++ * APPLE_AGX_D3D12_DIAG_TAG=eb0d061f for Godot's colour pass), one receipt per
++ * constant buffer and buffer SRV bound to its VS and PS: measure-d3d12-bind-dump
++ * {ps_tag, target draw number, stage 0 VS / 1 PS, kind (1 CBV root or slot,
++ * 2 CBV descriptor, 3 root constants, 4 SRV root or slot, 5 buffer SRV
++ * descriptor), slot, root parameter + 1 (0 table or none; 0xff unknown), GPU VA
++ * lo, hi, bytes, heap flags (CPU visible | placed alias << 1 | CPU mapped << 2
++ * | volume << 3), read hr, first 16 bytes of the owner buffer as 4 words,
++ * first 16 bytes of the heap's CPU view as 4 words (0xffffffff x 4 without
++ * one)}. The owner buffer is read through AgxD3d12OwnerBufferRead (Asahi waits
++ * for its writer): what the GPU holds after the commands replayed so far. A
++ * CPU-visible heap's CPU view is what the application wrote; the UMD copies
++ * the ranges a submission references at submission (umd_gpuva_windows.c
++ * CopyHeld), so the two may differ here before the first submission of the
++ * frame. Root constants: both sets are the root DWORDs. */
++static __declspec(noinline) void DiagBindDump(AGX_D3D12_OWNER *owner, const AgxD3d12Draw &d) {
++    if (!d.pso || !D3d12DiagTarget(d.pso)) return;
++    static volatile LONG target_draws;
++    const LONG n = InterlockedIncrement(&target_draws);
++    if (n != 1 && n != 2 && n != 256 && n != 1024) return;
++    const AgxD3d12Dispatch *stages[2] = {&d.vs_bind, &d.ps_bind};
++    for (UINT st = 0; st < 2; ++st) {
++        const AgxD3d12Dispatch &b = *stages[st];
++        auto emit = [&](UINT kind, UINT slot, UINT ref, const AgxD3d12Heap *heap, UINT64 offset, UINT64 bytes,
++                        const UINT *words) {
++            UINT w[4] = {}, cpu[4] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
++            HRESULT hr = S_OK;
++            UINT64 va = 0;
++            UINT flags = 0;
++            if (heap) {
++                va = heap->gpuva + offset;
++                flags = (heap->cpu_visible ? 1u : 0u) | (heap->alias ? 2u : 0u) | (heap->cpu ? 4u : 0u) |
++                        (heap->volume ? 8u : 0u);
++                const AGX_D3D12_BUFFER buffer = HeapBuffer(heap);
++                hr = AgxD3d12OwnerBufferRead(owner, &buffer, offset, w, sizeof(w));
++                if (heap->cpu && offset + sizeof(cpu) <= heap->bytes)
++                    memcpy(cpu, static_cast<const unsigned char *>(heap->cpu) + offset, sizeof(cpu));
++            } else if (words) {
++                memcpy(w, words, sizeof(w));
++                memcpy(cpu, words, sizeof(cpu));
++            }
++            const UINT receipt[] = {d.pso->ps_tag, static_cast<UINT>(n), st, kind, slot, ref,
++                                    static_cast<UINT>(va), static_cast<UINT>(va >> 32),
++                                    static_cast<UINT>(bytes > 0xffffffffull ? 0xffffffffull : bytes), flags,
++                                    static_cast<UINT>(hr), w[0], w[1], w[2], w[3], cpu[0], cpu[1], cpu[2], cpu[3]};
++            AdmissionUmdDiagnostic("measure-d3d12-bind-dump", hr, receipt, ARRAYSIZE(receipt));
++        };
++        for (UINT c = 0; c < kCbSlots; ++c) {
++#ifdef APPLE_AGX_GPUVA_WINSYS
++            const UINT ref = b.ref_cb_root[c];
++#else
++            const UINT ref = 0xffu;
++#endif
++            const AgxD3d12Descriptor *view = b.cb_descriptor[c];
++            if (view && view->kind == kDescriptorCbv && view->heap)
++                emit(2u, c, 0u, view->heap, view->offset, view->bytes, nullptr);
++            else if (b.cb_heap[c])
++                emit(1u, c, ref, b.cb_heap[c], b.cb_offset[c], b.cb_heap[c]->bytes - b.cb_offset[c], nullptr);
++            else if (b.cb_constants[c])
++                emit(3u, c, ref, nullptr, 0u, b.cb_count[c] * sizeof(UINT), &b.root_dwords[b.cb_constants[c] - 1u]);
++        }
++        for (UINT t = 0; t < kSrvSlots; ++t) {
++#ifdef APPLE_AGX_GPUVA_WINSYS
++            const UINT ref = b.ref_srv_root[t];
++#else
++            const UINT ref = 0xffu;
++#endif
++            const AgxD3d12Descriptor *view = b.srv_descriptor[t];
++            if (view && view->kind == kDescriptorSrvBuffer && view->heap)
++                emit(5u, t, 0u, view->heap, view->offset, view->bytes, nullptr);
++            else if (b.srv_heap[t])
++                emit(4u, t, ref, b.srv_heap[t], b.srv_offset[t], b.srv_heap[t]->bytes - b.srv_offset[t], nullptr);
++        }
++    }
++}
++/* NWOAS-J274 PATCH P54 turn 6 (2793): APPLE_AGX_D3D12_DIAG 0x800. At the 1st,
++ * 2nd, 256th and 1024th draw of a DIAG target PSO, what the vertex stage gets:
++ *  measure-d3d12-draw-args {ps_tag, target draw number, IndexCount (or
++ *    VertexCount), InstanceCount, StartIndex (StartVertex), BaseVertex,
++ *    StartInstance, index size (0 = not indexed), IB VA lo, hi, bytes from the
++ *    view to the end of its heap, then VB0, VB1, VB2: VA lo, hi, stride,
++ *    bytes to the end of the heap}. The UMD keeps no view SizeInBytes
++ *    (IASetVertexBuffers / IASetIndexBuffer record the heap and offset only).
++ *  measure-d3d12-draw-fetch {ps_tag, n, hr, the first 3 indices (StartIndex
++ *    .. + 2, read from the IB), then for each of those vertices (index +
++ *    BaseVertex) the 16 bytes of the input element at register 0 (Godot:
++ *    TEXCOORD0, R32G32B32_FLOAT position; element format in the 4th field of
++ *    each group), as raw words: format, w0, w1, w2}. GPU side: the owner
++ *    buffers through AgxD3d12OwnerBufferRead.
++ *  measure-d3d12-draw-instance {ps_tag, n, hr, CB slot of the root constants,
++ *    push[0] (Godot's instance index), root SRV slot, its VA lo, hi, the
++ *    instance record at push[0] * 176 (Godot InstanceData: rows 0..2 of the
++ *    model transform at 0, 16, 32; compressed AABB position at 48, size at 64)
++ *    as 20 words}.
++ *  measure-d3d12-draw-cbv {ps_tag, n, CB slot, byte offset, hr, 16 words}
++ *    for offsets 0 (registers 0..3: the projection, columns) and 176
++ *    (registers 11..14: three view rows and one more), of CB slot
++ *    APPLE_AGX_D3D12_DIAG_SCENE_SLOT (default 2: Godot's scene_data_block
++ *    cb100000000 is the third constant buffer of the Forward+ colour VS
++ *    2c296d4b in (space, register) order; another VS may need another slot).
++ *  measure-d3d12-draw-clip {ps_tag, n, then as float bits: local xyz
++ *    (position x AABB size + AABB position), world xyz (instance rows 0..2 .
++ *    (local, 1)), view xyz (scene registers 11..13 . (world, 1)), clip xyzw
++ *    (projection columns, registers 0..3), y negated}. This follows the
++ *    2c296d4b VS (pso-4408-20-2c296d4b-vs.ll 156-176 local, 289-301 and
++ *    598-648 model x view, 727-740 view position, 765-801 projection and the
++ *    negated y) on its plain path (instance flag bit 4 clear, 307-311); read it
++ *    for w <= 0, NaN and gross magnitudes. The raw words above allow an exact
++ *    recomputation. */
++static float DiagFloat(UINT w) {
++    float f;
++    memcpy(&f, &w, sizeof(f));
++    return f;
++}
++static UINT DiagBits(float f) {
++    UINT w;
++    memcpy(&w, &f, sizeof(w));
++    return w;
++}
++static __declspec(noinline) void DiagDrawFetch(AGX_D3D12_OWNER *owner, const AgxD3d12Draw &d) {
++    if (!d.pso || !D3d12DiagTarget(d.pso)) return;
++    static volatile LONG target_draws;
++    const LONG n = InterlockedIncrement(&target_draws);
++    if (n != 1 && n != 2 && n != 256 && n != 1024) return;
++    const UINT tag = d.pso->ps_tag;
++    auto read = [&](const AgxD3d12Heap *heap, UINT64 offset, void *out, UINT bytes) -> HRESULT {
++        if (!heap) return E_POINTER;
++        const AGX_D3D12_BUFFER buffer = HeapBuffer(heap);
++        return AgxD3d12OwnerBufferRead(owner, &buffer, offset, out, bytes);
++    };
++    {
++        UINT a[23] = {tag, static_cast<UINT>(n), d.vertices, d.instances, d.start_vertex, static_cast<UINT>(d.base_vertex),
++                      d.start_instance, d.index_size};
++        if (d.index_heap) {
++            const UINT64 va = d.index_heap->gpuva + d.index_offset;
++            a[8] = static_cast<UINT>(va);
++            a[9] = static_cast<UINT>(va >> 32);
++            a[10] = static_cast<UINT>(d.index_heap->bytes - d.index_offset);
++        }
++        for (UINT v = 0; v < 3 && v < kVertexBuffers; ++v) {
++            if (!d.vb[v].heap) continue;
++            const UINT64 va = d.vb[v].heap->gpuva + d.vb[v].offset;
++            a[11 + 4 * v] = static_cast<UINT>(va);
++            a[12 + 4 * v] = static_cast<UINT>(va >> 32);
++            a[13 + 4 * v] = d.vb[v].stride;
++            a[14 + 4 * v] = static_cast<UINT>(d.vb[v].heap->bytes - d.vb[v].offset);
++        }
++        AdmissionUmdDiagnostic("measure-d3d12-draw-args", S_OK, a, ARRAYSIZE(a));
++    }
++    /* the first 3 indices and the register-0 element of their vertices */
++    UINT idx[3] = {0, 1, 2};
++    HRESULT hr = S_OK;
++    if (d.index_size && d.index_heap) {
++        unsigned char raw[12] = {};
++        hr = read(d.index_heap, d.index_offset + static_cast<UINT64>(d.start_vertex) * d.index_size, raw, 3 * d.index_size);
++        for (UINT i = 0; i < 3; ++i) {
++            if (d.index_size == 2) {
++                uint16_t v16;
++                memcpy(&v16, raw + 2 * i, 2);
++                idx[i] = v16;
++            } else {
++                memcpy(&idx[i], raw + 4 * i, 4);
++            }
++        }
++    } else {
++        for (UINT i = 0; i < 3; ++i) idx[i] = d.start_vertex + i;
++    }
++    const D3D12DDIARG_INPUT_ELEMENT_DESC *pos = nullptr;
++    for (UINT e = 0; e < d.pso->elements && e < kPipelineElements; ++e)
++        if (d.pso->element[e].InputRegister == 0) pos = &d.pso->element[e];
++    UINT f[18] = {tag, static_cast<UINT>(n), 0, idx[0], idx[1], idx[2]};
++    float p0[3] = {};
++    for (UINT i = 0; i < 3; ++i) {
++        UINT w[4] = {};
++        HRESULT h = E_POINTER;
++        if (pos && pos->InputSlot < kVertexBuffers && d.vb[pos->InputSlot].heap) {
++            const AgxD3d12VertexBuffer &vb = d.vb[pos->InputSlot];
++            const INT64 vertex = static_cast<INT64>(idx[i]) + (d.index_size ? d.base_vertex : 0);
++            if (vertex >= 0)
++                h = read(vb.heap, vb.offset + static_cast<UINT64>(vertex) * vb.stride + pos->AlignedByteOffset, w, 12);
++        }
++        if (SUCCEEDED(hr) && FAILED(h)) hr = h;
++        f[6 + 4 * i] = pos ? static_cast<UINT>(pos->Format) : 0u;
++        f[7 + 4 * i] = w[0];
++        f[8 + 4 * i] = w[1];
++        f[9 + 4 * i] = w[2];
++        if (!i) for (int c = 0; c < 3; ++c) p0[c] = DiagFloat(w[c]);
++    }
++    f[2] = static_cast<UINT>(hr);
++    AdmissionUmdDiagnostic("measure-d3d12-draw-fetch", hr, f, ARRAYSIZE(f));
++    /* the instance record (root constants dword 0 = Godot's instance index, the root SRV) */
++    const AgxD3d12Dispatch &b = d.vs_bind;
++    UINT cslot = 0xffu, push0 = 0, sslot = 0xffu;
++    for (UINT c = 0; c < kCbSlots && cslot == 0xffu; ++c)
++        if (b.cb_constants[c]) {
++            cslot = c;
++            push0 = b.root_dwords[b.cb_constants[c] - 1u];
++        }
++    for (UINT t = 0; t < kSrvSlots && sslot == 0xffu; ++t)
++        if (b.srv_heap[t]) sslot = t; /* Godot's VS has one root SRV (instances) */
++    UINT inst[20] = {};
++    HRESULT hi = E_POINTER;
++    UINT64 iva = 0;
++    if (sslot != 0xffu) {
++        const UINT64 off = b.srv_offset[sslot] + static_cast<UINT64>(push0) * 176u;
++        iva = b.srv_heap[sslot]->gpuva + b.srv_offset[sslot];
++        hi = read(b.srv_heap[sslot], off, inst, 64);
++        if (SUCCEEDED(hi)) hi = read(b.srv_heap[sslot], off + 64, inst + 16, 16);
++    }
++    {
++        UINT r[28] = {tag, static_cast<UINT>(n), static_cast<UINT>(hi), cslot, push0, sslot, static_cast<UINT>(iva),
++                      static_cast<UINT>(iva >> 32)};
++        memcpy(r + 8, inst, sizeof(inst));
++        AdmissionUmdDiagnostic("measure-d3d12-draw-instance", hi, r, ARRAYSIZE(r));
++    }
++    /* scene matrices */
++    UINT scene_slot = 2u;
++    {
++        char v[8] = {};
++        const DWORD m = GetEnvironmentVariableA("APPLE_AGX_D3D12_DIAG_SCENE_SLOT", v, sizeof(v));
++        if (m && m < sizeof(v)) scene_slot = static_cast<UINT>(strtoul(v, nullptr, 0));
++    }
++    const AgxD3d12Heap *sheap = nullptr;
++    UINT64 soff = 0;
++    if (scene_slot < kCbSlots) {
++        const AgxD3d12Descriptor *view = b.cb_descriptor[scene_slot];
++        if (view && view->kind == kDescriptorCbv && view->heap) {
++            sheap = view->heap;
++            soff = view->offset;
++        } else if (b.cb_heap[scene_slot]) {
++            sheap = b.cb_heap[scene_slot];
++            soff = b.cb_offset[scene_slot];
++        }
++    }
++    float proj[16] = {}, view[16] = {};
++    const UINT offsets[2] = {0u, 176u};
++    for (UINT k = 0; k < 2; ++k) {
++        UINT w[16] = {};
++        const HRESULT hs = read(sheap, soff + offsets[k], w, 64);
++        if (k == 0) for (int i = 0; i < 16; ++i) proj[i] = DiagFloat(w[i]);
++        if (k == 1) for (int i = 0; i < 16; ++i) view[i] = DiagFloat(w[i]);
++        UINT r[21] = {tag, static_cast<UINT>(n), scene_slot, offsets[k], static_cast<UINT>(hs)};
++        memcpy(r + 5, w, sizeof(w));
++        AdmissionUmdDiagnostic("measure-d3d12-draw-cbv", hs, r, ARRAYSIZE(r));
++    }
++    /* approximate clip coordinates of the first vertex (see above) */
++    float local[3], world[3], vs[3], clip[4];
++    for (int c = 0; c < 3; ++c) local[c] = p0[c] * DiagFloat(inst[16 + c]) + DiagFloat(inst[12 + c]);
++    for (int r = 0; r < 3; ++r)
++        world[r] = DiagFloat(inst[4 * r]) * local[0] + DiagFloat(inst[4 * r + 1]) * local[1] +
++                   DiagFloat(inst[4 * r + 2]) * local[2] + DiagFloat(inst[4 * r + 3]);
++    for (int r = 0; r < 3; ++r) /* register 11 + r is view row r (xyz, translation in w) */
++        vs[r] = view[4 * r] * world[0] + view[4 * r + 1] * world[1] + view[4 * r + 2] * world[2] + view[4 * r + 3];
++    for (int r = 0; r < 4; ++r) /* projection register c is column c */
++        clip[r] = proj[r] * vs[0] + proj[4 + r] * vs[1] + proj[8 + r] * vs[2] + proj[12 + r];
++    clip[1] = -clip[1];
++    const UINT c15[15] = {tag, static_cast<UINT>(n), DiagBits(local[0]), DiagBits(local[1]), DiagBits(local[2]),
++                          DiagBits(world[0]), DiagBits(world[1]), DiagBits(world[2]), DiagBits(vs[0]), DiagBits(vs[1]),
++                          DiagBits(vs[2]), DiagBits(clip[0]), DiagBits(clip[1]), DiagBits(clip[2]), DiagBits(clip[3])};
++    AdmissionUmdDiagnostic("measure-d3d12-draw-clip", S_OK, c15, ARRAYSIZE(c15));
++}
++/* NWOAS-J274 PATCH P54 turn 7 (2794): APPLE_AGX_D3D12_DIAG 0x4000. A
++ * depth-only draw (no render target, a DSV, depth writes on: Godot's depth
++ * prepass 313e3dde / 38203963 and its shadow and atlas passes) leaves its
++ * depth texture pending; the first later draw that is not depth-only or uses
++ * another DSV first reads it back (AgxD3d12OwnerDepthAverage). Receipt
++ * measure-d3d12-depth-average {last PS tag, DSV format, pass number of that
++ * depth texture, hr, pipe format, width, height, average depth x 1e6, pixels
++ * unlike pixel (0, 0), pixel (0, 0) x 1e6, minimum, maximum x 1e6, pixels at
++ * 0, pixels at 1} for the 1st, 2nd, 64th and 256th pass of each depth texture
++ * (up to 16 textures), at most 64 lines. */
++static __declspec(noinline) void DiagDepthAverage(AGX_D3D12_OWNER *owner, const AgxD3d12Draw &d) {
++    static SRWLOCK lock = SRWLOCK_INIT;
++    static struct {
++        bool on;
++        AGX_D3D12_BUFFER texture;
++        const void *heap;
++        UINT level, layer, tag, format;
++    } pending = {};
++    static const void *seen_heap[16];
++    static UINT seen_count[16], receipts;
++    bool rt = false;
++    for (UINT r = 0; r < d.rtvs && r < 8u; ++r) rt = rt || d.rtv[r].heap;
++    const bool target = d.pso && !rt && d.dsv.kind == kDescriptorDsv && d.dsv.heap &&
++                        d.pso->depth_stencil.DepthEnable && d.pso->depth_stencil.DepthWriteMask;
++    AcquireSRWLockExclusive(&lock);
++    if (pending.on && (!target || pending.heap != static_cast<const void *>(d.dsv.heap) ||
++                       pending.level != d.dsv.level || pending.layer != d.dsv.first_layer)) {
++        pending.on = false;
++        UINT slot = 16u;
++        for (UINT i = 0; i < 16u; ++i)
++            if (seen_heap[i] == pending.heap || !seen_heap[i]) {
++                slot = i;
++                break;
++            }
++        UINT n = 0;
++        if (slot < 16u) {
++            seen_heap[slot] = pending.heap;
++            n = ++seen_count[slot];
++        }
++        if ((n == 1u || n == 2u || n == 64u || n == 256u) && receipts < 64u) {
++            ++receipts;
++            UINT out[12] = {};
++            const HRESULT hr = AgxD3d12OwnerDepthAverage(owner, &pending.texture, pending.level, pending.layer, out);
++            const UINT receipt[] = {pending.tag, pending.format, n, static_cast<UINT>(hr), out[0], out[1], out[2], out[3],
++                                    out[4], out[5], out[6], out[7], out[8], out[9]};
++            AdmissionUmdDiagnostic("measure-d3d12-depth-average", hr, receipt, ARRAYSIZE(receipt));
++        }
++    }
++    if (target && !pending.on) {
++        pending.on = true;
++        pending.texture = HeapBuffer(d.dsv.heap);
++        pending.heap = d.dsv.heap;
++        pending.level = d.dsv.level;
++        pending.layer = d.dsv.first_layer;
++        pending.format = static_cast<UINT>(d.dsv.format);
++    }
++    if (target) pending.tag = d.pso->ps_tag;
++    ReleaseSRWLockExclusive(&lock);
++}
+ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const AgxD3d12Draw &d, const AgxD3d12OptionalBinds &optional,
+                                                 AgxD3d12DrawScratch *scratch, const AgxD3d12Command *clears = nullptr,
+                                                 UINT clear_count = 0, AgxD3d12ClearAbsorbStats *stats = nullptr) {
+     /* the draw's owner records live in the caller's scratch (NewDrawScratch) */
+     if (!scratch) return E_OUTOFMEMORY;
+     if (clear_count > kDeferredClears) return E_INVALIDARG;
++    if (D3d12DiagMask() & 0x100u) DiagRtAverage(owner, d); /* P54 turn 4 */
++    if (D3d12DiagMask() & 0x400u) DiagBindDump(owner, d);  /* P54 turn 5 */
++    if (D3d12DiagMask() & 0x800u) DiagDrawFetch(owner, d); /* P54 turn 6 */
++    if (D3d12DiagMask() & 0x4000u) DiagDepthAverage(owner, d); /* P54 turn 7 */
+     for (UINT k = 0; k < clear_count; ++k) { /* rc76: the arguments the replay loop's clear branches pass */
+         AGX_D3D12_DRAW_CLEAR &out = scratch->clears[k];
+         memset(&out, 0, sizeof(out));
+@@ -6931,6 +7851,7 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
+     draw.Viewport[4] = d.viewport.MinDepth;
+     draw.Viewport[5] = d.viewport.MaxDepth;
+     draw.Scissor = d.scissor;
++    if (D3d12DiagMask() & 0x10u) draw.Scissor = {0, 0, 16384, 16384}; /* P54 t2 diagnostic: no scissor */
+     draw.Topology = d.topology;
+     for (UINT v = 0; v < kVertexBuffers; ++v) {
+         if (!d.vb[v].heap) continue;
+@@ -7009,9 +7930,33 @@ static __declspec(noinline) HRESULT ReplayDraw(AGX_D3D12_OWNER *owner, const Agx
+     if (optional.ds) slots |= SlotMinmax(scratch->ds_bind, key.slot[AGX_D3D12_HEAP_DS]);
+     if (minmax || slots)
+         if (void *variant = MinmaxVariant(owner, d.pso, key, false)) draw.Pipeline = static_cast<AGX_D3D12_GRAPHICS *>(variant);
+-    if (!clear_count) return AgxD3d12OwnerDraw(owner, &draw);
++    /* P54 turn 5 (2792): DIAG 0x200 notes the draw against its Asahi batch
++     * (measure-d3d12-pass-submit, agx_d3d12_windows.cpp owner_render_submit) */
++    const bool note = (D3d12DiagMask() & 0x200u) != 0;
++    /* P54 turn 8 (2795): DIAG 0x8000, measure-d3d12-asahi-draw (the owner's
++     * AgxD3d12OwnerDraw) for the 1st, 2nd, 256th and 1024th draw of a DIAG
++     * target PSO, through the owner's diagnostic scope flag 8 */
++    bool asahi_receipt = false;
++    if ((D3d12DiagMask() & 0x8000u) && d.pso && D3d12DiagTarget(d.pso)) {
++        static volatile LONG target_draws;
++        const LONG n = InterlockedIncrement(&target_draws);
++        asahi_receipt = n == 1 || n == 2 || n == 256 || n == 1024;
++    }
++    if (asahi_receipt) AgxD3d12OwnerSetDiagScope(d.pso->ps_tag, 8u);
++    struct DiagScopeEnd {
++        bool on;
++        ~DiagScopeEnd() {
++            if (on) AgxD3d12OwnerSetDiagScope(0u, 0u);
++        }
++    } diag_scope_end{asahi_receipt};
++    if (!clear_count) {
++        const HRESULT drawn = AgxD3d12OwnerDraw(owner, &draw);
++        if (note && SUCCEEDED(drawn)) AgxD3d12OwnerNoteDraw(owner, d.pso->ps_tag, d.vertices * d.instances);
++        return drawn;
++    }
+     UINT absorbed = 0, reason = 0;
+     const HRESULT hr = AgxD3d12OwnerDrawWithClears(owner, &draw, scratch->clears, clear_count, &absorbed, &reason);
++    if (note && SUCCEEDED(hr)) AgxD3d12OwnerNoteDraw(owner, d.pso->ps_tag, d.vertices * d.instances);
+     if (stats) {
+         stats->absorbed += absorbed;
+         if (absorbed) ++stats->absorbed_draws;
+@@ -7360,6 +8305,7 @@ static HRESULT ReplayAndSubmit(AgxD3d12CommandQueue *queue, UINT count, const D3
                   ? AgxD3d12OwnerSubmitForQueue(owner, queue->context)
                   : AgxD3d12OwnerSubmitAndWait(owner);
      }
@@ -555,7 +1363,7 @@ index 0b01d78..84daad5 100644
      if (FAILED(hr) && device && device->callbacks && device->callbacks->pfnSetErrorCb)
          device->callbacks->pfnSetErrorCb(device->runtime, hr);
  #endif
-@@ -7422,13 +7652,13 @@ static VOID APIENTRY ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE handle, UINT cou
+@@ -7422,13 +8368,13 @@ static VOID APIENTRY ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE handle, UINT cou
  #ifdef APPLE_AGX_D3D12_NATIVE_OWNER
      if (!count) return;
      if (!queue || !queue->device || !queue->context || !lists) {
@@ -571,7 +1379,7 @@ index 0b01d78..84daad5 100644
              return;
          }
      }
-@@ -7699,7 +7929,7 @@ static VOID APIENTRY CreateDepthStencilState0025(D3D12DDI_HDEVICE device,
+@@ -7699,7 +8645,7 @@ static VOID APIENTRY CreateDepthStencilState0025(D3D12DDI_HDEVICE device,
      const D3D12DDI_DEPTH_STENCIL_DESC_0025 *desc, D3D12DDI_HDEPTHSTENCILSTATE handle) {
      D3D12DDI_DEPTH_STENCIL_DESC_0010 legacy = {};
      if (!ProjectR3Depth(desc, &legacy)) {
@@ -580,7 +1388,7 @@ index 0b01d78..84daad5 100644
          return;
      }
      CreateDepthStencilState0010(device, &legacy, handle);
-@@ -7997,14 +8227,14 @@ static VOID APIENTRY Present0028(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMAND
+@@ -7997,14 +8943,14 @@ static VOID APIENTRY Present0028(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HCOMMAND
   * implies (DepthBoundsTestSupported, ProgrammableSamplePositionsTier and
   * protected sessions are 0): the defaults a list reset may set. */
  static VOID APIENTRY OMSetDepthBounds(D3D12DDI_HCOMMANDLIST handle, FLOAT min, FLOAT max) {
@@ -598,7 +1406,7 @@ index 0b01d78..84daad5 100644
  }
  /* the mask only applies to PSOs that enable view-instance masking, which
   * CreatePipelineState0033 refuses */
-@@ -8441,10 +8671,10 @@ static VOID APIENTRY RSSetShadingRate0062(D3D12DDI_HCOMMANDLIST handle, D3D12DDI
+@@ -8441,10 +9387,10 @@ static VOID APIENTRY RSSetShadingRate0062(D3D12DDI_HCOMMANDLIST handle, D3D12DDI
      if (rate != D3D12DDI_SHADING_RATE_0062_1X1 ||
          (combiners && (combiners[0] != D3D12DDI_SHADING_RATE_COMBINER_0062_PASSTHROUGH ||
                         combiners[1] != D3D12DDI_SHADING_RATE_COMBINER_0062_PASSTHROUGH)))
@@ -611,6 +1419,1275 @@ index 0b01d78..84daad5 100644
  }
  static_assert(std::is_same_v<decltype(&CalcPrivateCommandQueueSize0050), PFND3D12DDI_CALCPRIVATECOMMANDQUEUESIZE_0050>);
  static_assert(std::is_same_v<decltype(&CreateCommandQueue0050), PFND3D12DDI_CREATECOMMANDQUEUE_0050>);
+diff --git a/drivers/apple-agx/mesa/dxbc/dxbc_resources.h b/drivers/apple-agx/mesa/dxbc/dxbc_resources.h
+index 1d5ae8c..90a3637 100644
+--- a/drivers/apple-agx/mesa/dxbc/dxbc_resources.h
++++ b/drivers/apple-agx/mesa/dxbc/dxbc_resources.h
+@@ -14,6 +14,14 @@ enum dxbc_srv_dimension {
+    DXBC_SRV_3D = 4,
+    DXBC_SRV_1D = 5,
+    DXBC_SRV_1D_ARRAY = 6,
++   /* NWOAS-J274 PATCH P54 turn 11 (2798): the 2D shader forms. A 2D-array
++    * texture instruction needs a 2D-array descriptor on the AGX: a one-layer
++    * texture's view took the resource's PIPE_TEXTURE_2D target and Texture2DArray
++    * loads read only the clear colour on hardware (2797 G1 x-sm6-tonemap-*-2da-*,
++    * Godot Mobile's tonemap input_color). srv_texture_template (winsys) makes the
++    * view target follow these. */
++   DXBC_SRV_2D_ARRAY = 7, /* 2D or multisample, arrayed */
++   DXBC_SRV_2D = 8,       /* 2D, not arrayed */
+ };
+ #define DXBC_UAV_DIMENSION_SLOTS 8
+ enum dxbc_uav_dimension {
+diff --git a/drivers/apple-agx/mesa/dxbc/dxbc_to_nir.c b/drivers/apple-agx/mesa/dxbc/dxbc_to_nir.c
+index cb8ed67..d7dc23b 100644
+--- a/drivers/apple-agx/mesa/dxbc/dxbc_to_nir.c
++++ b/drivers/apple-agx/mesa/dxbc/dxbc_to_nir.c
+@@ -4120,6 +4120,10 @@ srv_dimension(const nir_tex_instr *tex)
+ {
+    return tex->sampler_dim == GLSL_SAMPLER_DIM_1D ? (tex->is_array ? DXBC_SRV_1D_ARRAY : DXBC_SRV_1D) :
+           tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? DXBC_SRV_3D :
++          /* P54 turn 11 (2798): the 2D forms apart (dxbc_resources.h) */
++          (tex->sampler_dim == GLSL_SAMPLER_DIM_2D || tex->sampler_dim == GLSL_SAMPLER_DIM_MS) && tex->is_array ?
++             DXBC_SRV_2D_ARRAY :
++          tex->sampler_dim == GLSL_SAMPLER_DIM_2D ? DXBC_SRV_2D :
+           tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE ? DXBC_SRV_OTHER :
+           tex->is_array ? DXBC_SRV_CUBE_ARRAY : DXBC_SRV_CUBE;
+ }
+@@ -4234,3 +4238,192 @@ fail:
+    memset(dimensions, 0, DXBC_UAV_DIMENSION_SLOTS);
+    return false;
+ }
++
++/* NWOAS-J274 PATCH P54 turn 7 (2794): the D3D12 owner's NIR diagnostics
++ * (dxbc_to_nir.h). Inserted at the end of the entry point, after the output
++ * copies dxbc_nir_finalize placed there (nir_lower_io_vars_to_temporaries). */
++static nir_variable *
++diag_position_output(nir_shader *nir)
++{
++   nir_foreach_shader_out_variable(var, nir)
++      if (var->data.location == VARYING_SLOT_POS)
++         return var;
++   return NULL;
++}
++
++bool
++dxbc_nir_diag_vs_position(nir_shader *nir)
++{
++   if (!nir || nir->info.stage != MESA_SHADER_VERTEX)
++      return false;
++   nir_variable *pos = diag_position_output(nir);
++   if (!pos || !glsl_type_is_vector(pos->type) || glsl_get_vector_elements(pos->type) != 4)
++      return false;
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_at(nir_after_impl(impl));
++   /* only vertex IDs 1 and 2 leave the corner (-1, -1): a triangle covers the
++    * viewport only when it holds both, so a draw of N triangles yields a few
++    * full-viewport ones, not N (2792 G10c: N full-viewport triangles from
++    * kDiagTriangleVs exhausted memory, 8007000e) */
++   nir_def *k = nir_load_vertex_id_zero_base(&b); /* as SV_VertexID above (824) */
++   nir_def *x = nir_bcsel(&b, nir_ieq_imm(&b, k, 1), nir_imm_float(&b, 3.0f), nir_imm_float(&b, -1.0f));
++   nir_def *y = nir_bcsel(&b, nir_ieq_imm(&b, k, 2), nir_imm_float(&b, 3.0f), nir_imm_float(&b, -1.0f));
++   nir_store_var(&b, pos, nir_vec4(&b, x, y, nir_imm_float(&b, 0.5f), nir_imm_float(&b, 1.0f)), 0xf);
++   nir_progress(true, impl, nir_metadata_none);
++   nir_shader_gather_info(nir, impl);
++   return true;
++}
++
++static void
++diag_zero_deref(nir_builder *b, nir_deref_instr *deref)
++{
++   const struct glsl_type *type = deref->type;
++   if (glsl_type_is_vector_or_scalar(type)) {
++      nir_store_deref(b, deref,
++                      nir_imm_zero(b, glsl_get_vector_elements(type), glsl_get_bit_size(type)),
++                      nir_component_mask(glsl_get_vector_elements(type)));
++   } else if (glsl_type_is_array(type)) {
++      for (unsigned i = 0; i < glsl_get_length(type); ++i)
++         diag_zero_deref(b, nir_build_deref_array_imm(b, deref, i));
++   }
++}
++
++bool
++dxbc_nir_diag_vs_zero_outputs(nir_shader *nir)
++{
++   if (!nir || nir->info.stage != MESA_SHADER_VERTEX || !diag_position_output(nir))
++      return false;
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   nir_builder b = nir_builder_at(nir_after_impl(impl));
++   nir_foreach_shader_out_variable(var, nir) {
++      if (var->data.location == VARYING_SLOT_POS)
++         continue;
++      diag_zero_deref(&b, nir_build_deref_var(&b, var));
++   }
++   nir_progress(true, impl, nir_metadata_none);
++   nir_shader_gather_info(nir, impl);
++   return true;
++}
++
++bool
++dxbc_nir_print_file(nir_shader *nir, const char *path)
++{
++   if (!nir || !path)
++      return false;
++   FILE *f = fopen(path, "w");
++   if (!f)
++      return false;
++   nir_print_shader(nir, f);
++   fclose(f);
++   return true;
++}
++
++/* NWOAS-J274 PATCH P54 turn 9 (2796): the VS-halving diagnostics
++ * (dxbc_to_nir.h) */
++static bool
++diag_zero_tex(nir_builder *b, nir_instr *instr, void *data)
++{
++   (void)data;
++   if (instr->type == nir_instr_type_tex) {
++      nir_tex_instr *tex = nir_instr_as_tex(instr);
++      b->cursor = nir_before_instr(instr);
++      nir_def_rewrite_uses(&tex->def, nir_imm_zero(b, tex->def.num_components, tex->def.bit_size));
++      nir_instr_remove(instr);
++      return true;
++   }
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   switch (intr->intrinsic) {
++   case nir_intrinsic_image_load:
++   case nir_intrinsic_image_deref_load:
++   case nir_intrinsic_bindless_image_load:
++   case nir_intrinsic_image_size:
++   case nir_intrinsic_image_deref_size:
++   case nir_intrinsic_image_samples:
++   case nir_intrinsic_image_deref_samples:
++      b->cursor = nir_before_instr(instr);
++      nir_def_rewrite_uses(&intr->def, nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
++      nir_instr_remove(instr);
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++diag_zero_buffer(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   (void)data;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_ubo:
++   case nir_intrinsic_load_ubo_vec4:
++   case nir_intrinsic_load_ssbo:
++   case nir_intrinsic_load_global:
++   case nir_intrinsic_load_global_constant:
++   case nir_intrinsic_load_push_constant:
++      b->cursor = nir_before_instr(&intr->instr);
++      nir_def_rewrite_uses(&intr->def, nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
++      nir_instr_remove(&intr->instr);
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++diag_zero_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   (void)data;
++   if (intr->intrinsic != nir_intrinsic_load_deref)
++      return false;
++   nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
++   if (!var || var->data.mode != nir_var_shader_in)
++      return false;
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def_rewrite_uses(&intr->def, nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
++   nir_instr_remove(&intr->instr);
++   return true;
++}
++
++static void
++diag_cleanup(nir_shader *nir, nir_variable_mode modes)
++{
++   NIR_PASS(_, nir, nir_opt_dce);
++   nir_remove_dead_derefs(nir);
++   NIR_PASS(_, nir, nir_remove_dead_variables, modes, NULL);
++   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++}
++
++bool
++dxbc_nir_diag_vs_zero_textures(nir_shader *nir)
++{
++   if (!nir || nir->info.stage != MESA_SHADER_VERTEX)
++      return false;
++   bool progress = nir_shader_instructions_pass(nir, diag_zero_tex, nir_metadata_control_flow, NULL);
++   if (progress)
++      diag_cleanup(nir, nir_var_uniform | nir_var_image);
++   return progress;
++}
++
++bool
++dxbc_nir_diag_vs_zero_buffers(nir_shader *nir)
++{
++   if (!nir || nir->info.stage != MESA_SHADER_VERTEX)
++      return false;
++   bool progress = nir_shader_intrinsics_pass(nir, diag_zero_buffer, nir_metadata_control_flow, NULL);
++   if (progress)
++      diag_cleanup(nir, nir_var_mem_ubo | nir_var_mem_ssbo);
++   return progress;
++}
++
++bool
++dxbc_nir_diag_vs_zero_inputs(nir_shader *nir)
++{
++   if (!nir || nir->info.stage != MESA_SHADER_VERTEX)
++      return false;
++   bool progress = nir_shader_intrinsics_pass(nir, diag_zero_input, nir_metadata_control_flow, NULL);
++   if (progress)
++      diag_cleanup(nir, nir_var_shader_in);
++   return progress;
++}
+diff --git a/drivers/apple-agx/mesa/dxbc/dxbc_to_nir.h b/drivers/apple-agx/mesa/dxbc/dxbc_to_nir.h
+index b55cbcd..22d03d2 100644
+--- a/drivers/apple-agx/mesa/dxbc/dxbc_to_nir.h
++++ b/drivers/apple-agx/mesa/dxbc/dxbc_to_nir.h
+@@ -87,6 +87,34 @@ dxbc_to_nir_hs(const struct dxbc_program *program,
+  * standard optimization loop; the shader info is gathered and validated. */
+ void dxbc_nir_finalize(struct nir_shader *nir);
+ 
++/* NWOAS-J274 PATCH P54 turn 7 (2794), diagnostics (APPLE_AGX_D3D12_DIAG
++ * 0x1000 / 0x2000, the D3D12 owner's create_shader): on a finalized vertex
++ * shader (outputs still variables, written at the end), after the last
++ * output store,
++ *   dxbc_nir_diag_vs_position  overwrites the position output from the
++ *     vertex ID: (id == 1 ? 3 : -1, id == 2 ? 3 : -1, 0.5, 1), so only a
++ *     triangle holding vertices 1 and 2 covers the viewport; every other
++ *     output and computation stays;
++ *   dxbc_nir_diag_vs_zero_outputs  writes zero to every other output
++ *     (vector, scalar or array of those; the position stays).
++ * Both return false when the shader has no position output.
++ * dxbc_nir_print_file writes nir_print_shader text to a file. */
++bool dxbc_nir_diag_vs_position(struct nir_shader *nir);
++bool dxbc_nir_diag_vs_zero_outputs(struct nir_shader *nir);
++bool dxbc_nir_print_file(struct nir_shader *nir, const char *path);
++
++/* NWOAS-J274 PATCH P54 turn 9 (2796), diagnostics (APPLE_AGX_D3D12_DIAG
++ * 0x10000 / 0x20000 / 0x40000): on a finalized vertex shader, the results of
++ * every texture instruction (sampling, texel fetch, buffer-texture fetch:
++ * the DXIL raw and structured SRVs) and image load, of every load_ubo /
++ * load_ssbo / load_global, or of every vertex input read become zero; the
++ * instructions go, then dead code and variables, and the shader info is
++ * gathered again (textures_used, inputs_read). Return false when nothing
++ * was replaced. */
++bool dxbc_nir_diag_vs_zero_textures(struct nir_shader *nir);
++bool dxbc_nir_diag_vs_zero_buffers(struct nir_shader *nir);
++bool dxbc_nir_diag_vs_zero_inputs(struct nir_shader *nir);
++
+ /* RC75: D3D12 root descriptors carry no size (Microsoft "Resource Binding"
+  * spec, Using Descriptors Directly in the Root Arguments: "there is no size
+  * parameter in root descriptors defining where out of bounds behavior would
+diff --git a/drivers/apple-agx/mesa/dxil/agx_dxil_to_nir.c b/drivers/apple-agx/mesa/dxil/agx_dxil_to_nir.c
+index 89c9274..ad18f3c 100644
+--- a/drivers/apple-agx/mesa/dxil/agx_dxil_to_nir.c
++++ b/drivers/apple-agx/mesa/dxil/agx_dxil_to_nir.c
+@@ -674,6 +674,8 @@ from_result(dxil_spv_result r)
+    }
+ }
+ 
++void (*agx_dxil_spirv_hook)(const void *words, size_t bytes, int stage);
++
+ static nir_shader *
+ spirv_nir(const uint32_t *words, size_t count, mesa_shader_stage stage, const char *entry,
+           const struct nir_shader_compiler_options *options)
+@@ -1040,6 +1042,8 @@ agx_dxil_to_nir(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDI
+          snprintf(result->error, sizeof(result->error), "dxil-spirv conversion failed (%d)", (int)r);
+       goto done;
+    }
++   if (agx_dxil_spirv_hook) /* P54 turn 7: diagnostic dump */
++      agx_dxil_spirv_hook(spirv.data, spirv.size, (int)result->stage);
+    nir = spirv_nir(spirv.data, spirv.size / 4, result->stage, "main", options);
+    if (!nir) {
+       snprintf(result->error, sizeof(result->error), "spirv_to_nir failed");
+@@ -1157,6 +1161,45 @@ agx_dxil_to_nir(const void *data, size_t bytes, const uint32_t limits[DXBC_BINDI
+ 
+    /* the DXBC frontend's tail: outputs at the end, shared memory, opt loop */
+    dxbc_nir_finalize(nir);
++   /* NWOAS-J274 PATCH P54 turn 9 (2796): Asahi clamps a bindless texture
++    * index to info.num_textures - 1 (agx_nir_lower_bindings.c lower(): umin
++    * with num_textures - 1), and texel fetches from buffer textures (the DXIL
++    * raw and structured SRVs) always go bindless (agx_nir_needs_texture_crawl).
++    * nir_shader_gather_info counts num_textures from the texture variables
++    * left after dead-variable removal, while textures_used keeps the dense
++    * slot numbers: Godot 4.7's 3D vertex shaders declare 11 SRVs and read
++    * slots 8 (instances) and 10 (transforms) only, so num_textures was 2
++    * ("num_textures: 2", "textures_used ... 0x500" in the 2795 -agx.nir
++    * dumps) and both fetches read descriptor 1 (load_texture_handle_agx (1)):
++    * the wrong buffer, and no 3D draw of Godot produced a pixel (2795
++    * hardware, NWGD_SCENE=2). As for the images (C41B above), a placeholder
++    * texture variable covers each slot below the highest used one that no
++    * variable covers, so num_textures spans the slots.
++    * APPLE_AGX_DXIL_TEXTURE_GAPS=0 leaves the old count, for a hardware
++    * comparison. */
++   {
++      const char *gaps = getenv("APPLE_AGX_DXIL_TEXTURE_GAPS");
++      const unsigned span = BITSET_LAST_BIT(nir->info.textures_used);
++      bool added = false;
++      for (unsigned u = 0; (!gaps || strcmp(gaps, "0")) && u < span; ++u) {
++         bool covered = false;
++         nir_foreach_variable_with_modes(var, nir, nir_var_uniform) {
++            const unsigned textures = glsl_type_get_texture_count(var->type) + glsl_type_get_sampler_count(var->type);
++            if (!textures || var->data.bindless || var->data.binding >= HEAP_BINDING)
++               continue;
++            covered |= u >= var->data.binding && u < var->data.binding + textures;
++         }
++         if (covered)
++            continue;
++         nir_variable *gap = nir_variable_create(nir, nir_var_uniform,
++                                                 glsl_texture_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_UINT),
++                                                 "t_unused");
++         gap->data.binding = u;
++         added = true;
++      }
++      if (added)
++         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
++   }
+    /* EXP1859: dxilconv turns a fork phase over an index range (dcl_indexrange
+     * o0.x 3) into a loop writing SV_TessFactor by a dynamic index; the
+     * tessellation levels are compact patch arrays the DXBC frontend writes
+diff --git a/drivers/apple-agx/mesa/dxil/agx_dxil_to_nir.h b/drivers/apple-agx/mesa/dxil/agx_dxil_to_nir.h
+index 70cb28d..612f83d 100644
+--- a/drivers/apple-agx/mesa/dxil/agx_dxil_to_nir.h
++++ b/drivers/apple-agx/mesa/dxil/agx_dxil_to_nir.h
+@@ -54,6 +54,12 @@ enum agx_dxil_nir_status agx_dxil_to_nir(const void *data, size_t bytes,
+                                          const struct nir_shader_compiler_options *options,
+                                          struct agx_dxil_nir_result *result);
+ 
++/* NWOAS-J274 PATCH P54 turn 7 (2794), diagnostic: when set (the D3D12
++ * owner's translation dump, APPLE_AGX_D3D12_DUMP_TAG), called with the
++ * dxil-spirv SPIR-V of each translated program (bytes, the Mesa stage)
++ * before spirv_to_nir. */
++extern void (*agx_dxil_spirv_hook)(const void *words, size_t bytes, int stage);
++
+ /* M1: rewrites (x & M) * 2^s (amul, imul or ishl) to x * 2^s when M keeps the
+  * low 32 - s bits (an identity in 32-bit arithmetic); run by agx_dxil_to_nir
+  * unless APPLE_AGX_DXIL_INDEX_MASK=0. */
+diff --git a/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp b/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp
+index ed8e5a9..426af91 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp
++++ b/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.cpp
+@@ -175,6 +175,15 @@ struct AGX_D3D12_OWNER {
+    * thread-safe, so every entry point holds this recursive lock, and
+    * ExecuteCommandLists holds it across a whole replay and submission. */
+   CRITICAL_SECTION Lock;
++  /* NWOAS-J274 PATCH P54 turn 11 (2798): the draws' texture sampler views,
++   * kept from one draw to the next until the submission (cached_sampler_view,
++   * owner_view_cache_flush). Each entry holds one view reference. */
++  struct {
++    struct pipe_resource *Texture;
++    struct pipe_sampler_view Templ;
++    struct pipe_sampler_view *View;
++  } ViewCache[256];
++  UINT ViewCacheHits, ViewCacheMisses, ViewCacheEntries;
+ };
+ namespace {
+ struct OwnerLock {
+@@ -185,6 +194,11 @@ struct OwnerLock {
+   OwnerLock &operator=(const OwnerLock &) = delete;
+ };
+ } // namespace
++/* P54 turn 11 (2798): the draw view cache (defined before unbind_stage) */
++static struct pipe_sampler_view *cached_sampler_view(AGX_D3D12_OWNER *owner, struct pipe_context *pipe,
++                                                     struct pipe_resource *texture,
++                                                     const struct pipe_sampler_view *templ);
++static void owner_view_cache_flush(AGX_D3D12_OWNER *owner);
+ extern "C" void AgxD3d12OwnerLock(AGX_D3D12_OWNER *owner) { if (owner) EnterCriticalSection(&owner->Lock); }
+ extern "C" void AgxD3d12OwnerUnlock(AGX_D3D12_OWNER *owner) { if (owner) LeaveCriticalSection(&owner->Lock); }
+ 
+@@ -595,6 +609,67 @@ extern "C" void (*AgxWin32TileLayoutHook)(const uint32_t *values, unsigned count
+ static void owner_tile_layout(const uint32_t *values, unsigned count) {
+   AdmissionUmdDiagnostic("measure-render-tile-layout", S_OK, values, count);
+ }
++/* NWOAS-J274 PATCH P54 turn 5 (2792): APPLE_AGX_D3D12_DIAG 0x200.
++ * AgxD3d12OwnerNoteDraw notes each replayed D3D12 draw against the Asahi
++ * batch it went to; the render submit hook (agx_win32_gpuva_batch.c) writes
++ * measure-d3d12-pass-submit {render number, command VA lo, hi, render width,
++ * height, Asahi draws, colour buffers | depth/stencil << 8, colour buffer 0
++ * pipe format, depth/stencil pipe format, D3D12 draws noted, first PS tag,
++ * last PS tag, distinct PS tags (up to 255), vertices x instances noted (sum,
++ * saturating)} and forgets the batch. The command VA is the key of
++ * measure-umd-submit / measure-gpu-completion fields 2-3, so a render joins
++ * its sequence number, measure-gpu-stages and measure-gpu-tvb exactly. */
++extern "C" void (*AgxWin32RenderSubmitHook)(const void *batch, const uint32_t *values, unsigned count);
++extern "C" const void *AgxWin32CurrentBatch(struct pipe_context *pipe);
++static SRWLOCK owner_pass_lock = SRWLOCK_INIT;
++static struct OwnerPassNote {
++  const void *batch;
++  UINT draws, first_tag, last_tag, tags, vertices;
++} owner_pass_notes[16];
++static UINT owner_pass_renders;
++static void owner_render_submit(const void *batch, const uint32_t *values, unsigned count) {
++  OwnerPassNote note = {};
++  AcquireSRWLockExclusive(&owner_pass_lock);
++  for (auto &n : owner_pass_notes)
++    if (n.batch && n.batch == batch) {
++      note = n;
++      n = OwnerPassNote{};
++      break;
++    }
++  const UINT number = ++owner_pass_renders;
++  ReleaseSRWLockExclusive(&owner_pass_lock);
++  UINT out[14] = {number};
++  for (unsigned i = 0; i < count && i < 8u; ++i) out[1 + i] = values[i];
++  out[9] = note.draws;
++  out[10] = note.first_tag;
++  out[11] = note.last_tag;
++  out[12] = note.tags;
++  out[13] = note.vertices;
++  AdmissionUmdDiagnostic("measure-d3d12-pass-submit", S_OK, out, 14u);
++}
++extern "C" void AgxD3d12OwnerNoteDraw(AGX_D3D12_OWNER *owner, unsigned tag, unsigned vertices) {
++  if (!owner || !owner->Context) return;
++  const void *batch = AgxWin32CurrentBatch(owner->Context);
++  if (!batch) return;
++  AcquireSRWLockExclusive(&owner_pass_lock);
++  OwnerPassNote *slot = NULL, *free_slot = NULL;
++  for (auto &n : owner_pass_notes) {
++    if (n.batch == batch) { slot = &n; break; }
++    if (!n.batch && !free_slot) free_slot = &n;
++  }
++  if (!slot && free_slot) {
++    slot = free_slot;
++    slot->batch = batch;
++    slot->first_tag = tag;
++  }
++  if (slot) {
++    ++slot->draws;
++    if (slot->last_tag != tag && slot->tags < 255u) ++slot->tags;
++    slot->last_tag = tag;
++    slot->vertices = slot->vertices > 0xffffffffu - vertices ? 0xffffffffu : slot->vertices + vertices;
++  }
++  ReleaseSRWLockExclusive(&owner_pass_lock);
++}
+ /* rc118 receipt-only: measure-batch-deps {kind (1 render, 2 compute),
+  * conflict mask (agx_win32_batch_deps.h), reads, writes} per batch. */
+ extern "C" void (*AgxWin32BatchDepsHook)(const uint32_t *values, unsigned count);
+@@ -888,6 +963,7 @@ extern "C" HRESULT AgxD3d12OwnerDestroy(AGX_D3D12_OWNER *owner) {
+     AdmissionUmdGpuCompletionDrain(&owner->Runtime, &owner->CompletionCursor);
+ #endif
+   }
++  owner_view_cache_flush(owner); /* P54 turn 11: before the context goes */
+   owner->Backend.Closing = 1;
+   if (owner->UploadStaging) AgxWin32AsahiResourceRelease(&owner->UploadStaging);
+   if (owner->DownloadStaging) AgxWin32AsahiResourceRelease(&owner->DownloadStaging);
+@@ -1192,6 +1268,11 @@ extern "C" HRESULT AgxD3d12OwnerCreate(const AGX_D3D12_OWNER_ARGS *args, AGX_D3D
+     AgxWin32BoTimeHook = owner_bo_time;
+     AgxWin32GpuOnlyMapHook = owner_gpu_only_map;
+     AgxWin32TileLayoutHook = owner_tile_layout;
++    { /* P54 turn 5: DIAG 0x200 (the UMD reads the same variable) */
++      char diag[16] = {};
++      const DWORD n = GetEnvironmentVariableA("APPLE_AGX_D3D12_DIAG", diag, sizeof(diag));
++      if (n && n < sizeof(diag) && (strtoul(diag, NULL, 0) & 0x200u)) AgxWin32RenderSubmitHook = owner_render_submit;
++    }
+     AgxWin32BatchDepsHook = owner_batch_deps;
+     AgxWin32BatchKindHook = owner_batch_kind; /* OV1/OV2 */
+     AgxWin32RenderTaHook = owner_render_ta;   /* OV5 */
+@@ -2147,9 +2228,17 @@ extern "C" HRESULT AgxD3d12QueryTexture3D(DXGI_FORMAT format,unsigned width,unsi
+ }
+ 
+ /* C23 ordinary nonarray1D: same complete native query for sizing and creation. */
++/* NWOAS-J274 PATCH P54 turn 2 (2789): the format list here was R32_UINT and
++ * R8G8B8A8_UNORM only, so Godot's 1D textures (created in their typeless
++ * family, R8G8B8A8_TYPELESS) got no layout: CheckResourceAllocationInfo
++ * answered ResourceDataSize ~0 (agx_d3d12_ddi.cpp, the TEXTURE1D branch) and
++ * the runtime reported 0xffffffffffff0000 with 64 KiB alignment and refused
++ * the placement with E_INVALIDARG (2788 hardware, nwd3d12_godotinit
++ * placed-1d). Every format the checks below already require -- one
++ * uncompressed 4-byte texel, as the level spans assume -- takes the same
++ * layout (the typeless members translate to their UNORM storage). */
+ static bool texture1d_template(DXGI_FORMAT format,unsigned width,unsigned levels,unsigned bind,struct pipe_resource *templ) {
+   if(!templ || !width || width>16384 || !levels || levels>15 ||
+-     (format!=DXGI_FORMAT_R32_UINT && format!=DXGI_FORMAT_R8G8B8A8_UNORM) ||
+      (bind&~AGX_D3D12_BIND_SAMPLER)) return false;
+   unsigned legal=1;for(unsigned n=width;n>1;n>>=1)++legal;if(levels>legal)return false;
+   const enum pipe_format physical=FormatTranslate(format,FALSE);
+@@ -2285,7 +2374,17 @@ static unsigned texture_layer_extent(const struct pipe_resource *resource,unsign
+  * EXP1882: the Windows agx_clear refuses a scissor (upstream asserts
+  * clear_scissored is unsupported) and faults the context -- D3D9On12's
+  * first Clear did that. A rect covering the whole surface clears without a
+- * scissor; a partial rect is refused (returns false) before pipe->clear. */
++ * scissor. NWOAS-J274 PATCH P54 turn 10 (2797): a partial rect was refused
++ * (returned false -> E_NOTIMPL -> device removed: Godot's shadow atlas clears
++ * one 1024 x 1024 cell of its 4096 x 4096 depth atlas, 2796 hardware scene
++ * 23 "reject-d3d12-device-error 0000001f 80004001 ... 00000047"). Partial
++ * rects now clear through Gallium's CPU helpers util_clear_render_target /
++ * util_clear_depth_stencil (u_surface.c: texture_map of the rect, which
++ * waits for the texture's writers, then a fill), every layer of the view,
++ * each rect clipped to the level. Slow (a map per rect) but exact; the
++ * receipt measure-d3d12-clear-rect {rect, rects, left, top, right, bottom,
++ * level width, height} (hr S_OK now) is written for the first 16 partial
++ * rects of a process and every 256th. */
+ static bool clear_view_layers(AGX_D3D12_OWNER *owner, const struct pipe_surface &surface, bool depth, unsigned buffers,
+                               const union pipe_color_union *color, double z, unsigned stencil, const RECT *rects,
+                               unsigned rect_count) {
+@@ -2297,15 +2396,31 @@ static bool clear_view_layers(AGX_D3D12_OWNER *owner, const struct pipe_surface
+     const RECT &r = rects[i];
+     if (r.left <= 0 && r.top <= 0 && r.right >= static_cast<LONG>(width) && r.bottom >= static_cast<LONG>(height))
+       whole = true;
+-    else if (r.right > r.left && r.bottom > r.top && r.left < static_cast<LONG>(width) && r.top < static_cast<LONG>(height) &&
+-             r.right > 0 && r.bottom > 0) {
+-      const UINT receipt[] = {i, rect_count, static_cast<UINT>(r.left), static_cast<UINT>(r.top),
+-                              static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), width, height};
+-      AdmissionUmdDiagnostic("measure-d3d12-clear-rect", E_NOTIMPL, receipt, 8u);
+-      return false;
++  }
++  if (!whole) {
++    static volatile LONG partial_rects;
++    struct pipe_surface view = surface;
++    for (unsigned i = 0; i < rect_count; ++i) {
++      const RECT &r = rects[i];
++      const LONG l = r.left < 0 ? 0 : r.left, t = r.top < 0 ? 0 : r.top;
++      const LONG rr = r.right > static_cast<LONG>(width) ? static_cast<LONG>(width) : r.right;
++      const LONG bb = r.bottom > static_cast<LONG>(height) ? static_cast<LONG>(height) : r.bottom;
++      if (rr <= l || bb <= t) continue; /* empty or outside */
++      const LONG n = InterlockedIncrement(&partial_rects);
++      if (n <= 16 || !(n & 255)) {
++        const UINT receipt[] = {i, rect_count, static_cast<UINT>(r.left), static_cast<UINT>(r.top),
++                                static_cast<UINT>(r.right), static_cast<UINT>(r.bottom), width, height};
++        AdmissionUmdDiagnostic("measure-d3d12-clear-rect", S_OK, receipt, 8u);
++      }
++      if (depth)
++        util_clear_depth_stencil(pipe, &view, buffers & PIPE_CLEAR_DEPTHSTENCIL, z, stencil, static_cast<unsigned>(l),
++                                 static_cast<unsigned>(t), static_cast<unsigned>(rr - l), static_cast<unsigned>(bb - t));
++      else
++        util_clear_render_target(pipe, &view, color, static_cast<unsigned>(l), static_cast<unsigned>(t),
++                                 static_cast<unsigned>(rr - l), static_cast<unsigned>(bb - t));
+     }
++    return true;
+   }
+-  if (!whole) return true; /* every rect empty or outside: nothing to clear */
+   for (unsigned layer = surface.first_layer; layer <= surface.last_layer; ++layer) {
+     struct pipe_framebuffer_state fb = {};
+     struct pipe_surface slice = surface;
+@@ -3114,6 +3229,185 @@ static HRESULT copy_reinterpret_blocks(struct pipe_context *pipe, struct pipe_re
+   return hr;
+ }
+ 
++/* NWOAS-J274 PATCH P54 turn 4 (2791): DIAG 0x100 readback (the header has the
++ * fields). Rows are unpacked to float by the format's unpack_rgba. */
++extern "C" HRESULT AgxD3d12OwnerTextureAverage(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *texture, unsigned level,
++                                               unsigned layer, UINT out[12]) {
++  OwnerLock lock(owner);
++  if (!owner || !owner->Context || !texture || !texture->Resource || !out) return E_INVALIDARG;
++  memset(out, 0, 12 * sizeof(UINT));
++  struct pipe_context *pipe = owner->Context;
++  struct pipe_resource *r = static_cast<struct pipe_resource *>(texture->Resource);
++  out[0] = static_cast<UINT>(r->format);
++  if (r->target == PIPE_BUFFER || level > r->last_level) return E_INVALIDARG;
++  const unsigned w = r->width0 >> level ? r->width0 >> level : 1u, h = r->height0 >> level ? r->height0 >> level : 1u;
++  out[1] = w;
++  out[2] = h;
++  /* not util_format_is_compressed / _is_depth_or_stencil / util_format_unpack_rgba:
++   * their inline asserts put a source path in the UMD, which the package's
++   * assertion gate (check_no_crt_asserts.py) refuses */
++  const struct util_format_description *fd = util_format_description(r->format);
++  const struct util_format_unpack_description *ud = fd ? util_format_unpack_description(r->format) : NULL;
++  if (!fd || fd->layout != UTIL_FORMAT_LAYOUT_PLAIN || fd->colorspace == UTIL_FORMAT_COLORSPACE_ZS ||
++      util_format_is_pure_integer(r->format) || !ud || !ud->unpack_rgba || !w || !h || w > 16384u)
++    return E_NOTIMPL;
++  struct pipe_box box = {}; /* u_box_3d: no util/u_box.h here (see above) */
++  box.z = static_cast<int16_t>(layer); /* pipe_box.z is 16-bit */
++  box.width = static_cast<int>(w);
++  box.height = static_cast<int>(h);
++  box.depth = 1;
++  struct pipe_transfer *t = NULL;
++  const void *map = pipe->texture_map(pipe, r, level, PIPE_MAP_READ, &box, &t);
++  if (!map || !t) {
++    if (t) pipe->texture_unmap(pipe, t);
++    return E_OUTOFMEMORY;
++  }
++  float *row = static_cast<float *>(malloc(static_cast<size_t>(w) * 4u * sizeof(float)));
++  if (!row) {
++    pipe->texture_unmap(pipe, t);
++    return E_OUTOFMEMORY;
++  }
++  double sum[4] = {};
++  float first[4] = {};
++  UINT unlike = 0;
++  for (unsigned y = 0; y < h; ++y) {
++    ud->unpack_rgba(row, static_cast<const uint8_t *>(map) + static_cast<size_t>(y) * t->stride, w);
++    if (!y) memcpy(first, row, sizeof(first));
++    for (unsigned x = 0; x < w; ++x) {
++      const float *p = row + 4u * x;
++      for (int c = 0; c < 4; ++c) sum[c] += p[c];
++      bool differs = false;
++      for (int c = 0; c < 4; ++c) {
++        const float d = p[c] - first[c];
++        differs |= !(d <= 1.0f / 512.0f && d >= -1.0f / 512.0f); /* NaN differs too */
++      }
++      unlike += differs ? 1u : 0u;
++    }
++  }
++  free(row);
++  pipe->texture_unmap(pipe, t);
++  const double n = static_cast<double>(w) * static_cast<double>(h);
++  /* 0x80000000 for a NaN / infinite / out-of-range value */
++  auto milli = [](double v) {
++    v *= 1000.0;
++    return v == v && v > -2.0e9 && v < 2.0e9 ? static_cast<UINT>(static_cast<INT>(v)) : 0x80000000u;
++  };
++  for (int c = 0; c < 4; ++c) {
++    out[3 + c] = milli(sum[c] / n);
++    out[8 + c] = milli(first[c]);
++  }
++  out[7] = unlike;
++  return S_OK;
++}
++/* NWOAS-J274 PATCH P54 turn 5 (2792): DIAG 0x400 readback (the header has the
++ * contract). P54 turn 6 (2793): through a GPU copy. The source is copied
++ * (resource_copy_region, 4-byte aligned span) into a new CPU-visible scratch
++ * buffer, which buffer_map then reads (Asahi flushes the copy's batch and
++ * waits for it). 2792 read the source's own mapping, which for a CPU-visible
++ * heap may be the CPU's copy and not what the GPU fetches. */
++extern "C" HRESULT AgxD3d12OwnerBufferRead(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *buffer,
++                                           unsigned long long offset, void *out, unsigned bytes) {
++  OwnerLock lock(owner);
++  if (!owner || !owner->Context || !buffer || !buffer->Resource || !out || !bytes || bytes > 64u) return E_INVALIDARG;
++  memset(out, 0, bytes);
++  struct pipe_context *pipe = owner->Context;
++  struct pipe_resource *r = static_cast<struct pipe_resource *>(buffer->Resource);
++  if (r->target != PIPE_BUFFER) return E_NOTIMPL;
++  if (offset >= r->width0 || offset >= buffer->Bytes) return E_BOUNDS;
++  const unsigned long long first = offset & ~3ull;
++  unsigned long long span = ((offset + bytes + 3ull) & ~3ull) - first;
++  if (first + span > buffer->Bytes) span = buffer->Bytes - first;
++  if (first + span > r->width0) span = r->width0 - first;
++  AGX_D3D12_BUFFER scratch = {};
++  HRESULT hr = AgxD3d12OwnerCreateBuffer(owner, 256u, TRUE, &scratch);
++  if (SUCCEEDED(hr)) hr = AgxD3d12OwnerCopy(owner, &scratch, 0, buffer, first, span);
++  if (SUCCEEDED(hr)) {
++    struct pipe_box box = {}; /* u_box_1d (no util/u_box.h here) */
++    box.width = static_cast<int>(span);
++    box.height = 1;
++    box.depth = 1;
++    struct pipe_transfer *t = NULL;
++    const void *map = pipe->buffer_map(pipe, static_cast<struct pipe_resource *>(scratch.Resource), 0, PIPE_MAP_READ,
++                                       &box, &t);
++    if (!map || !t) {
++      hr = E_OUTOFMEMORY;
++    } else {
++      const unsigned long long skip = offset - first;
++      const unsigned long long n = span > skip ? span - skip : 0ull;
++      memcpy(out, static_cast<const unsigned char *>(map) + skip, static_cast<size_t>(n < bytes ? n : bytes));
++    }
++    if (t) pipe->buffer_unmap(pipe, t);
++  }
++  if (scratch.Resource) AgxD3d12OwnerDestroyBuffer(owner, &scratch);
++  return hr;
++}
++/* NWOAS-J274 PATCH P54 turn 7 (2794): DIAG 0x4000 depth readback (the
++ * header has the fields). Rows are unpacked by the format's unpack_z_float
++ * (no inline-assert helpers: the package's assertion gate, turn 4). */
++extern "C" HRESULT AgxD3d12OwnerDepthAverage(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *texture, unsigned level,
++                                             unsigned layer, UINT out[12]) {
++  OwnerLock lock(owner);
++  if (!owner || !owner->Context || !texture || !texture->Resource || !out) return E_INVALIDARG;
++  memset(out, 0, 12 * sizeof(UINT));
++  struct pipe_context *pipe = owner->Context;
++  struct pipe_resource *r = static_cast<struct pipe_resource *>(texture->Resource);
++  out[0] = static_cast<UINT>(r->format);
++  if (r->target == PIPE_BUFFER || level > r->last_level) return E_INVALIDARG;
++  const unsigned w = r->width0 >> level ? r->width0 >> level : 1u, h = r->height0 >> level ? r->height0 >> level : 1u;
++  out[1] = w;
++  out[2] = h;
++  const struct util_format_description *fd = util_format_description(r->format);
++  const struct util_format_unpack_description *ud = fd ? util_format_unpack_description(r->format) : NULL;
++  if (!fd || fd->colorspace != UTIL_FORMAT_COLORSPACE_ZS || !ud || !ud->unpack_z_float || !w || !h || w > 16384u)
++    return E_NOTIMPL;
++  struct pipe_box box = {};
++  box.z = static_cast<int16_t>(layer);
++  box.width = static_cast<int>(w);
++  box.height = static_cast<int>(h);
++  box.depth = 1;
++  struct pipe_transfer *t = NULL;
++  const void *map = pipe->texture_map(pipe, r, level, PIPE_MAP_READ, &box, &t);
++  if (!map || !t) {
++    if (t) pipe->texture_unmap(pipe, t);
++    return E_OUTOFMEMORY;
++  }
++  float *row = static_cast<float *>(malloc(static_cast<size_t>(w) * sizeof(float)));
++  if (!row) {
++    pipe->texture_unmap(pipe, t);
++    return E_OUTOFMEMORY;
++  }
++  double sum = 0;
++  float first = 0, lo = 0, hi = 0;
++  UINT unlike = 0, zeros = 0, ones = 0;
++  for (unsigned y = 0; y < h; ++y) {
++    ud->unpack_z_float(row, 0, static_cast<const uint8_t *>(map) + static_cast<size_t>(y) * t->stride, 0, w, 1);
++    if (!y) first = lo = hi = row[0];
++    for (unsigned x = 0; x < w; ++x) {
++      const float z = row[x];
++      sum += z;
++      lo = z < lo ? z : lo;
++      hi = z > hi ? z : hi;
++      const float d = z - first;
++      unlike += !(d <= 1e-6f && d >= -1e-6f) ? 1u : 0u;
++      zeros += z == 0.0f ? 1u : 0u;
++      ones += z == 1.0f ? 1u : 0u;
++    }
++  }
++  free(row);
++  pipe->texture_unmap(pipe, t);
++  auto micro = [](double v) {
++    v *= 1e6;
++    return v == v && v > -2.0e9 && v < 2.0e9 ? static_cast<UINT>(static_cast<INT>(v)) : 0x80000000u;
++  };
++  out[3] = micro(sum / (static_cast<double>(w) * h));
++  out[4] = unlike;
++  out[5] = micro(first);
++  out[6] = micro(lo);
++  out[7] = micro(hi);
++  out[8] = zeros;
++  out[9] = ones;
++  return S_OK;
++}
+ extern "C" HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *owner, const AGX_D3D12_BUFFER *dst, unsigned dst_level,
+                                                   unsigned dst_layer, unsigned dst_x, unsigned dst_y,
+                                                   const AGX_D3D12_BUFFER *src, unsigned src_level, unsigned src_layer,
+@@ -3883,6 +4177,144 @@ static unsigned stencil_op(unsigned op) {
+   default: return PIPE_STENCIL_OP_KEEP;
+   }
+ }
++/* NWOAS-J274 PATCH P54 turn 7 (2794): translation dump and NIR diagnostics
++ * for one graphics PSO (AgxD3d12OwnerSetDiagScope, set by the UMD around
++ * AgxD3d12OwnerCreateGraphics; this thread only). Flags: 1 dump (files below),
++ * 2 VS position from the vertex ID (dxbc_nir_diag_vs_position), 4 every other
++ * VS output zero (dxbc_nir_diag_vs_zero_outputs). Files, in
++ * APPLE_AGX_D3D12_SHADER_DUMP_DIR or %TEMP%\agx-d3d12-shaders, prefix
++ * t<PS tag>-p<pid>-n<sequence>-s<Mesa stage> (0 VS, 4 FS):
++ *   .spv            dxil-spirv's SPIR-V (agx_dxil_spirv_hook)
++ *   -frontend.nir   the translated NIR handed to Asahi (before the NIR
++ *                   diagnostics and before Asahi's lowering)
++ *   -agx.nir, -agx-early.nir, -info.txt, -v<n>.bin  AgxWin32DumpShaderCso
++ * A file above 600 KB is split into <name>.000, .001, ... (600 KB each) and
++ * the whole one removed. Receipt measure-d3d12-translate-dump {PS tag, stage,
++ * sequence, files, frontend NIR bytes, SPIR-V bytes, NIR diagnostics applied
++ * (2 position, 4 zero outputs; turn 9: 16 textures, 32 buffers, 64 inputs
++ * zero)}. */
++extern "C" int AgxWin32DumpShaderCso(const void *cso, const struct nir_shader_compiler_options *options,
++                                     const char *prefix);
++static thread_local UINT t_diag_scope_tag, t_diag_scope_flags, t_diag_seq;
++static thread_local UINT t_diag_spv_bytes;
++static volatile LONG diag_dump_sequence;
++static bool diag_dump_prefix(mesa_shader_stage stage, char *out, size_t size) {
++  char dir[MAX_PATH] = {};
++  DWORD n = GetEnvironmentVariableA("APPLE_AGX_D3D12_SHADER_DUMP_DIR", dir, sizeof(dir));
++  if (!n || n >= sizeof(dir) - 64) {
++    n = GetTempPathA(sizeof(dir) - 64, dir);
++    if (!n || n >= sizeof(dir) - 64) return false;
++    lstrcatA(dir, "agx-d3d12-shaders");
++  }
++  CreateDirectoryA(dir, NULL);
++  const int m = _snprintf_s(out, size, _TRUNCATE, "%s\\t%08x-p%lu-n%u-s%u", dir, t_diag_scope_tag,
++                            GetCurrentProcessId(), t_diag_seq, static_cast<UINT>(stage));
++  return m > 0;
++}
++/* splits a file above 600 KB into .000, .001, ... and deletes the whole one */
++static void diag_split(const char *path) {
++  const DWORD kPart = 600u * 1024u;
++  HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++  if (f == INVALID_HANDLE_VALUE) return;
++  LARGE_INTEGER size = {};
++  if (!GetFileSizeEx(f, &size) || size.QuadPart <= kPart) {
++    CloseHandle(f);
++    return;
++  }
++  unsigned char *buffer = static_cast<unsigned char *>(malloc(kPart));
++  bool ok = buffer != NULL;
++  for (unsigned part = 0; ok; ++part) {
++    DWORD got = 0;
++    if (!ReadFile(f, buffer, kPart, &got, NULL)) ok = false;
++    if (!ok || !got) break;
++    char name[MAX_PATH + 8];
++    _snprintf_s(name, sizeof(name), _TRUNCATE, "%s.%03u", path, part);
++    HANDLE o = CreateFileA(name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++    DWORD put = 0;
++    ok = o != INVALID_HANDLE_VALUE && WriteFile(o, buffer, got, &put, NULL) && put == got;
++    if (o != INVALID_HANDLE_VALUE) CloseHandle(o);
++  }
++  free(buffer);
++  CloseHandle(f);
++  if (ok) DeleteFileA(path);
++}
++static UINT diag_file_bytes(const char *path) {
++  WIN32_FILE_ATTRIBUTE_DATA a = {};
++  return GetFileAttributesExA(path, GetFileExInfoStandard, &a) ? a.nFileSizeLow : 0u;
++}
++#ifdef APPLE_AGX_D3D12_DXIL
++static void diag_spirv_hook(const void *words, size_t bytes, int stage) {
++  if (!(t_diag_scope_flags & 1u)) return;
++  char prefix[MAX_PATH], path[MAX_PATH + 16];
++  if (!diag_dump_prefix(static_cast<mesa_shader_stage>(stage), prefix, sizeof(prefix))) return;
++  _snprintf_s(path, sizeof(path), _TRUNCATE, "%s.spv", prefix);
++  HANDLE o = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++  if (o == INVALID_HANDLE_VALUE) return;
++  DWORD put = 0;
++  WriteFile(o, words, static_cast<DWORD>(bytes), &put, NULL);
++  CloseHandle(o);
++  t_diag_spv_bytes = static_cast<UINT>(bytes);
++  diag_split(path);
++}
++static const bool diag_spirv_hook_installed = [] {
++  agx_dxil_spirv_hook = diag_spirv_hook;
++  return true;
++}();
++#endif
++extern "C" void AgxD3d12OwnerSetDiagScope(UINT tag, UINT flags) {
++#ifdef APPLE_AGX_D3D12_DXIL
++  (void)diag_spirv_hook_installed;
++#endif
++  t_diag_scope_tag = tag;
++  t_diag_scope_flags = flags;
++  t_diag_seq = flags ? static_cast<UINT>(InterlockedIncrement(&diag_dump_sequence)) : 0u;
++}
++/* before create_*_state: dump the frontend NIR, then apply the NIR diagnostics */
++static UINT diag_before_create(struct nir_shader *nir, mesa_shader_stage stage, UINT *frontend_bytes) {
++  UINT applied = 0;
++  *frontend_bytes = 0;
++  if (!nir || !t_diag_scope_flags) return 0;
++  if (t_diag_scope_flags & 1u) {
++    char prefix[MAX_PATH], path[MAX_PATH + 16];
++    if (diag_dump_prefix(stage, prefix, sizeof(prefix))) {
++      _snprintf_s(path, sizeof(path), _TRUNCATE, "%s-frontend.nir", prefix);
++      if (dxbc_nir_print_file(nir, path)) {
++        *frontend_bytes = diag_file_bytes(path);
++        diag_split(path);
++      }
++    }
++  }
++  if (stage == MESA_SHADER_VERTEX && (t_diag_scope_flags & 2u) && dxbc_nir_diag_vs_position(nir)) applied |= 2u;
++  if (stage == MESA_SHADER_VERTEX && (t_diag_scope_flags & 4u) && dxbc_nir_diag_vs_zero_outputs(nir)) applied |= 4u;
++  /* P54 turn 9 (2796): the VS-halving diagnostics (16 textures / buffer
++   * textures / images, 32 UBO / SSBO / global loads, 64 vertex inputs: zero) */
++  if (stage == MESA_SHADER_VERTEX && (t_diag_scope_flags & 16u) && dxbc_nir_diag_vs_zero_textures(nir)) applied |= 16u;
++  if (stage == MESA_SHADER_VERTEX && (t_diag_scope_flags & 32u) && dxbc_nir_diag_vs_zero_buffers(nir)) applied |= 32u;
++  if (stage == MESA_SHADER_VERTEX && (t_diag_scope_flags & 64u) && dxbc_nir_diag_vs_zero_inputs(nir)) applied |= 64u;
++  return applied;
++}
++/* after create_*_state: what Asahi made of it */
++static void diag_after_create(struct pipe_context *pipe, const void *cso, mesa_shader_stage stage, UINT frontend_bytes,
++                              UINT applied) {
++  if (!t_diag_scope_flags) return;
++  UINT files = 0;
++  if ((t_diag_scope_flags & 1u) && cso) {
++    char prefix[MAX_PATH];
++    if (diag_dump_prefix(stage, prefix, sizeof(prefix))) {
++      files = static_cast<UINT>(AgxWin32DumpShaderCso(cso, pipe->screen->nir_options[stage], prefix));
++      static const char *const kinds[] = {"-agx.nir", "-agx-early.nir", "-info.txt", "-v0.bin", "-v1.bin", "-v2.bin", "-v3.bin"};
++      for (const char *k : kinds) {
++        char path[MAX_PATH + 16];
++        _snprintf_s(path, sizeof(path), _TRUNCATE, "%s%s", prefix, k);
++        diag_split(path);
++      }
++    }
++  }
++  const UINT values[] = {t_diag_scope_tag, static_cast<UINT>(stage), t_diag_seq, files, frontend_bytes,
++                         t_diag_spv_bytes, applied};
++  AdmissionUmdDiagnostic("measure-d3d12-translate-dump", cso ? S_OK : E_FAIL, values, ARRAYSIZE(values));
++  t_diag_spv_bytes = 0;
++}
+ static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_shader_stage stage,
+                            struct dxbc_binding_map *bindings, uint8_t dimensions[DXBC_RESOURCE_SLOTS],
+                            uint8_t uav_dimensions[DXBC_UAV_DIMENSION_SLOTS], uint32_t passthrough_registers = 0,
+@@ -3898,6 +4330,8 @@ static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_s
+   wrap_slot_minmax(nir, stage);
+   mark_root_views(nir, stage, bindings, tokens);
+   dump_shader_nir(tokens, stage, nir);
++  UINT diag_frontend_bytes = 0; /* P54 turn 7 */
++  const UINT diag_applied = diag_before_create(nir, stage, &diag_frontend_bytes);
+   receipt("measure-d3d12-graphics-shader", nir ? S_OK : E_NOTIMPL, static_cast<UINT>(stage), error.opcode, error.offset);
+   if (!nir) {
+     dump_shader_input(tokens, stage, 1u);
+@@ -3959,6 +4393,7 @@ static void *create_shader(struct pipe_context *pipe, const UINT *tokens, mesa_s
+   if (stage == MESA_SHADER_TESS_CTRL) return pipe->create_tcs_state(pipe, &state); /* C37 */
+   if (stage == MESA_SHADER_TESS_EVAL) return pipe->create_tes_state(pipe, &state);
+   void *cso = stage == MESA_SHADER_VERTEX ? pipe->create_vs_state(pipe, &state) : pipe->create_fs_state(pipe, &state);
++  diag_after_create(pipe, cso, stage, diag_frontend_bytes, diag_applied); /* P54 turn 7 */
+   if (!cso) {
+     receipt("measure-d3d12-graphics-shader-slots", E_NOTIMPL, static_cast<UINT>(stage), 4u, 0u);
+     dump_shader_input(tokens, stage, 4u);
+@@ -4440,6 +4875,26 @@ static int srv_texture_template(const AGX_D3D12_SRV &srv, uint8_t dimension, str
+   } else if (dimension == DXBC_SRV_CUBE || dimension == DXBC_SRV_CUBE_ARRAY) {
+     return -1;
+   }
++  /* NWOAS-J274 PATCH P54 turn 11 (2798): the view target follows the
++   * shader's 2D form, not only the resource. The AGX texture instruction
++   * carries its dimension and so does the descriptor; a Texture2DArray load
++   * through the PIPE_TEXTURE_2D view of a one-layer texture read only the
++   * clear colour on hardware (2797 G1: x-sm6-tonemap-rgb10a2-2da-srv2d,
++   * -2da-srv2da, -rgba16f-2da-srv2d FAIL, -2d PASS; Godot Mobile's tonemap
++   * reads its colour buffer so). Arrayed 2D -> PIPE_TEXTURE_2D_ARRAY; plain
++   * 2D through a one-layer view of an array texture -> PIPE_TEXTURE_2D (the
++   * same mismatch the other way; Asahi offsets the view to its first layer).
++   * APPLE_AGX_D3D12_SRV_VIEW_FORM=0 keeps the resource's target (2797). */
++  static const bool view_form = [] {
++    char value[2] = {};
++    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_SRV_VIEW_FORM", value, sizeof(value)) == 1 && value[0] == '0');
++  }();
++  if (view_form && !srv.Cube) {
++    if (dimension == DXBC_SRV_2D_ARRAY && texture->target == PIPE_TEXTURE_2D)
++      templ->target = PIPE_TEXTURE_2D_ARRAY;
++    else if (dimension == DXBC_SRV_2D && texture->target == PIPE_TEXTURE_2D_ARRAY && srv.Layers == 1u)
++      templ->target = PIPE_TEXTURE_2D;
++  }
+   templ->u.tex.first_level = static_cast<uint8_t>(srv.FirstLevel);
+   templ->u.tex.last_level = static_cast<uint8_t>(srv.FirstLevel + srv.Levels - 1);
+   templ->u.tex.first_layer = static_cast<uint16_t>(srv.FirstLayer);
+@@ -4683,7 +5138,7 @@ static void unbind_heaps(AGX_D3D12_OWNER *owner, bool compute) {
+ static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, const AGX_D3D12_CBV *cbvs,
+                           const AGX_D3D12_SRV *srvs, const AGX_D3D12_UAV *uavs, struct pipe_sampler_view **views,
+                           unsigned *view_count, const uint8_t *dimensions, const uint8_t *uav_dimensions,
+-                          unsigned srv_count = AGX_D3D12_SRV_SLOTS) {
++                          unsigned srv_count = AGX_D3D12_SRV_SLOTS, AGX_D3D12_OWNER *cache = NULL) {
+   *view_count = 0;
+   for (unsigned i = 0; i < AGX_D3D12_CBV_SLOTS; ++i) {
+     struct pipe_constant_buffer cb = {};
+@@ -4716,7 +5171,7 @@ static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, co
+       const int shaped = srv_texture_template(srvs[i], dimensions ? dimensions[i] : DXBC_SRV_UNUSED, &texture, &templ);
+       if (shaped < 0) return E_INVALIDARG;
+       if (!shaped) continue;
+-      views[i] = pipe->create_sampler_view(pipe, texture, &templ);
++      views[i] = cached_sampler_view(cache, pipe, texture, &templ); /* P54 turn 11: reused within a submission */
+       if (!views[i]) return E_OUTOFMEMORY;
+       *view_count = i + 1;
+       continue;
+@@ -4774,6 +5229,68 @@ static HRESULT bind_stage(struct pipe_context *pipe, mesa_shader_stage stage, co
+   pipe->set_shader_images(pipe, stage, 0, AGX_D3D12_UAV_SLOTS, 0, images);
+   return S_OK;
+ }
++/* NWOAS-J274 PATCH P54 turn 11 (2798): speed, cost table item (b). Every
++ * draw created a sampler view per bound texture SRV and released it after
++ * draw_vbo (Godot's colour pass binds about 40 PS and 11 VS SRVs, so some 50
++ * view creations and releases per draw). A view of the same texture with the
++ * same template is now reused for the rest of the submission: the owner keeps
++ * one reference per entry (the refcount is the non-atomic pipe_reference,
++ * every caller holds the owner lock) and drops them all in submit_owner and
++ * AgxD3d12OwnerDestroy, so no texture outlives its Execute through the cache.
++ * Asahi repacks a bound view's descriptor from the resource at every upload
++ * (agx_upload_textures: "the layout might have changed from under us"), so a
++ * reused view follows re-layouts. Open addressing, 4 probes, no eviction: a
++ * miss beyond that creates an uncached view as before.
++ * APPLE_AGX_D3D12_VIEW_CACHE=0 creates every view as in 2797. */
++static bool view_cache_enabled() {
++  static const bool enabled = [] {
++    char value[2] = {};
++    return !(GetEnvironmentVariableA("APPLE_AGX_D3D12_VIEW_CACHE", value, sizeof(value)) == 1 && value[0] == '0');
++  }();
++  return enabled;
++}
++static struct pipe_sampler_view *cached_sampler_view(AGX_D3D12_OWNER *owner, struct pipe_context *pipe,
++                                                     struct pipe_resource *texture,
++                                                     const struct pipe_sampler_view *templ) {
++  if (!owner || !view_cache_enabled()) return pipe->create_sampler_view(pipe, texture, templ);
++  uintptr_t h = reinterpret_cast<uintptr_t>(texture) >> 6;
++  h ^= static_cast<uintptr_t>(templ->format) * 0x9e37u;
++  h ^= static_cast<uintptr_t>(templ->u.tex.first_layer) * 31u + static_cast<uintptr_t>(templ->u.tex.first_level) * 7u +
++       static_cast<uintptr_t>(templ->target);
++  const unsigned slots = sizeof(owner->ViewCache) / sizeof(owner->ViewCache[0]);
++  for (unsigned probe = 0; probe < 4u; ++probe) {
++    auto &e = owner->ViewCache[(h + probe) % slots];
++    if (!e.View) {
++      struct pipe_sampler_view *view = pipe->create_sampler_view(pipe, texture, templ);
++      if (!view) return NULL;
++      e.Texture = texture;
++      e.Templ = *templ;
++      e.View = view;
++      ++view->reference.count; /* the cache's reference */
++      ++owner->ViewCacheMisses;
++      ++owner->ViewCacheEntries;
++      return view;
++    }
++    if (e.Texture == texture && !memcmp(&e.Templ, templ, sizeof(*templ))) {
++      ++e.View->reference.count; /* the caller's reference, released after the draw */
++      ++owner->ViewCacheHits;
++      return e.View;
++    }
++  }
++  ++owner->ViewCacheMisses;
++  return pipe->create_sampler_view(pipe, texture, templ);
++}
++static void owner_view_cache_flush(AGX_D3D12_OWNER *owner) {
++  if (!owner || !owner->Context) return;
++  const unsigned slots = sizeof(owner->ViewCache) / sizeof(owner->ViewCache[0]);
++  for (unsigned i = 0; i < slots; ++i) {
++    if (owner->ViewCache[i].View) owner->Context->sampler_view_release(owner->Context, owner->ViewCache[i].View);
++    owner->ViewCache[i].View = NULL;
++    owner->ViewCache[i].Texture = NULL;
++  }
++  owner->ViewCacheEntries = 0;
++}
++
+ static void unbind_stage(struct pipe_context *pipe, mesa_shader_stage stage, struct pipe_sampler_view **views,
+                          unsigned view_count) {
+   for (unsigned i = 0; i < AGX_D3D12_CBV_SLOTS; ++i) pipe->set_constant_buffer(pipe, stage, i, NULL);
+@@ -5150,9 +5667,9 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
+   if (ps_sampler_count) pipe->bind_sampler_states(pipe, MESA_SHADER_FRAGMENT, 0, ps_sampler_count, ps_samplers);
+   struct pipe_sampler_view *vs_views[AGX_D3D12_SRV_SLOTS] = {}, *ps_views[AGX_D3D12_SRV_SLOTS] = {};
+   unsigned vs_view_count = 0, ps_view_count = 0;
+-  if (SUCCEEDED(hr)) hr = bind_stage(pipe, MESA_SHADER_VERTEX, draw->Vs.Cbvs, draw->Vs.Srvs, draw->Vs.Uavs, vs_views, &vs_view_count, draw->Pipeline->VsSrvDimensions, draw->Pipeline->VsUavDimensions, draw->Vs.SrvCount);
++  if (SUCCEEDED(hr)) hr = bind_stage(pipe, MESA_SHADER_VERTEX, draw->Vs.Cbvs, draw->Vs.Srvs, draw->Vs.Uavs, vs_views, &vs_view_count, draw->Pipeline->VsSrvDimensions, draw->Pipeline->VsUavDimensions, draw->Vs.SrvCount, owner);
+   if (SUCCEEDED(hr))
+-    hr = bind_stage(pipe, MESA_SHADER_FRAGMENT, draw->Ps.Cbvs, draw->Ps.Srvs, draw->Ps.Uavs, ps_views, &ps_view_count, draw->Pipeline->PsSrvDimensions, draw->Pipeline->PsUavDimensions, draw->Ps.SrvCount);
++    hr = bind_stage(pipe, MESA_SHADER_FRAGMENT, draw->Ps.Cbvs, draw->Ps.Srvs, draw->Ps.Uavs, ps_views, &ps_view_count, draw->Pipeline->PsSrvDimensions, draw->Pipeline->PsUavDimensions, draw->Ps.SrvCount, owner);
+   /* C27/C37: the optional stages' bindings and samplers */
+   const struct {
+     mesa_shader_stage stage;
+@@ -5297,6 +5814,41 @@ extern "C" HRESULT AgxD3d12OwnerDraw(AGX_D3D12_OWNER *owner, const AGX_D3D12_DRA
+   AgxWin32AsahiSetIndirectIndexBuffer(pipe, in->Buffer && draw->IndexSize ? info.index.resource : NULL,
+                                      static_cast<unsigned>(draw->IndexOffset));
+   AgxWin32AsahiSetDrawBindings(pipe, bind_draw_heaps, &heap_bindings);
++  /* NWOAS-J274 PATCH P54 turn 8 (2795), APPLE_AGX_D3D12_DIAG 0x8000 (the UMD
++   * sets diagnostic scope flag 8 around this call for the 1st, 2nd, 256th and
++   * 1024th draw of a DIAG target PSO): what this draw hands Asahi.
++   * measure-d3d12-asahi-draw {PS tag, hr so far, mesa_prim mode, index size,
++   * primitive restart, restart index, instance count, start instance, range
++   * start, count, index bias, indirect (1), viewport scale x, y, z and
++   * translate x, y, z (float bits), scissor min x | min y << 16, max x | max y
++   * << 16, sample mask, framebuffer width | height << 16, layers | samples << 8
++   * | colour buffers << 16 | depth/stencil << 24, colour buffer 0 pipe format,
++   * depth/stencil pipe format, colour buffer 0 level | first layer << 8 | last
++   * layer << 16, vertex elements, vertex buffers, stream output (Xfb: the only
++   * case that can set rasterizer_discard, AgxD3d12OwnerCreateGraphics)}. */
++  if (t_diag_scope_flags & 8u) {
++    auto bits = [](float f) {
++      UINT w;
++      memcpy(&w, &f, sizeof(w));
++      return w;
++    };
++    const UINT values[] = {t_diag_scope_tag, static_cast<UINT>(hr), static_cast<UINT>(info.mode), info.index_size,
++                           info.primitive_restart ? 1u : 0u, info.restart_index, info.instance_count, info.start_instance,
++                           range.start, range.count, static_cast<UINT>(range.index_bias), in->Buffer ? 1u : 0u,
++                           bits(viewport.scale[0]), bits(viewport.scale[1]), bits(viewport.scale[2]),
++                           bits(viewport.translate[0]), bits(viewport.translate[1]), bits(viewport.translate[2]),
++                           static_cast<UINT>(scissor.minx) | (static_cast<UINT>(scissor.miny) << 16),
++                           static_cast<UINT>(scissor.maxx) | (static_cast<UINT>(scissor.maxy) << 16), graphics->SampleMask,
++                           static_cast<UINT>(fb.width) | (static_cast<UINT>(fb.height) << 16),
++                           static_cast<UINT>(fb.layers) | (static_cast<UINT>(fb.samples) << 8) |
++                               (static_cast<UINT>(fb.nr_cbufs) << 16) | ((fb.zsbuf.texture ? 1u : 0u) << 24),
++                           fb.cbufs[0].texture ? static_cast<UINT>(fb.cbufs[0].format) : 0xffffu,
++                           fb.zsbuf.texture ? static_cast<UINT>(fb.zsbuf.format) : 0xffffu,
++                           static_cast<UINT>(fb.cbufs[0].level) | (static_cast<UINT>(fb.cbufs[0].first_layer) << 8) |
++                               (static_cast<UINT>(fb.cbufs[0].last_layer) << 16),
++                           count, vb_count, graphics->Xfb ? 1u : 0u};
++    AdmissionUmdDiagnostic("measure-d3d12-asahi-draw", hr, values, ARRAYSIZE(values));
++  }
+   if (!in->Buffer || indirect.draw_count) {
+     if (SUCCEEDED(hr)) pipe->draw_vbo(pipe, &info, 0, in->Buffer ? &indirect : NULL, &range, 1);
+   }
+@@ -5543,6 +6095,7 @@ static HRESULT submit_owner(AGX_D3D12_OWNER *owner, HANDLE context) {
+     owner->Context->set_vertex_buffers(owner->Context, 0, NULL);
+     owner->PendingDraws = 0;
+   }
++  owner_view_cache_flush(owner); /* P54 turn 11: no cached view outlives its Execute */
+   const UINT copies = owner->PendingCopies | (owner->PendingDispatches << 16);
+   owner->PendingCopies = owner->PendingDispatches = 0;
+   const LONGLONG flush_start = qpc_now();
+@@ -5584,6 +6137,12 @@ static HRESULT submit_owner(AGX_D3D12_OWNER *owner, HANDLE context) {
+                         qpc_us(flushed - flush_start), qpc_us(qpc_now() - flushed),
+                         qpc_us(owner->TimeDrawVboIndirect), qpc_us(owner->MaxDrawVbo), owner->SlowDraws};
+   AdmissionUmdDiagnostic("measure-d3d12-owner-time", S_OK, times, 9u);
++  if (owner->ViewCacheHits || owner->ViewCacheMisses) {
++    /* P54 turn 11: {views reused, views created} by the draws since the last submit */
++    const UINT views[] = {owner->ViewCacheHits, owner->ViewCacheMisses};
++    AdmissionUmdDiagnostic("measure-d3d12-view-cache", S_OK, views, 2u);
++    owner->ViewCacheHits = owner->ViewCacheMisses = 0;
++  }
+   const UINT dispatch[] = {owner->TimedDispatches, qpc_us(owner->DispatchTicks[0]),
+       qpc_us(owner->DispatchTicks[1]), qpc_us(owner->DispatchTicks[2]), qpc_us(owner->DispatchTicks[3])};
+   AdmissionUmdDiagnostic("measure-d3d12-dispatch-time", S_OK, dispatch, 5u);
+diff --git a/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.h b/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.h
+index 61b940c..dad5c0a 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.h
++++ b/drivers/apple-agx/mesa/winsys/agx_d3d12_windows.h
+@@ -408,6 +408,35 @@ HRESULT AgxD3d12OwnerCopyTextureRegion(AGX_D3D12_OWNER *Owner, const AGX_D3D12_B
+                                        unsigned DstLayer, unsigned DstX, unsigned DstY, const AGX_D3D12_BUFFER *Src,
+                                        unsigned SrcLevel, unsigned SrcLayer, unsigned SrcX, unsigned SrcY,
+                                        unsigned Width, unsigned Height, unsigned Layers);
++/* NWOAS-J274 PATCH P54 turn 4 (2791, APPLE_AGX_D3D12_DIAG 0x100): reads one
++ * level/layer of a colour texture back through Asahi's texture_map (which
++ * flushes and waits for its writer) and fills Out[0..11] = {pipe format,
++ * width, height, average R, G, B, A x 1000 (signed), pixels unlike pixel
++ * (0, 0), pixel (0, 0) R, G, B, A x 1000}. Diagnostic only; E_NOTIMPL for
++ * compressed, depth/stencil and integer formats. */
++HRESULT AgxD3d12OwnerTextureAverage(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Texture, unsigned Level,
++                                    unsigned Layer, UINT Out[12]);
++/* NWOAS-J274 PATCH P54 turn 5 (2792, APPLE_AGX_D3D12_DIAG 0x400 / 0x800):
++ * reads Bytes (at most 64) at Offset of a buffer. Since turn 6 (2793) through
++ * a GPU copy into a CPU-visible scratch buffer that buffer_map reads (Asahi
++ * waits for the copy). Diagnostic only; E_NOTIMPL for a texture. */
++HRESULT AgxD3d12OwnerBufferRead(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Buffer, unsigned long long Offset,
++                                void *Out, unsigned Bytes);
++/* P54 turn 5 (DIAG 0x200): the D3D12 draw being replayed, for the render
++ * submit receipt measure-d3d12-pass-submit (tag = its PS tag, vertices =
++ * vertices x instances; called after AgxD3d12OwnerDraw) */
++void AgxD3d12OwnerNoteDraw(AGX_D3D12_OWNER *Owner, unsigned Tag, unsigned Vertices);
++/* NWOAS-J274 PATCH P54 turn 7 (2794): the diagnostic scope of the next
++ * AgxD3d12OwnerCreateGraphics on this thread: Tag = the PSO's PS tag, Flags
++ * 1 translation dump, 2 VS position from the vertex ID, 4 other VS outputs
++ * zero (agx_d3d12_windows.cpp create_shader); 0, 0 ends it. */
++void AgxD3d12OwnerSetDiagScope(UINT Tag, UINT Flags);
++/* P54 turn 7 (DIAG 0x4000): AgxD3d12OwnerTextureAverage for a depth or
++ * depth/stencil texture: Out[0..11] = {pipe format, width, height, average
++ * depth x 1e6, pixels unlike pixel (0, 0), pixel (0, 0) depth x 1e6, minimum,
++ * maximum x 1e6, pixels at exactly 0, pixels at exactly 1, 0, 0}. */
++HRESULT AgxD3d12OwnerDepthAverage(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Texture, unsigned Level,
++                                  unsigned Layer, UINT Out[12]);
+ /* C6f: clears depth (Flags bit 0) and/or stencil (bit 1) of a depth view */
+ HRESULT AgxD3d12OwnerClearDepthStencil(AGX_D3D12_OWNER *Owner, const AGX_D3D12_BUFFER *Texture, DXGI_FORMAT ViewFormat,
+                                        unsigned Level, unsigned FirstLayer, unsigned Layers, unsigned Flags,
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c b/drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c
+index b6ba6ca..5c6eb34 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_gpuva_batch.c
+@@ -417,6 +417,121 @@ void (*AgxWin32TileLayoutHook)(const uint32_t *values, unsigned count);
+  * conflict mask, reads, writes} per submitted batch (MSVC only, like the
+  * render trace: the host models extract the submit bodies alone). */
+ void (*AgxWin32BatchDepsHook)(const uint32_t *values, unsigned count);
++/* NWOAS-J274 PATCH P54 turn 5 (2792) receipt-only: every render this
++ * process submits, once its command buffer has a GPU VA (the key of
++ * measure-umd-submit and measure-gpu-completion fields 2-3): the batch (an
++ * identity the D3D12 owner noted its draws against, AgxWin32CurrentBatch) and
++ * {command VA lo, hi, render width, height, Asahi draws, colour buffers |
++ * depth/stencil << 8, colour buffer 0 pipe format, depth/stencil pipe
++ * format}. Null unless the D3D12 owner sets it (APPLE_AGX_D3D12_DIAG 0x200). */
++void (*AgxWin32RenderSubmitHook)(const void *batch, const uint32_t *values, unsigned count);
++/* the batch draws of a context go to now (for AgxWin32RenderSubmitHook) */
++const void *AgxWin32CurrentBatch(struct pipe_context *pipe) {
++  return pipe ? (const void *)agx_context(pipe)->batch : NULL;
++}
++#ifdef _MSC_VER
++#include "compiler/nir/nir_serialize.h"
++#include "util/hash_table.h"
++/* NWOAS-J274 PATCH P54 turn 7 (2794), diagnostic (APPLE_AGX_D3D12_DUMP_TAG,
++ * agx_d3d12_windows.cpp create_shader): what Asahi made of one shader CSO
++ * (an agx_uncompiled_shader from create_vs_state / create_fs_state):
++ *   <prefix>-agx.nir        the preprocessed NIR (agx_preprocess_nir, the
++ *                           serialized_nir blob, deserialized and printed)
++ *   <prefix>-agx-early.nir  the early serialized NIR
++ *   <prefix>-info.txt       per compiled variant: agx_shader_info (binary
++ *                           and main size, push count, GPRs, outputs mask,
++ *                           writes_layer_viewport, nonzero_viewport), the UVS
++ *                           layout (written varying slots, group offsets of
++ *                           position / varyings / point size / layer+viewport
++ *                           / clip distance, size, components per slot), push
++ *                           ranges, attribute components read; flat/linear
++ *                           input masks and the cull distance size
++ *   <prefix>-v<n>.bin       each variant's machine code (binary_size bytes)
++ * Returns the number of files written. */
++static int dump_blob_nir(const struct blob *blob, const struct nir_shader_compiler_options *options,
++                         const char *path) {
++  struct blob_reader r;
++  nir_shader *n;
++  FILE *f;
++  if (!blob || !blob->data || !blob->size || !options) return 0;
++  blob_reader_init(&r, blob->data, blob->size);
++  n = nir_deserialize(NULL, options, &r);
++  if (!n) return 0;
++  f = fopen(path, "w");
++  if (f) {
++    nir_print_shader(n, f);
++    fclose(f);
++  }
++  ralloc_free(n);
++  return f ? 1 : 0;
++}
++int AgxWin32DumpShaderCso(const void *cso, const struct nir_shader_compiler_options *options, const char *prefix) {
++  const struct agx_uncompiled_shader *so = (const struct agx_uncompiled_shader *)cso;
++  char path[520];
++  int files = 0, v = 0;
++  FILE *f;
++  if (!so || !prefix) return 0;
++  snprintf(path, sizeof(path), "%s-agx.nir", prefix);
++  files += dump_blob_nir(&so->serialized_nir, options, path);
++  snprintf(path, sizeof(path), "%s-agx-early.nir", prefix);
++  files += dump_blob_nir(&so->early_serialized_nir, options, path);
++  snprintf(path, sizeof(path), "%s-info.txt", prefix);
++  f = fopen(path, "w");
++  if (!f) return files;
++  ++files;
++  fprintf(f, "stage %d inputs_flat 0x%016llx inputs_linear 0x%016llx cull_distance_size %u bindful_textures %u images %u"
++             " base_varying %u variants %u\n",
++          (int)so->type, (unsigned long long)so->info.inputs_flat_shaded,
++          (unsigned long long)so->info.inputs_linear_shaded, (unsigned)so->info.cull_distance_size,
++          so->info.nr_bindful_textures, so->info.nr_bindful_images, so->base_varying,
++          so->variants ? (unsigned)so->variants->entries : 0u);
++  if (so->variants) {
++    hash_table_foreach(so->variants, entry) {
++      const struct agx_compiled_shader *cs = (const struct agx_compiled_shader *)entry->data;
++      const struct agx_shader_info *i;
++      unsigned slot, k;
++      if (!cs) continue;
++      i = &cs->b.info;
++      fprintf(f, "variant %d stage %d binary_size %u main_size %u main_offset %u preamble %d/%u push_count %u gprs %u"
++                 " preamble_gprs %u outputs 0x%016llx writes_layer_viewport %d nonzero_viewport %d scratch %u"
++                 " texture_states %u sampler_states %u\n",
++              v, (int)i->stage, i->binary_size, i->main_size, i->main_offset, (int)i->has_preamble,
++              i->preamble_offset, (unsigned)i->push_count, (unsigned)i->nr_gprs, (unsigned)i->nr_preamble_gprs,
++              (unsigned long long)i->outputs, (int)i->writes_layer_viewport, (int)i->nonzero_viewport,
++              i->scratch_size, (unsigned)i->texture_state_count, (unsigned)i->sampler_state_count);
++      fprintf(f, "  uvs written 0x%016llx groups pos %u varyings %u psiz %u layer_viewport %u clip %u size %u user_size %u\n",
++              (unsigned long long)cs->uvs.written, cs->uvs.group_offs[UVS_POSITION], cs->uvs.group_offs[UVS_VARYINGS],
++              cs->uvs.group_offs[UVS_PSIZ], cs->uvs.group_offs[UVS_LAYER_VIEWPORT], cs->uvs.group_offs[UVS_CLIP_DIST],
++              cs->uvs.size, cs->uvs.user_size);
++      fprintf(f, "  uvs components:");
++      for (slot = 0; slot < VARYING_SLOT_MAX; ++slot)
++        if (cs->uvs.components[slot]) fprintf(f, " slot%u=%u", slot, cs->uvs.components[slot]);
++      fprintf(f, "\n  push ranges %u:", cs->push_range_count);
++      for (k = 0; k < cs->push_range_count && k < AGX_MAX_PUSH_RANGES; ++k)
++        fprintf(f, " {uniform %u offset %u table %u length %u}", cs->push[k].uniform, cs->push[k].offset,
++                cs->push[k].table, cs->push[k].length);
++      fprintf(f, "\n  attrib components read:");
++      for (k = 0; k < AGX_MAX_ATTRIBS * 4; ++k)
++        if (BITSET_TEST(cs->attrib_components_read, k)) fprintf(f, " %u.%u", k / 4, k % 4);
++      fprintf(f, "\n");
++      if (cs->b.binary && i->binary_size) {
++        char bin[520];
++        FILE *b;
++        snprintf(bin, sizeof(bin), "%s-v%d.bin", prefix, v);
++        b = fopen(bin, "wb");
++        if (b) {
++          fwrite(cs->b.binary, 1, i->binary_size, b);
++          fclose(b);
++          ++files;
++        }
++      }
++      ++v;
++    }
++  }
++  fclose(f);
++  return files;
++}
++#endif
+ /* OV1/OV2 (agx_d3d12_job_barriers.h): every submitted batch, kind 1 render /
+  * 2 compute, before a compute envelope is composed; nonzero for a compute
+  * batch the D3D12 owner proved independent of the render submitted just
+@@ -1109,6 +1224,17 @@ int AgxWin32AsahiBatchFinish(struct agx_batch *batch,
+       gpuva_render_color_class(batch,b),ranges,&g->Lease)) {
+     fail_site=__LINE__; goto fail;
+   }
++#ifdef _MSC_VER
++  if(AgxWin32RenderSubmitHook) { /* P54 turn 5 receipt-only */
++    const uint64_t cva=g->Command->va->addr;
++    const uint32_t values[8]={(uint32_t)cva,(uint32_t)(cva>>32),native_render.WidthPx,native_render.HeightPx,
++        (uint32_t)batch->draws,
++        (uint32_t)batch->key.nr_cbufs|((uint32_t)(batch->key.zsbuf.texture!=NULL)<<8),
++        batch->key.cbufs[0].texture ? (uint32_t)batch->key.cbufs[0].format : 0xffffu,
++        batch->key.zsbuf.texture ? (uint32_t)batch->key.zsbuf.format : 0xffffu};
++    AgxWin32RenderSubmitHook(batch,values,8u);
++  }
++#endif
+   private_bytes=packet.Header.V2.Base.HeaderBytes+packet.Header.V2.Base.CommandBytes;
+   if(compute) {
+     APPLE_AGX_G4_PROCESS_RANGE preemption;
 diff --git a/drivers/apple-agx/render-admission/umd/src/umd_internal.h b/drivers/apple-agx/render-admission/umd/src/umd_internal.h
 index 4ec4b2a..e75e71e 100644
 --- a/drivers/apple-agx/render-admission/umd/src/umd_internal.h

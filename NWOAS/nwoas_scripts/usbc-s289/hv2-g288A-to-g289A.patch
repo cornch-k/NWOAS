@@ -1,0 +1,204 @@
+diff -ru m1n1-gpu-hv2-s288/src-g288A/src/dcp.c m1n1-gpu-hv2-s289/src-g289A/src/dcp.c
+--- m1n1-gpu-hv2-s288/src-g288A/src/dcp.c	2026-11-27 23:11:06
++++ m1n1-gpu-hv2-s289/src-g289A/src/dcp.c	2026-11-27 23:35:37
+@@ -105,7 +105,8 @@
+         int ret = dcp_dptx_connect(dcp->dptx_ep, dcp->phy, dcp->die, 0);
+         /* NWOAS g287A: on a USB-C port the hot plug level comes from the port controller
+          * (CD3217 Data Status), not from a pin of the DCP: tell DCP it is high. */
+-        if (ret >= 0 && dptx_phy_is_atc(dcp->phy)) {
++        extern bool nwoas_dpalt_nohpd; /* g289A: armed without a cable: HPD stays low */
++        if (ret >= 0 && dptx_phy_is_atc(dcp->phy) && !nwoas_dpalt_nohpd) {
+             int h = dcp_dptx_hpd(dcp->dptx_ep, 0, true);
+             printf("NWOAS-ATC1: DP port connect ret=%d, set_hpd(1) ret=%d\n", ret, h);
+         }
+diff -ru m1n1-gpu-hv2-s288/src-g288A/src/display.c m1n1-gpu-hv2-s289/src-g289A/src/display.c
+--- m1n1-gpu-hv2-s288/src-g288A/src/display.c	2026-11-27 23:23:31
++++ m1n1-gpu-hv2-s289/src-g289A/src/display.c	2026-11-27 23:36:02
+@@ -7,6 +7,9 @@
+ #include "nwoas_display_modes.h"
+ #include "nwoas_hpd_watch.h"
+ #include "hv_agx_scanout_broker.h"
++#include "i2c.h"
++#include "nwoas_atcphy.h"
++#include "dcp/dptx_port_ep.h"
+ #include "adt.h"
+ #include "assert.h"
+ #include "dcp.h"
+@@ -63,6 +66,7 @@
+ };
+ bool nwoas_dpalt_on;
+ bool nwoas_dpalt_flipped; /* CD3217 Status bit 4 (plug upside down), given by the launcher */
++bool nwoas_dpalt_nohpd;   /* g289A: brought up without a cable; the USB-C watch tells DCP later */
+ 
+ #define USE_DCPEXT 1
+ 
+@@ -459,14 +463,15 @@
+     /* After boot DCP does not immediately report a connected display. Retry getting display
+      * information for 2 seconds.
+      */
+-    while (retries++ < (DISPLAY_STATUS_RETRIES(display_is_dptx))) {
++    /* NWOAS g289A: no 10 s wait when the output is armed without a cable */
++    while (retries++ < (DISPLAY_STATUS_RETRIES(display_is_dptx && !nwoas_dpalt_nohpd))) {
+         dcp_work(dcp);
+         hpd = dcp_ib_get_hpd(iboot, &timing_cnt, &color_cnt);
+         if (hpd < 0)
+             ret = hpd;
+         else if (hpd && timing_cnt && color_cnt)
+             break;
+-        if (retries < DISPLAY_STATUS_RETRIES(display_is_dptx))
++        if (retries < DISPLAY_STATUS_RETRIES(display_is_dptx && !nwoas_dpalt_nohpd))
+             mdelay(DISPLAY_STATUS_DELAY);
+     }
+     printf("display: waited %d ms for display status\n", (retries - 1) * DISPLAY_STATUS_DELAY);
+@@ -1203,6 +1208,104 @@
+     u64 dpalt_work_next; /* NWOAS g288A */
+ } nwsvc;
+ 
++/* ---- NWOAS g289A (S289): USB-C cable watch ----
++ * Armed by P_HV_NWOAS_USBC op 4 (off = g288A).  Once per second, while the display service is
++ * idle, the CD3217 of port 1 (I2C 0x3f, READ ONLY; 0x38 is never addressed) is asked for its
++ * Status and Data Status.  "up" = plug present + DisplayPort alt mode + HPD high + pin
++ * assignment C.  After two equal answers:
++ *   up -> down: DP port service disconnect (release display, HPD low), crossbar off, PHY off.
++ *               DCP then answers GET_HPD = 0, the S254 watch sees it and (headless switch) the
++ *               guest keeps presenting without a monitor.
++ *   down -> up: PHY on with the orientation just read, crossbar, DP port connect + HPD high.
++ *               DCP trains the link (its calls are served by dcp_work()), answers GET_HPD = 1
++ *               and the S254 watch reruns the modeset with the surface shown last.
++ * A monitor switched off with its power button drops HPD and takes the same two paths. */
++static struct {
++    bool armed, up;
++    i2c_dev_t *i2c;
++    u64 next;
++    u32 period_ms, same, errors;
++    u32 last_st, last_ds;
++    bool want;
++    u64 polls, downs, ups;
++} nwusbc;
++
++#define NWUSBC_ADDR 0x3f
++
++static void nwsvc_headless_enter(const char *why);
++
++static void nwusbc_watch_step(void)
++{
++    u8 st_b[4] = {0}, ds_b[5] = {0};
++
++    if (!nwusbc.armed || !nwusbc.i2c || !dcp || !dcp->dptx_ep)
++        return;
++    if (nwusbc.next && !timeout_expired(nwusbc.next))
++        return;
++    nwusbc.next = timeout_calculate((u64)nwusbc.period_ms * 1000);
++    /* exact reply lengths (4 / 5), so that i2c_smbus_read() prints nothing */
++    if (i2c_smbus_read(nwusbc.i2c, NWUSBC_ADDR, 0x1a, st_b, 4) != 4 ||
++        i2c_smbus_read(nwusbc.i2c, NWUSBC_ADDR, 0x5f, ds_b, 5) != 5) {
++        if (nwusbc.errors++ < 8)
++            printf("display: NWOAS-USBC S289 CD3217 read failed (#%u), next try in %u ms\n",
++                   nwusbc.errors, nwusbc.period_ms * 2);
++        if (nwusbc.period_ms < 8000)
++            nwusbc.period_ms *= 2;
++        return;
++    }
++    nwusbc.period_ms = 1000;
++    nwusbc.polls++;
++    u32 st = st_b[0] | (st_b[1] << 8) | (st_b[2] << 16) | ((u32)st_b[3] << 24);
++    u32 ds = ds_b[0] | (ds_b[1] << 8) | (ds_b[2] << 16) | ((u32)ds_b[3] << 24);
++    bool flip = st & BIT(4);
++    u32 pin = (((ds >> 10) & 3) << 1) | ((ds >> 5) & 1);
++    bool want = (st & 1) && (ds & BIT(8)) && (ds & BIT(15)) && pin == 2;
++
++    if (st != nwusbc.last_st || ds != nwusbc.last_ds) {
++        printf("display: NWOAS-USBC S289 CD3217 status=%08x data=%08x: plug=%u flip=%u dp=%u hpd=%u "
++               "pin=%u -> %s (now %s, poll %lu)\n",
++               st, ds, st & 1, flip, !!(ds & BIT(8)), !!(ds & BIT(15)), pin, want ? "up" : "down",
++               nwusbc.up ? "up" : "down", nwusbc.polls);
++        nwusbc.last_st = st;
++        nwusbc.last_ds = ds;
++    }
++    if (want != nwusbc.want) {
++        nwusbc.want = want;
++        nwusbc.same = 0;
++        return;
++    }
++    if (want == nwusbc.up || ++nwusbc.same < 2)
++        return;
++    nwusbc.same = 0;
++    u64 t0 = get_ticks();
++    if (!want) {
++        int r1 = dcp_dptx_disconnect(dcp->dptx_ep, 0);
++        nwoas_dpxbar_select(false);
++        int r2 = nwoas_atcphy_dp_off();
++        nwusbc.up = false;
++        nwusbc.downs++;
++        /* stop sending swaps to a DCP without a link right away (the S254 watch would only
++         * notice at its next GET_HPD); its "lost" mark makes the next connected answer rerun
++         * the modeset */
++        if (nwsvc.headless_ok && !nwsvc.headless && nwsvc.powered)
++            nwsvc_headless_enter("USB-C cable down");
++        printf("display: NWOAS-USBC S289 cable DOWN #%lu: DP port disconnect ret=%d, PHY off ret=%d, "
++               "%lu us\n",
++               nwusbc.downs, r1, r2, ticks_to_usecs(get_ticks() - t0));
++    } else {
++        nwoas_dpalt_flipped = flip;
++        nwoas_dpalt_nohpd = false;
++        nwoas_atcphy_dp_off(); /* no-op unless it was left up (armed without a cable) */
++        int r1 = nwoas_atcphy_dp_init("/arm-io/atc-phy1", flip);
++        int r2 = r1 ? -1 : dcp_connect_dptx(dcp);
++        nwusbc.up = !r1 && r2 >= 0;
++        nwusbc.ups++;
++        printf("display: NWOAS-USBC S289 cable UP #%lu (flipped=%d): PHY ret=%d, DP port connect "
++               "ret=%d, %lu us; waiting for DCP to report the monitor\n",
++               nwusbc.ups, flip, r1, r2, ticks_to_usecs(get_ticks() - t0));
++    }
++}
++
+ /* NWOAS g286A: enter the no-monitor state (only called with headless_ok). */
+ static void nwsvc_headless_enter(const char *why)
+ {
+@@ -1973,6 +2076,7 @@
+         (!nwsvc.dpalt_work_next || timeout_expired(nwsvc.dpalt_work_next))) {
+         nwsvc.dpalt_work_next = timeout_calculate(10000);
+         dcp_work(dcp);
++        nwusbc_watch_step(); /* NWOAS g289A: same idle condition (it may call DCP synchronously) */
+     }
+     if (nwsvc.reconnecting) {
+         int r = nwsvc_seq_step();
+@@ -2561,7 +2665,11 @@
+  *      HPD / mode list, mode set, the m1n1 framebuffer shown.  Returns (hpd << 32) | (timing
+  *      modes << 16) | colour modes, or a negative value.
+  *   2  everything off again (DCP quiesced, crossbar disconnected, PHY off, main-DCP config back)
+- *   3  only arm the selection (a0 bit 0 = flipped, bit 1 = on) for a later display_start_dcp() */
++ *   3  only arm the selection (a0 bit 0 = flipped, bit 1 = on) for a later display_start_dcp()
++ *   4  (g289A) arm the USB-C cable watch: a0 bit 0 = the output is up now (a cable was there
++ *      at op 1), bit 1 = on.  Opens /arm-io/i2c0 once; call it after every proxy-side I2C use.
++ * op 1, g289A: a0 bit 2 = no cable now: bring dcpext and the PHY up but do not tell DCP "HPD
++ *      high" and do not wait 10 s for a monitor (the cable watch connects it later). */
+ u64 nwoas_usbc_proxy(u64 op, u64 a0)
+ {
+     extern void nwoas_atcphy_dump(const char *tag);
+@@ -2580,6 +2688,7 @@
+                 display_shutdown(DCP_QUIESCED);
+             }
+             nwoas_dpalt_flipped = a0 & 1;
++            nwoas_dpalt_nohpd = !!(a0 & 4); /* g289A */
+             nwoas_dpalt_on = true;
+ #if defined(NWOAS_AGX) && NWOAS_AGX
+             /* NWOAS g288A: the display service keeps this DCP, and its takeover would have
+@@ -2624,6 +2733,17 @@
+             nwoas_dpalt_on = false;
+             printf("NWOAS-USBC S287 off (phy off ret=%d)\n", ret);
+             return (u64)(s64)ret;
++        case 4: /* g289A */
++            nwusbc.armed = !!(a0 & 2);
++            nwusbc.up = nwusbc.want = !!(a0 & 1);
++            nwusbc.period_ms = 1000;
++            nwusbc.next = 0;
++            nwusbc.same = 0;
++            if (nwusbc.armed && !nwusbc.i2c)
++                nwusbc.i2c = i2c_init("/arm-io/i2c0");
++            printf("NWOAS-USBC S289 cable watch armed=%d up=%d i2c=%s\n", nwusbc.armed, nwusbc.up,
++                   nwusbc.i2c ? "open" : "NONE");
++            return nwusbc.armed && !nwusbc.i2c ? (u64)-1 : 0;
+         case 3:
+             nwoas_dpalt_flipped = a0 & 1;
+             nwoas_dpalt_on = !!(a0 & 2);
