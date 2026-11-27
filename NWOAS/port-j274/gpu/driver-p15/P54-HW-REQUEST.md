@@ -8,7 +8,7 @@
 
 ## 0. 준비
 
-- 패키지: `vm-share/media/nwoas/out/j274-full-20261127-1040-p54/package/` (8개 파일, DriverVer 30.0.2788.0). 설치 방법은 2787과 같습니다.
+- 패키지: `vm-share/media/nwoas/out/j274-full-20261127-1040-p54/package/` (8개 파일, DriverVer 30.0.2788.0). 설치 방법은 2787과 같습니다. **같은 날의 `j274-full-20261127-1012-p54`·`-1023-p54` 폴더는 앞선 시도이니 쓰지 마십시오.**
 - 시험 프로그램: 같은 결과물 폴더 맨 위의 `nwd3d12_godotinit-arm64.exe`, `nwd3d12_godotinit-x64.exe` (소스 `source/nwd3d12_godotinit/`). 예: `C:\NWOAS\apps\p54\`.
 - Godot: `C:\NWOAS\apps\godot`의 4.7.2 공식 배포(ARM64·x64)와 `apps-s282/src/godot/` 시험 프로젝트(D2와 같은 것, 12초).
 - 모든 실행은 로그인한 사용자 세션에서 합니다. 추적은 `APPLE_AGX_UMD_REFUSALS_ONLY=1`, `APPLE_AGX_UMD_TRACE_FILE=<파일>`(돌리기 전에 같은 이름의 옛 파일을 지움). `APPLE_AGX_D3D12_*`, `MESA_*_OVERRIDE`는 환경에 없어야 합니다.
@@ -43,7 +43,7 @@ C:\NWOAS\apps\p54\nwd3d12_godotinit-x64.exe --timeout 180 > C:\NWOAS\apps\p54\g1
 | `copy-3d`, `copy-2d` | `bad=0` | 배치 3D 텍스처에 쓰고 다시 읽기 |
 | `draw` | `pso=stream bad=0` | 루트 시그니처 1.1 + Godot처럼 파이프라인 상태 스트림으로 만든 PSO + 3D 텍스처 샘플링 |
 | `compute` | `bad=0` | `RWTexture3D` 쓰기 |
-| `big-rt` | `hr=0x00000000`(만들어짐) 또는 `hr=0x8007000e`, 둘 다 PASS. **`removed=0x00000000`** | 과제 C |
+| `big-rt` | `hr=0x00000000`(만들어짐) 또는 `hr=0x8007000e`, 둘 다 PASS. **`removed=0x00000000`** | 과제 C. `0x8007000e`이면 위 G6 표의 "함께 나오는 줄"이 나오며 실패가 아님 |
 | `list1` | PASS | |
 | `placed-msaa4-rgba8`, `msaa4-clear` (맨 끝) | PASS 또는 `skipped=1`(4x를 알리지 않을 때) | MSAA 4x 배치; 앞 단계를 가리지 않게 마지막. VM의 Parallels 드라이버는 여기서 장치를 잃었습니다 |
 | 끝 | `NWGI summary passed=33 failed=0 removed=0x00000000 result=PASS` | |
@@ -68,7 +68,7 @@ VM(WARP)에서는 arm64·x64 모두 33/33 PASS였습니다(`build-logs/p54-probe
 | 캡처 | D2 OpenGL 실행의 그림(`runs/D2-godot-arm64-opengl3.jpg`)과 같은 장면(메시 400개, 그림자) — 지휘 세션이 판정 |
 | 추적 | `reject-d3d12-device-error` 0줄, `reject-cxx-throw` 0줄 |
 
-끝까지 돌지 않으면 그것이 이번 판의 다음 막힘입니다. **그 실행의 추적 파일 전문**이 있으면 다음 차례가 원인 자리를 바로 찾습니다. 특히 아래 줄의 원문 전부:
+끝까지 돌지 않으면 그것이 이번 판의 다음 막힘입니다. 그 경우 같은 실행을 Godot `--verbose`를 더해 한 번 더 돌린 출력 전문도 부탁드립니다. **그 실행의 추적 파일 전문**이 있으면 다음 차례가 원인 자리를 바로 찾습니다. 특히 아래 줄의 원문 전부:
 
 ## 4. 추적에서 볼 줄 (`APPLE_AGX_UMD_REFUSALS_ONLY=1`에서도 모두 기록됨: `reject-`·`measure-` 이름, `umd_runtime_device.c` 308~310·454~459)
 
@@ -84,6 +84,8 @@ VM(WARP)에서는 arm64·x64 모두 33/33 PASS였습니다(`build-logs/p54-probe
 | 개수 | `reject-`로 시작하는 줄 수(이름별) | |
 
 ## 5. 기본 시험 유지
+
+기본 시험과 Edge도 `APPLE_AGX_UMD_REFUSALS_ONLY=1` 추적을 켜고, `reject-d3d12-create-resource`·`reject-d3d12-ddi-failure`·`reject-d3d12-device-error` 줄이 있으면 원문 전부를 적어 주십시오. 이번 판은 힙·커밋·예약 자원의 생성 실패를 `E_OUTOFMEMORY`로 바꿔 돌려주는데, 그것이 원래 되던 프로그램에 닿았는지는 이 줄(둘째 칸 = 바꾸기 전 hr)로만 보입니다. 과제 끝 기준 2가 세는 것은 `reject-d3d12-device-error`뿐입니다.
 
 | 시험 | 통과 |
 |---|---|
@@ -107,6 +109,6 @@ C:\NWOAS\apps\p54\nwd3d12_godotinit-arm64.exe --oom-rt --timeout 300 > C:\NWOAS\
 | 볼 것 | 통과 |
 |---|---|
 | `NWGI step=oom-rt` | `result=PASS`: `refused=1`이면 `hr=0x8007000e`, `removed_at_refusal=0x00000000`, `after=0x00000000`. 예상 `made_gib`는 3 정도 [계산: 한도 3,840 MiB에서 다른 프로세스 몫을 뺀 양] |
-| 추적 | `reject-d3d12-create-resource` 1줄(종류 1, hr `0x8007000e`), `reject-d3d12-device-error` 0줄 |
+| 추적 | `reject-d3d12-device-error` 0줄. 깨끗한 거절 한 번에 함께 나오는 줄(실패가 아님): `reject-d3d12-create-resource`(종류 1, 둘째 칸 = 바꾸기 전 hr), 같은 실패의 `reject-d3d12-ddi-failure`(감싼 진입점), winsys의 `reject-screen-create`·`reject-batch`(종류 5). 이 줄들 원문 전부를 적어 주십시오 |
 | 그 뒤 | 바탕화면·Edge가 정상(풀이 비워졌는지) |
 

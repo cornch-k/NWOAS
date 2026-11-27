@@ -1,0 +1,4 @@
+@echo off
+echo APPS D7 Godot d3d12 forward_plus trace (80 MB, streamed): line names, failing-hr lines grouped, first examples
+powershell -NoProfile -Command "$h=@{}; $e=@{}; $ex=@{}; $n=0; foreach($l in [IO.File]::ReadLines('C:\NWOAS\apps\godot\tr-arm64-d3d12-forward_plus.log')){ $n++; $i=$l.IndexOf(' '); if($i -lt 1){continue}; $j=$l.IndexOf(' ',$i+1); if($j -lt 0){ $j=$l.Length }; $k=$l.Substring(0,$j); $h[$k]++; if($k -notmatch 'hr=0x0000000[01]$'){ $x=($l -replace ' pid=\d+ tid=\d+ session=1 qpc=\d+',''); $p=$x.Split(' '); $g=($p[0..([Math]::Min(5,$p.Count-1))] -join ' '); $e[$g]++; if(-not $ex.ContainsKey($g)){ $ex[$g]=$x } } }; 'LINES '+$n; $h.GetEnumerator() | sort Value -desc | select -First 16 | %%{ 'N '+$_.Value+' '+$_.Name }; $e.GetEnumerator() | sort Value -desc | select -First 14 | %%{ 'E '+$_.Value+' '+$_.Name; $s=$ex[$_.Name]; if($s.Length -gt 210){ $s=$s.Substring(0,210) }; '  x '+$s }"
+echo APPS D7 DONE

@@ -1736,7 +1736,7 @@ VM 실행(`--pool-receipt`, `--isolate --timeout 240 --ramp-steps 9`, 전문 `bu
 
 | 바뀐 것 | 영향 |
 |---|---|
-| D3D12 UMD 동작 | 배치 1D·3D 텍스처를 받아들임(전에는 장치 제거). 8192보다 큰 커밋 렌더 타깃은 표시 계약 대신 일반 텍스처(전에는 장치 제거). 힙·커밋·예약 자원 생성이 실패하면 `E_OUTOFMEMORY`(전에는 `E_NOTIMPL`·`E_INVALIDARG`가 그대로 감). 만드는 동안의 소유자 오류는 그 생성의 실패로(전에는 장치 제거). 그 밖에는 영수증만 |
+| D3D12 UMD 동작 | 배치 1D·3D 텍스처를 받아들임(전에는 장치 제거). 8192보다 큰 커밋 렌더 타깃은 표시 계약 대신 일반 텍스처(전에는 장치 제거). 힙·커밋·예약 자원 생성이 실패하면 `E_OUTOFMEMORY`(전에는 `E_NOTIMPL`·`E_INVALIDARG`가 그대로 감). 만드는 동안 소유자 쪽 공유 코드가 콜백으로 알린 `E_OUTOFMEMORY`는 그 생성의 실패로(전에는 장치 제거; 다른 오류는 예전처럼 곧바로 장치 제거). 그 밖에는 영수증만 |
 | HRESULT DDI 감싸기 | 진입점 한 번의 함수 호출이 더해짐. 동작은 같음 |
 | `umd_runtime_device.c` | D3D10/11과 ICD에도 들어가는 공유 코드: `AdmissionUmdSetError`가 호출 자리를 전역 하나에 적을 뿐. D3D10/11 동작은 같음 |
 | KMD | 바뀌지 않음(`drivers/apple-agx/render-admission/src` 차이 없음) |

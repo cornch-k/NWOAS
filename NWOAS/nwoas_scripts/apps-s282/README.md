@@ -249,3 +249,12 @@
 자세한 관찰 표와 원문 목록: `ANALYSIS-taskbar-freeze-20261127.md`. 고치는 과제: `BATON-TASK-P56-d3d11-map-busy-device-loss.md`. 증거: 맥미니 `C:\NWOAS\apps\frozen-taskbar\`(explorer 전체 덤프 202 MB, UMD 기록 16 MiB).
 
 정정: 10:09에 "이번 부팅에 GPU 오류·초기화 기록이 있다"고 한 것은 11-20의 옛 영수증을 잘못 읽은 것이었습니다(드라이버가 부팅 때 지우지 않음).
+
+## 20. 판 2788(P54 1차) 실기와 작업 표시줄 문제 재현 (11-27 11:00~11:45)
+
+| 항목 | 결과 |
+|---|---|
+| Godot 4.7.2 D3D12(ARM64 forward_plus / mobile, x64 mobile) | 12초 끝까지 돎, 장치 제거 없음, 13.2 / 17.8 / 11.9 프레임/초. **그러나 화면은 배경색만**(그리기 호출은 모두 받아들여졌는데 보이지 않음, `runs/D6-godot-arm64-d3d12-fp.jpg`) — baton 7회차 2차로 넘김 |
+| D3D12 Godot 시작 순서 시험 | 32/33(남은 것: 배치 1D 텍스처의 크기 질의 값) |
+| 기본 시험 | D3D arm64·x64 45/45, Blender 4.5.9 정상, GravityMark D3D12 60.8 프레임/초 |
+| 작업 표시줄 문제 재현(T1) | Cinebench + 작업 관리자 여닫기 90초에 explorer 장치 제거 4번(`reject-flush-retire 0x800700aa` 1단계 → `reject-seterror fn=ResourceMap`), 이번엔 매번 회복. 재현 방법을 P56 과제에 넣음 |

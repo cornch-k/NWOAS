@@ -1,0 +1,59 @@
+{
+ "version": 1,
+ "artifacts": [
+  {
+   "name": "AppleAgxRenderAdmission.sys",
+   "path": "/Users/angigyeom/Desktop/DEV/NWOAS/vm-share/media/nwoas/out/j274-full-20261127-1040-p54/package/AppleAgxRenderAdmission.sys",
+   "bytes": 654096,
+   "sha256": "028b6a396dbbe147708c86c7bffccdd40038e1a257a9d6a836aff973e8941a26"
+  },
+  {
+   "name": "AppleAgxRenderAdmissionUmd.dll",
+   "path": "/Users/angigyeom/Desktop/DEV/NWOAS/vm-share/media/nwoas/out/j274-full-20261127-1040-p54/package/AppleAgxRenderAdmissionUmd.dll",
+   "bytes": 14848,
+   "sha256": "cc9f5c652e560f5b7cee55079dee7037e8815fe7300ce035e8a407d542fca5fd"
+  },
+  {
+   "name": "AppleAgxRenderAdmissionUmdArm64.dll",
+   "path": "/Users/angigyeom/Desktop/DEV/NWOAS/vm-share/media/nwoas/out/j274-full-20261127-1040-p54/package/AppleAgxRenderAdmissionUmdArm64.dll",
+   "bytes": 13539840,
+   "sha256": "1d515a340a979d21745463f75fe6b4edea1c16a65e15310286496a4601e9b950"
+  },
+  {
+   "name": "AppleAgxRenderAdmissionUmdX64.dll",
+   "path": "/Users/angigyeom/Desktop/DEV/NWOAS/vm-share/media/nwoas/out/j274-full-20261127-1040-p54/package/AppleAgxRenderAdmissionUmdX64.dll",
+   "bytes": 14108160,
+   "sha256": "d6c16ad3185dd6832ff4d39af0a02026a57a48bd673acde65623c50c59ca4986"
+  },
+  {
+   "name": "AppleAgxRenderAdmissionUmd32.dll",
+   "path": "/Users/angigyeom/Desktop/DEV/NWOAS/vm-share/media/nwoas/out/j274-full-20261127-1040-p54/package/AppleAgxRenderAdmissionUmd32.dll",
+   "bytes": 13751808,
+   "sha256": "60044af42ab868f6da55f3d91efd684bd6abef870a48490a70e194c1007c439d"
+  },
+  {
+   "name": "AppleAgxRenderAdmission.arm64xwow.inf",
+   "path": "/Users/angigyeom/Desktop/DEV/NWOAS/vm-share/media/nwoas/out/j274-full-20261127-1040-p54/package/AppleAgxRenderAdmission.arm64xwow.inf",
+   "bytes": 5824,
+   "sha256": "9c390a0e81e5674c1ab55e07478b00663d816b1f13bd2bc263d4c4ae36e229aa"
+  },
+  {
+   "name": "appleagxrenderadmission.cat",
+   "path": "/Users/angigyeom/Desktop/DEV/NWOAS/vm-share/media/nwoas/out/j274-full-20261127-1040-p54/package/appleagxrenderadmission.cat",
+   "bytes": 5101,
+   "sha256": "9e3b8b8aacb600dc67a87cf3b0da4835b0fb721d849a8e17ce0ce0e9a6ca2f68"
+  },
+  {
+   "name": "AppleAgxOpenGL64.dll",
+   "path": "/Users/angigyeom/Desktop/DEV/NWOAS/vm-share/media/nwoas/out/j274-full-20261127-1040-p54/package/AppleAgxOpenGL64.dll",
+   "bytes": 18406400,
+   "sha256": "8bb0bbc72f2401402feba894df5bb2abdd25d4e21d380310bb668f149460bffd"
+  },
+  {
+   "name": "nwd3d12_godotinit-arm64.exe",
+   "path": "/Users/angigyeom/Desktop/DEV/NWOAS/vm-share/media/nwoas/out/j274-full-20261127-1040-p54/nwd3d12_godotinit-arm64.exe",
+   "bytes": 168448,
+   "sha256": "0c1ad87e5e62ddd29531ed68d6cf618230c286c9bd4c60f931e444d14cc57e3f"
+  }
+ ]
+}

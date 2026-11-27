@@ -1,7 +1,8 @@
 #!/bin/bash
 # P54 (2788): build-p53.sh (2787) with the P54 sources (D3D12 UMD: placed 1D/3D textures, render targets above
 # 8192x8192 as ordinary owner textures, reject-d3d12-device-error / -ddi-failure / -create-resource receipts, owner
-# errors during a creation returned as its HRESULT; umd_runtime_device.c keeps the last runtime-set-error caller; see
+# E_OUTOFMEMORY reported through the owner's error callback during a creation returned as its HRESULT (other errors still
+# remove the device); umd_runtime_device.c keeps the last runtime-set-error caller; see
 # PATCHES.md P54) and a step 16 from agx-build-p54 (the D3D12 Godot start-up probe nwoas-tests/p54-d3d12-godotinit as
 # nwd3d12_godotinit-arm64.exe / -x64.exe at the top of the out dir). Unchanged P47 steps run from agx-build/scripts-p47,
 # step 14 (the P53 OpenGL probe, unchanged) from agx-build/scripts-p53, step 15 (the P49 D3D11 probe, unchanged) from
