@@ -1,0 +1,6 @@
+@echo off
+echo APPS S2 DISK ACTIVITY (read-only): top processes by IO bytes/s over 8 s, disk queue, Windows Update / Defender / indexer state
+powershell -NoProfile -Command "$a=Get-Process | select Id,Name,@{n='r';e={$_.ReadTransferCount}},@{n='w';e={$_.WriteTransferCount}}; $h=@{}; foreach($p in $a){ $h[$p.Id]=$p }; Start-Sleep 8; Get-Process | %%{ if($h.ContainsKey($_.Id)){ $o=$h[$_.Id]; [pscustomobject]@{Name=$_.Name;Id=$_.Id;ReadKBs=[int](($_.ReadTransferCount-$o.r)/8KB);WriteKBs=[int](($_.WriteTransferCount-$o.w)/8KB)} } } | sort { $_.ReadKBs+$_.WriteKBs } -desc | select -First 8 | ft -a | Out-String -Width 120"
+powershell -NoProfile -Command "(Get-Counter '\PhysicalDisk(0*)\Avg. Disk Queue Length','\PhysicalDisk(0*)\Disk Transfers/sec','\PhysicalDisk(0*)\Avg. Disk sec/Transfer','\PhysicalDisk(0*)\%% Idle Time' -SampleInterval 2 -MaxSamples 3).CounterSamples | %%{ '{0} = {1:N4}' -f ($_.Path -replace '.*physicaldisk',''),$_.CookedValue }"
+powershell -NoProfile -Command "Get-Service wuauserv,UsoSvc,WSearch,WinDefend,SysMain,TrustedInstaller -EA 0 | %%{ 'SVC '+$_.Name+' '+$_.Status }; Get-Process TiWorker,MsMpEng,SearchIndexer,MoUsoCoreWorker,wuauclt -EA 0 | %%{ 'PROC '+$_.Name+' cpu_s='+[int]$_.CPU+' ws_mb='+[int]($_.WS/1MB) }"
+echo APPS S2 DONE
