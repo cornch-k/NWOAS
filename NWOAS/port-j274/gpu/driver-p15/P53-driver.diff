@@ -1,5 +1,417 @@
-# P53 (판 2786) driver source difference against 2785 (P51, commit 1265aec): none.
-# `git diff 1265aec -- drivers/` is empty for this turn. The 2786 package differs from 2785 only by the
-# version number (DriverVer 30.0.2786.0, PACKAGE_BUILD in build-p53.sh); the new code of this turn is the
-# probe nwoas-tests/p53-gl-probe/ (poolramp, --pool-receipt), agx-build-p53/14-probe-p53.ps1 and build-p53.sh,
-# which are not driver sources. See PATCHES.md P53.
+# P53 driver source difference against 2785 (P51, commit 1265aec), as of turn 2 (2787).
+# Turn 1 (2786) had no driver source difference. Turn 2: mesa/winsys/agx_win32_asahi_bo.[ch] (RequestBytes,
+# AgxWin32AsahiCensus receipt, AgxWin32AllocPressureHook around the refused-creation reclaim with GlRecover-only
+# bounded retries), windows/icd/agx_kmt_gpuva_bridge.[ch] (SynchronousDestroy while the ICD asks for it) and
+# windows/icd/agx_wgl_icd.cpp (wgl_alloc_pressure, wgl_census_note). No KMD (render-admission/src) or D3D UMD
+# source changes.
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.c b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.c
+index 15cf935..8b68197 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.c
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.c
+@@ -26,6 +26,8 @@ extern void (*AgxWin32BatchRefusalHook)(unsigned, unsigned, unsigned, unsigned);
+  * owner association. The owner sets the hook (defined in every build). */
+ #endif
+ void (*AgxWin32BoTimeHook)(unsigned mib, unsigned cls, unsigned create_us, unsigned bind_us, unsigned associate_us);
++/* NWOAS-J274 PATCH P53 (agx_win32_asahi_bo.h). */
++int (*AgxWin32AllocPressureHook)(unsigned event, unsigned attempt, unsigned mib, unsigned value);
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -68,6 +70,9 @@ struct windows_bo {
+    * sparse_ro_offset half): its pages map the same backing read-only, and
+    * the tile zero BO where the main range maps the tile scratch */
+   AGX_WIN32_GPUVA_BO ReadShadow;
++  /* NWOAS-J274 PATCH P53 receipt-only: the size Mesa asked agx_bo_create for
++   * this BO's current use (before the 64 KiB rounding; AgxWin32AsahiCensus). */
++  size_t RequestBytes;
+ #endif
+ };
+ static void native_map(struct agx_device *,struct agx_bo *,void *);
+@@ -425,6 +430,7 @@ struct agx_bo *agx_bo_create(struct agx_device *native,size_t bytes,unsigned ali
+     return NULL;
+ #ifdef APPLE_AGX_GPUVA_WINSYS
+   if(!b->GpuvaReady || bytes>SIZE_MAX-0xffff) return NULL;
++  const size_t requested=bytes; /* P53 receipt-only (RequestBytes) */
+   bytes=(bytes+0xffff)&~(size_t)0xffff;
+   if(align<0x10000) align=0x10000;
+   if(align!=0x10000) return NULL;
+@@ -458,6 +464,7 @@ struct agx_bo *agx_bo_create(struct agx_device *native,size_t bytes,unsigned ali
+   }
+   if((bo=cache_take(b,bytes,(unsigned)flags,cls))) {
+     AgxWin32PerfNote("BO cache hit");
++    bo->RequestBytes=requested;
+     bo->Base.refcnt=1; bo->Base.label=label;
+     bo_identity(2u,&bo->Base);
+     return &bo->Base;
+@@ -480,9 +487,39 @@ struct agx_bo *agx_bo_create(struct agx_device *native,size_t bytes,unsigned ali
+    * only after a clean callback refusal and real reclamation. A retained
+    * rollback resource or backend fault must keep the fail-closed path. */
+   if(created==AgxWin32NativeDeviceCallback && !bo->Backing.Live &&
+-     !b->Failed && !b->Closing && cache_reclaim(b) && !b->Failed && !b->Closing) {
+-    AgxWin32PerfNote("BO cache pressure retry");
+-    created=AgxWin32NativeDeviceCreateBo(&b->Buffers,cls,bytes,align,access,&bo->Backing);
++     !b->Failed && !b->Closing) {
++    const unsigned mib=(unsigned)(bytes>>20);
++    unsigned released;
++    /* NWOAS-J274 PATCH P53: the pressure hook (OpenGL ICD only; NULL in the
++     * D3D owners, so this block is the pre-P53 single reclaim + retry). */
++    if(AgxWin32AllocPressureHook) (void)AgxWin32AllocPressureHook(1u,0u,mib,0u);
++    released=cache_reclaim(b);
++    if(AgxWin32AllocPressureHook) (void)AgxWin32AllocPressureHook(2u,0u,mib,released);
++    if(released && !b->Failed && !b->Closing) {
++      AgxWin32PerfNote("BO cache pressure retry");
++      created=AgxWin32NativeDeviceCreateBo(&b->Buffers,cls,bytes,align,access,&bo->Backing);
++    }
++    /* P53 (2786 B21: the 512 MiB atlas was refused 12 MiB short at the
++     * admission cap, after the reclaim had freed 54 MiB of BOs that the KMD
++     * still counted -- the destruction of a freed allocation lands later).
++     * Under GlRecover the ICD may wait (bounded, in the hook) and retry,
++     * reclaiming again before each retry. Only a clean callback refusal
++     * with nothing retained is retried, as above. */
++    if(b->GlRecover && AgxWin32AllocPressureHook) {
++      unsigned attempt=0;
++      while(created==AgxWin32NativeDeviceCallback && !bo->Backing.Live &&
++            !b->Failed && !b->Closing &&
++            AgxWin32AllocPressureHook(3u,++attempt,mib,0u)) {
++        (void)AgxWin32AllocPressureHook(1u,attempt,mib,0u);
++        released=cache_reclaim(b);
++        (void)AgxWin32AllocPressureHook(2u,attempt,mib,released);
++        if(b->Failed || b->Closing) break;
++        created=AgxWin32NativeDeviceCreateBo(&b->Buffers,cls,bytes,align,access,&bo->Backing);
++      }
++      if(attempt)
++        (void)AgxWin32AllocPressureHook(4u,attempt,mib,
++            created==AgxWin32NativeDeviceSuccess?0u:1u);
++    }
+   }
+ #endif
+   if(created!=AgxWin32NativeDeviceSuccess) {
+@@ -548,6 +585,9 @@ struct agx_bo *agx_bo_create(struct agx_device *native,size_t bytes,unsigned ali
+     AGX_WIN32_ASAHI_FAIL(b, 1u); return NULL;
+   }
+   ++b->LiveBos;
++#ifdef APPLE_AGX_GPUVA_WINSYS
++  bo->RequestBytes=requested;
++#endif
+   bo_identity(1u,&bo->Base);
+   (void)handle_map_put(b,bo); /* a miss falls back to the owner walk */
+ #ifdef APPLE_AGX_GPUVA_WINSYS
+@@ -1248,3 +1288,53 @@ struct agx_bo *AgxWin32AsahiLookupBo(struct agx_device *native,uint32_t handle)
+   }
+   AGX_WIN32_ASAHI_FAIL(b, 1u);return NULL;
+ }
++
++#ifdef APPLE_AGX_GPUVA_WINSYS
++/* NWOAS-J274 PATCH P53 receipt-only (agx_win32_asahi_bo.h). Reads the handle
++ * index under the caller's native-owner serialization; changes nothing. */
++int AgxWin32AsahiCensus(const AGX_WIN32_ASAHI_BACKEND *b,AGX_WIN32_ASAHI_CENSUS *c) {
++  static const APPLE_AGX_U64 edges[AGX_WIN32_CENSUS_BUCKETS-1u]={
++    0x10000ull,0x40000ull,0x100000ull,0x400000ull,0x1000000ull,0x4000000ull,0x10000000ull};
++  if(!c) return 0;
++  memset(c,0,sizeof(*c));
++  if(!b) return 0;
++  c->Live=b->LiveBos;
++  for(APPLE_AGX_U32 i=0;i<b->HandleMapCap;++i) {
++    const struct windows_bo *bo=(const struct windows_bo *)b->HandleMap[i];
++    if(!bo) continue;
++    const APPLE_AGX_U64 bytes=bo->Gpuva.Bound ? bo->Gpuva.Bytes : (APPLE_AGX_U64)bo->Base.size;
++    APPLE_AGX_U64 requested=bo->RequestBytes ? (APPLE_AGX_U64)bo->RequestBytes : bytes;
++    const int exec=((unsigned)bo->Base.flags&AGX_BO_EXEC)!=0;
++    const int mapped=bo->Base._map!=NULL || bo->Backing.CpuAddress!=NULL;
++    unsigned k=0;
++    if(bo->Virtual) requested=bytes; /* the anchor; Mesa asked for the reserved range */
++    ++c->Walked;
++    c->Bytes+=bytes; c->Requested+=requested;
++    if(bo->Cached) { ++c->Cached; c->CachedBytes+=bytes; }
++    if(bo->Virtual) { ++c->Virtual; c->VirtualReserved+=bo->Reserved.Bytes; }
++    if(bo->Imported) ++c->Imported;
++    if(exec) ++c->Exec;
++    if((unsigned)bo->Base.flags&AGX_BO_LOW_VA) ++c->LowVa;
++    if((unsigned)bo->Base.flags&AGX_WIN32_BO_GPU_ONLY) ++c->GpuOnly;
++    if(mapped) ++c->Mapped;
++    while(k<AGX_WIN32_CENSUS_BUCKETS-1u && bytes>edges[k]) ++k;
++    ++c->BucketCount[k]; c->BucketBytes[k]+=bytes; c->BucketRequested[k]+=requested;
++    {
++      const char *label=bo->Base.label?bo->Base.label:"(none)";
++      AGX_WIN32_ASAHI_CENSUS_LABEL *l=NULL;
++      for(APPLE_AGX_U32 j=0;j<c->LabelCount && !l;++j)
++        if(c->Labels[j].Label==label || !strcmp(c->Labels[j].Label,label)) l=&c->Labels[j];
++      if(!l && c->LabelCount<AGX_WIN32_CENSUS_LABELS) {
++        l=&c->Labels[c->LabelCount++]; l->Label=label;
++      }
++      if(l) {
++        ++l->Count; l->Bytes+=bytes; l->Requested+=requested;
++        if(bo->Cached) ++l->Cached;
++        if(exec) ++l->Exec;
++        if(mapped) ++l->Mapped;
++      } else { ++c->OtherCount; c->OtherBytes+=bytes; c->OtherRequested+=requested; }
++    }
++  }
++  return 1;
++}
++#endif
+diff --git a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h
+index 3862be5..1098d2d 100644
+--- a/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h
++++ b/drivers/apple-agx/mesa/winsys/agx_win32_asahi_bo.h
+@@ -266,6 +266,41 @@ struct agx_bo *AgxWin32AsahiVirtualTable(struct agx_bo *);
+  * advancing it: agx_flush_render's 5 + 64 byte stream terminator. */
+ #define AGX_WIN32_ENCODER_TAIL 0x100u
+ int AgxWin32AsahiShadowPublish(struct agx_bo *, size_t Bytes);
++/* NWOAS-J274 PATCH P53 receipt-only (called by the OpenGL ICD after a refused
++ * large allocation; the D3D owners never call it): what the live native BOs
++ * of this backend hold, from the handle index. Bytes = the GPU allocation
++ * each holds (the 16 KiB-rounded bound length; a virtual BO's own 64 KiB
++ * anchor, its reserved range is not storage), Requested = the size Mesa asked
++ * agx_bo_create for (before the 64 KiB rounding), so Bytes - Requested is
++ * the rounding this winsys adds. Buckets by Bytes: <=64K, <=256K, <=1M, <=4M,
++ * <=16M, <=64M, <=256M, larger. Labels are Mesa's agx_bo_create labels
++ * (string compare), the first AGX_WIN32_CENSUS_LABELS distinct ones; the
++ * rest are summed in Other*. Cached: BOs in the release cache. */
++/* NWOAS-J274 PATCH P53: an optional hook around a refused BO creation's
++ * reclaim (set by the OpenGL ICD; NULL in the D3D owners). Events: 1 before
++ * a cache reclaim, 2 after it (value = BOs released), 3 before retry
++ * `attempt` of a GlRecover backend (the hook may wait; nonzero = retry,
++ * 0 = stop), 4 end of those retries (attempt = retries made, value 0 =
++ * created, 1 = still refused). mib = the request in MiB. */
++extern int (*AgxWin32AllocPressureHook)(unsigned event, unsigned attempt, unsigned mib, unsigned value);
++#define AGX_WIN32_CENSUS_BUCKETS 8u
++#define AGX_WIN32_CENSUS_LABELS 24u
++typedef struct {
++  const char *Label;
++  APPLE_AGX_U32 Count, Cached, Exec, Mapped;
++  APPLE_AGX_U64 Bytes, Requested;
++} AGX_WIN32_ASAHI_CENSUS_LABEL;
++typedef struct {
++  APPLE_AGX_U32 Live, Walked, Cached, Virtual, Imported, Exec, LowVa, Mapped, GpuOnly;
++  APPLE_AGX_U64 Bytes, Requested, CachedBytes, VirtualReserved;
++  APPLE_AGX_U32 BucketCount[AGX_WIN32_CENSUS_BUCKETS];
++  APPLE_AGX_U64 BucketBytes[AGX_WIN32_CENSUS_BUCKETS];
++  APPLE_AGX_U64 BucketRequested[AGX_WIN32_CENSUS_BUCKETS];
++  APPLE_AGX_U32 LabelCount, OtherCount;
++  APPLE_AGX_U64 OtherBytes, OtherRequested;
++  AGX_WIN32_ASAHI_CENSUS_LABEL Labels[AGX_WIN32_CENSUS_LABELS];
++} AGX_WIN32_ASAHI_CENSUS;
++int AgxWin32AsahiCensus(const AGX_WIN32_ASAHI_BACKEND *, AGX_WIN32_ASAHI_CENSUS *);
+ #endif
+ struct agx_bo *AgxWin32AsahiLookupBo(struct agx_device *, uint32_t);
+ 
+diff --git a/drivers/apple-agx/windows/icd/agx_kmt_gpuva_bridge.c b/drivers/apple-agx/windows/icd/agx_kmt_gpuva_bridge.c
+index c3faea4..af948b5 100644
+--- a/drivers/apple-agx/windows/icd/agx_kmt_gpuva_bridge.c
++++ b/drivers/apple-agx/windows/icd/agx_kmt_gpuva_bridge.c
+@@ -216,6 +216,9 @@ static HRESULT APIENTRY allocate(HANDLE device, D3DDDICB_ALLOCATE *args) {
+   return result;
+ }
+ 
++/* NWOAS-J274 PATCH P53 (agx_kmt_gpuva_bridge.h AgxKmtGpuvaSyncDestroy). */
++static volatile LONG AgxKmtSyncDestroy;
++
+ static HRESULT APIENTRY deallocate(HANDLE device, const D3DDDICB_DEALLOCATE *args) {
+   AGX_KMT_GPUVA_BRIDGE *b = bridge(device);
+   D3DKMT_DESTROYALLOCATION2 request;
+@@ -225,9 +228,16 @@ static HRESULT APIENTRY deallocate(HANDLE device, const D3DDDICB_DEALLOCATE *arg
+   request.hDevice = b->DeviceHandle;
+   request.phAllocationList = args->HandleList;
+   request.AllocationCount = args->NumAllocations;
++  if (InterlockedCompareExchange(&AgxKmtSyncDestroy, 0, 0) > 0) /* P53 */
++    request.Flags.SynchronousDestroy = 1;
+   return done(b, AgxKmtGpuvaDeallocate, (kmt_begin(b), b->Kmt.DestroyAllocation2(&request)));
+ }
+ 
++void AgxKmtGpuvaSyncDestroy(int Enter) {
++  if (Enter) InterlockedIncrement(&AgxKmtSyncDestroy);
++  else if (InterlockedDecrement(&AgxKmtSyncDestroy) < 0) InterlockedExchange(&AgxKmtSyncDestroy, 0);
++}
++
+ static HRESULT APIENTRY reserve_va(HANDLE device,
+                                    D3DDDI_RESERVEGPUVIRTUALADDRESS *args) {
+   AGX_KMT_GPUVA_BRIDGE *b = bridge(device);
+diff --git a/drivers/apple-agx/windows/icd/agx_kmt_gpuva_bridge.h b/drivers/apple-agx/windows/icd/agx_kmt_gpuva_bridge.h
+index 3d10406..2f7b851 100644
+--- a/drivers/apple-agx/windows/icd/agx_kmt_gpuva_bridge.h
++++ b/drivers/apple-agx/windows/icd/agx_kmt_gpuva_bridge.h
+@@ -168,6 +168,14 @@ NTSTATUS AgxKmtGpuvaCloseShared(AGX_KMT_GPUVA_BRIDGE *Bridge,
+ /* NTSTATUS of a thunk -> HRESULT the umd_* code expects from a callback. */
+ HRESULT AgxKmtGpuvaResult(NTSTATUS Status);
+ 
++/* NWOAS-J274 PATCH P53: while the count is above zero, pfnDeallocateCb asks
++ * dxgkrnl for a synchronous destroy (D3DKMT_DESTROYALLOCATION2 Flags.
++ * SynchronousDestroy), so the KMD's DestroyAllocation -- which gives back the
++ * allocation's segment-3 promise -- has run when the call returns. The ICD
++ * raises it only around the BO cache reclaim of a refused creation
++ * (AgxWin32AllocPressureHook); 0 (default) = the pre-P53 call. */
++void AgxKmtGpuvaSyncDestroy(int Enter);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp b/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp
+index 20bef66..e802a0b 100644
+--- a/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp
++++ b/drivers/apple-agx/windows/icd/agx_wgl_icd.cpp
+@@ -14,6 +14,7 @@
+ #include <d3d11.h>   /* G2 HW3c: the GL window's DXGI flip-model swap chain */
+ #include <dxgi1_2.h>
+ #include <string.h>
++#include <stdlib.h>  /* P53: strtoul */
+ #include "agx_kmt_gpuva_bridge.h"
+ /* C units of this DLL (render_allocation.c, agx_win32_screen.c) whose
+  * headers have no C++ guards: C linkage, as umd_win32_screen.c sees them. */
+@@ -68,6 +69,7 @@ static AGX_WGL_ADAPTER *AgxWgl;
+  * winsys hooks, which only the D3D10 glue (agx_d3d10_windows.cpp) set, so the
+  * ICD's GL jobs failed silently. Log them like the D3D10 glue does. */
+ extern "C" {
++extern int (*AgxWin32AllocPressureHook)(unsigned, unsigned, unsigned, unsigned); /* P53 */
+ extern void (*AgxWin32BatchRefusalHook)(unsigned, unsigned, unsigned, unsigned);
+ extern void (*AgxWin32BackendFailHook)(unsigned site);
+ extern void (*AgxWin32FirstFaultHook)(unsigned site, uintptr_t context,
+@@ -161,6 +163,132 @@ static void wgl_perf_note(const char *message) {
+ static struct pipe_resource *(*AgxWglResourceCreate)(struct pipe_screen *,
+                                                      const struct pipe_resource *);
+ 
++/* NWOAS-J274 PATCH P53: a refused BO creation (winsys agx_bo_create,
++ * AgxWin32AllocPressureHook). 2786 B21: Blender's 512 MiB shadow atlas was
++ * refused at the pool admission cap 12 MiB short, after the BO cache reclaim
++ * had freed 54 MiB that the KMD still counted (its peak with the margin
++ * lowered was 3850 = 3340 + 512, so those frees had not reached the KMD);
++ * the destruction lands later. So: (1) the reclaim's deallocations ask for a
++ * synchronous destroy (APPLE_AGX_ICD_SYNC_DESTROY=0: not), (2) a refused
++ * creation of at least 16 MiB waits 10, 20, 40, 80, 150, 300, 400 ms (at
++ * most APPLE_AGX_ICD_ALLOC_RETRY_MS in total, default 1000, 0 = off, at
++ * most 5000) and retries, reclaiming again each time. All under the ICD's
++ * driver lock (P48), so other GL threads of the process wait too; only on a
++ * refusal. measure-wgl-alloc-retry {retries, ms waited, 0 created / 1 still
++ * refused, MiB, BOs the reclaims released, sync destroy}, first 32. */
++static int AgxWglSyncDestroyOn = -1;
++static DWORD AgxWglRetryBudgetMs = 0xffffffffu, AgxWglRetryWaited;
++static unsigned AgxWglRetryReleased;
++static void wgl_alloc_pressure_load(void) {
++  char value[16];
++  DWORD n;
++  if (AgxWglSyncDestroyOn >= 0) return;
++  AgxWglSyncDestroyOn = !(GetEnvironmentVariableA("APPLE_AGX_ICD_SYNC_DESTROY", value, sizeof(value)) == 1u &&
++                          value[0] == '0');
++  AgxWglRetryBudgetMs = 1000u;
++  n = GetEnvironmentVariableA("APPLE_AGX_ICD_ALLOC_RETRY_MS", value, sizeof(value));
++  if (n > 0u && n < sizeof(value)) {
++    unsigned long v = strtoul(value, NULL, 10);
++    AgxWglRetryBudgetMs = v > 5000ul ? 5000u : (DWORD)v;
++  }
++}
++static int wgl_alloc_pressure(unsigned event, unsigned attempt, unsigned mib, unsigned value) {
++  static const DWORD steps[] = {10u, 20u, 40u, 80u, 150u, 300u, 400u};
++  wgl_alloc_pressure_load();
++  switch (event) {
++  case 1u:
++    if (AgxWglSyncDestroyOn) AgxKmtGpuvaSyncDestroy(1);
++    if (attempt == 0u) { AgxWglRetryWaited = 0u; AgxWglRetryReleased = 0u; }
++    return 1;
++  case 2u:
++    if (AgxWglSyncDestroyOn) AgxKmtGpuvaSyncDestroy(0);
++    AgxWglRetryReleased += value;
++    return 1;
++  case 3u: {
++    DWORD ms;
++    if (mib < 16u || attempt == 0u || attempt > sizeof(steps) / sizeof(steps[0]) ||
++        AgxWglRetryWaited >= AgxWglRetryBudgetMs)
++      return 0;
++    ms = steps[attempt - 1u];
++    if (ms > AgxWglRetryBudgetMs - AgxWglRetryWaited) ms = AgxWglRetryBudgetMs - AgxWglRetryWaited;
++    Sleep(ms);
++    AgxWglRetryWaited += ms;
++    return 1;
++  }
++  case 4u: {
++    static volatile LONG notes;
++    if (InterlockedIncrement(&notes) <= 32) {
++      UINT v[6] = {attempt, AgxWglRetryWaited, value, mib, AgxWglRetryReleased, (UINT)AgxWglSyncDestroyOn};
++      AdmissionUmdDiagnostic(value ? "reject-wgl-alloc-retry" : "measure-wgl-alloc-retry",
++                             value ? E_OUTOFMEMORY : S_OK, v, 6u);
++    }
++    return 1;
++  }
++  default:
++    return 0;
++  }
++}
++
++/* NWOAS-J274 PATCH P53 receipt-only: after a refused resource (above), what
++ * the backend's live native BOs hold (AgxWin32AsahiCensus), so a pool
++ * refusal (P53: Blender's 512 MiB EEVEE shadow atlas, admission cap) shows
++ * which BOs fill the pool and how much the 64 KiB rounding adds. The first
++ * 2 refusals per process; values in KiB so a line fits 32 bits per value.
++ *   measure-wgl-census        {live, walked, total KiB, requested KiB,
++ *                              rounding KiB, cached count, cached KiB,
++ *                              virtual count, virtual reserved MiB, imported,
++ *                              exec, low VA, CPU-mapped, GPU-only, labels,
++ *                              other count, other KiB}
++ *   measure-wgl-census-size   {bucket 0..7 (<=64K, 256K, 1M, 4M, 16M, 64M,
++ *                              256M, larger), count, KiB, requested KiB}
++ *   measure-wgl-census-label-<label> {count, KiB, requested KiB, cached,
++ *                              exec, CPU-mapped} (label: Mesa's agx_bo_create
++ *                              label, non-alphanumerics as '_') */
++static void wgl_census_note(void) {
++  static volatile LONG notes;
++  const AGX_WIN32_ASAHI_BACKEND *b = AgxWgl ? &AgxWgl->Backend : NULL;
++  AGX_WIN32_ASAHI_CENSUS *c;
++  int counted;
++  if (!b || InterlockedIncrement(&notes) > 2) return;
++  c = (AGX_WIN32_ASAHI_CENSUS *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*c));
++  if (!c) return;
++  /* The handle index is rehashed by any BO creation; wgl_resource_create
++   * already runs inside the P48 driver lock (the wrappers are installed
++   * last), and the lock is recursive -- take it again so the walk is
++   * serialized even if this is ever reached another way. */
++  agx_wgl_serial_enter();
++  counted = AgxWin32AsahiCensus(b, c);
++  agx_wgl_serial_leave();
++  if (counted) {
++    UINT v[17] = {c->Live, c->Walked, (UINT)(c->Bytes >> 10), (UINT)(c->Requested >> 10),
++                  (UINT)((c->Bytes - c->Requested) >> 10), c->Cached, (UINT)(c->CachedBytes >> 10),
++                  c->Virtual, (UINT)(c->VirtualReserved >> 20), c->Imported, c->Exec, c->LowVa,
++                  c->Mapped, c->GpuOnly, c->LabelCount, c->OtherCount, (UINT)(c->OtherBytes >> 10)};
++    AdmissionUmdDiagnostic("measure-wgl-census", S_OK, v, 17u);
++    for (UINT k = 0u; k < AGX_WIN32_CENSUS_BUCKETS; ++k) {
++      UINT w[4] = {k, c->BucketCount[k], (UINT)(c->BucketBytes[k] >> 10),
++                   (UINT)(c->BucketRequested[k] >> 10)};
++      AdmissionUmdDiagnostic("measure-wgl-census-size", S_OK, w, 4u);
++    }
++    for (UINT l = 0u; l < c->LabelCount; ++l) {
++      char stage[96] = "measure-wgl-census-label-";
++      size_t at = strlen(stage);
++      const char *name = c->Labels[l].Label ? c->Labels[l].Label : "(none)";
++      for (size_t i = 0; name[i] && at + 1u < sizeof(stage); ++i) {
++        const char ch = name[i];
++        stage[at++] = ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
++                       (ch >= '0' && ch <= '9')) ? ch : '_';
++      }
++      stage[at] = 0;
++      UINT w[6] = {c->Labels[l].Count, (UINT)(c->Labels[l].Bytes >> 10),
++                   (UINT)(c->Labels[l].Requested >> 10), c->Labels[l].Cached,
++                   c->Labels[l].Exec, c->Labels[l].Mapped};
++      AdmissionUmdDiagnostic(stage, S_OK, w, 6u);
++    }
++  }
++  HeapFree(GetProcessHeap(), 0, c);
++}
++
+ /* EXP1146: Mesa's WGL frontend creates window colour buffers with
+  * PIPE_BIND_DISPLAY_TARGET (display through a winsys display target); the
+  * Asahi driver turns that into AGX_BO_SHAREABLE, which the Windows BO layer
+@@ -195,6 +323,7 @@ static struct pipe_resource *wgl_resource_create(struct pipe_screen *screen,
+                         b ? b->LiveBos : 0u, b ? b->CacheCount : 0u};
+       AdmissionUmdDiagnostic("reject-wgl-resource", E_OUTOFMEMORY, values, 9u);
+     }
++    wgl_census_note();
+   }
+   return created;
+ }
+@@ -340,6 +469,7 @@ static struct pipe_screen *wgl_screen_create(HDC hdc) {
+   if (!a) return NULL;
+   AgxWgl = a;
+   AgxWin32BatchRefusalHook = wgl_batch_refusal;
++  AgxWin32AllocPressureHook = wgl_alloc_pressure; /* P53 */
+   AgxWin32BackendFailHook = wgl_backend_fail;
+   AgxWin32FirstFaultHook = wgl_first_fault;
+   AgxWin32VdmTraceHook = wgl_vdm_trace;

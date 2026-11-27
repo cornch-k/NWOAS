@@ -1457,9 +1457,9 @@ KMD 쪽 거절 이유(`pool_windows.c` 779~849 `AdmissionPoolReserveOnce`, 536~5
 - 그림자 풀을 256·128 MB로 줄이면 EEVEE 그림자가 생기는지(B22).
 - 원인이 사유 6이고 Blender의 실제 사용량이 3.3 GiB를 넘는다면 드라이버 쪽 낭비(64 KiB 올림, 캐시 등)로 줄일 수 있는 양이 있는지, 아니면 풀 창(4 GiB)이 정말 모자란 것인지 — 다음 차례가 숫자로 판단합니다.
 
-## P53 차례 2 (판 2787) — 3,202 MiB 내역 가르기 영수증, 풀을 4 GiB보다 크게 쓰는 조건, 승인 여유분 256 MiB의 근거
+## P53 차례 2 (판 2787) — 지운 할당이 늦게 풀리는 것 고치기(ICD), 3,202 MiB 내역 영수증, 풀을 4 GiB보다 크게 쓰는 조건, 승인 여유분 256 MiB의 근거
 
-결론: **① Blender가 쥔 3,202 MiB 가운데 드라이버가 만든 낭비로 "확실하다"고 코드와 실기 값으로 말할 수 있는 것은 아직 없습니다.** 실기 값이 지운 것: ICD가 붙인 CPU 사본·병합 기준 사본은 풀에 하나도 없고(`measure-memory-storage` 2·3번 줄이 0), BO 캐시는 거절 순간 이미 비워졌습니다(`reject-wgl-resource` 마지막 값 0, 재시도에서 42개 54 MiB를 돌려줌). 남은 후보 중 코드로 "개수 × 64 KiB까지"의 낭비가 확실한 것은 작은 BO의 64 KiB 올림(특히 셰이더 변형마다 BO 하나인 `Executable`)인데, 그 크기는 크기별 분포가 없어 모릅니다. 그래서 이번 판은 **거절 순간 살아 있는 BO를 라벨·크기별로 세는 영수증(`measure-wgl-census*`)** 을 ICD에 넣었고, 줄이는 고침은 그 숫자를 보고 넣습니다(추측으로 셰이더 묶기 같은 큰 변경을 실기 없이 넣지 않음). **② 풀 구역을 4 GiB보다 크게 쓰는 것은 KMD가 이미 하이퍼바이저가 알리는 창 크기를 읽어 따릅니다(코드 변경 불필요).** 창 말고 구역을 묶는 것은 하이퍼바이저의 중개 표 크기와 Windows의 그래픽 메모리 정책(기본 RAM의 50%)이고, 이 기기에서 기본 정책 그대로 창을 8 GiB로 키우면 구역은 6400 MiB에서 멈춥니다 [계산]. **③ 여유분 256 MiB는 측정으로 정한 값이 아니라 P38이 고른 어림값입니다.** 2774 fill2의 장치 초기화는 약속 합이 구역(4096)을 넘었을 때 났고, 여유가 0이어도 그것은 막힙니다. 더 작은 값이 안전하려면 "새 할당이 들어갈 연속 빈 자리가 구역 안에 있다"가 필요한데, 그것은 여유분이 아니라 배치 상태가 정합니다(아래 C). 드라이버 소스는 ICD·winsys의 영수증만 바뀌었고 KMD·D3D 동작은 2786과 같습니다. [빌드만, 실기 전]
+결론: **① 실기 값으로 근거가 있는 드라이버 쪽 낭비는 하나입니다: 거절 뒤 BO 캐시를 비워 돌려준 54 MiB가 KMD 약속에서 아직 빠지지 않은 채 재시도가 거절됐습니다(아래 A의 계산). 그 54 MiB가 빠졌다면 약속 합은 3,852 − 54 = 3,798 MiB로 한도 3,840 안입니다 [계산]. 그래서 ICD에서만 ⑴ 압박 때의 캐시 비우기를 동기 파괴(`SynchronousDestroy`)로 하고 ⑵ 16 MiB 이상의 거절은 최대 1초 동안 기다리며 다시 시도하게 했습니다(스위치 있음, 추적 줄 `measure-wgl-alloc-retry`)** [빌드만, 실기 전; 가설: 늦게 풀림]. 그 밖에 "확실한 낭비"로 말할 수 있는 것은 아직 없습니다. 실기 값이 지운 것: ICD가 붙인 CPU 사본·병합 기준 사본은 풀에 하나도 없고(`measure-memory-storage` 2·3번 줄이 0), BO 캐시는 거절 순간 이미 비워졌습니다(`reject-wgl-resource` 마지막 값 0, 재시도에서 42개 54 MiB를 돌려줌). 남은 후보 중 코드로 "개수 × 64 KiB까지"의 낭비가 확실한 것은 작은 BO의 64 KiB 올림(특히 셰이더 변형마다 BO 하나인 `Executable`)인데, 그 크기는 크기별 분포가 없어 모릅니다. 그래서 이번 판은 **거절 순간 살아 있는 BO를 라벨·크기별로 세는 영수증(`measure-wgl-census*`)** 을 ICD에 넣었고, 줄이는 고침은 그 숫자를 보고 넣습니다(추측으로 셰이더 묶기 같은 큰 변경을 실기 없이 넣지 않음). **② 풀 구역을 4 GiB보다 크게 쓰는 것은 KMD가 이미 하이퍼바이저가 알리는 창 크기를 읽어 따릅니다(코드 변경 불필요).** 창 말고 구역을 묶는 것은 하이퍼바이저의 중개 표 크기와 Windows의 그래픽 메모리 정책(기본 RAM의 50%)이고, 이 기기에서 기본 정책 그대로 창을 8 GiB로 키우면 구역은 6400 MiB에서 멈춥니다 [계산]. **③ 여유분 256 MiB는 측정으로 정한 값이 아니라 P38이 고른 어림값입니다.** 2774 fill2의 장치 초기화는 약속 합이 구역(4096)을 넘었을 때 났고, 여유가 0이어도 그것은 막힙니다. 더 작은 값이 안전하려면 "새 할당이 들어갈 연속 빈 자리가 구역 안에 있다"가 필요한데, 그것은 여유분이 아니라 배치 상태가 정합니다(아래 C). 드라이버 소스는 ICD와 winsys(공유, 고리가 NULL인 D3D 소유자는 2786과 같은 길)만 바뀌었고 KMD·D3D 동작은 2786과 같습니다. [빌드만, 실기 전]
 
 지휘 세션의 2차 정정(`P53-HW-RESULTS.md` 2차)을 반영합니다: EEVEE 태양 그림자는 원래 나오고 있었고(하늘 텍스처의 태양 때문에 Cycles와 달라 보였던 것), 끝 기준 2는 충족으로 봅니다. 남은 본론은 끝 기준 1(풀 승인 한도에 걸리는 512 MiB 거절)입니다. 그래서 P51 절의 "B16 그림의 태양 직사광·그림자 없음은 이 할당 실패일 가능성이 높다"는 가설은 틀렸습니다.
 
@@ -1474,19 +1474,30 @@ KMD 쪽 거절 이유(`pool_windows.c` 779~849 `AdmissionPoolReserveOnce`, 536~5
 | 그중 매핑되지 않은 칸 | 371 | 2,116 (평균 5.7 MiB) | 같은 줄 13~15칸 |
 | 제출에 묶여 있던 칸 | 47 | 48 | `measure-memory-residency` 1번 줄 10~12칸 |
 | ICD의 CPU 사본·병합 기준 사본 | 0 | 0 | `measure-memory-storage` 2·3번 줄 |
-| BO 캐시가 재시도 전에 돌려준 것 | 42 | 54 | 첫·둘째 시도의 칸 차이(0xc81b9600 − 0xc4be9600), `agx_win32_asahi_bo.c` 482~486 |
+| BO 캐시가 재시도 전에 돌려준 것 | 42 | 54 | 첫·둘째 시도의 칸 차이(0xc81b9600 − 0xc4be9600), `agx_win32_asahi_bo.c` 482~486(2785·2786 트리) |
 | KMD 약속 합(둘째 시도) − Blender 칸 합(둘째 시도) | — | 3,340 − 3,148 = 192 | Blender 앞 영수증의 다른 프로세스 몫 119 MiB(764개)를 빼면 73 MiB가 설명되지 않음: Blender 창 때문에 늘어난 DWM 몫, 또는 dxgkrnl의 늦은 파괴 [미확인] |
 
-계산: 첫 시도 때 약속 합은 둘째 시도의 3,340 + 캐시가 돌려준 54 ≈ 3,394 MiB였을 것이고(KMD 약속은 `DxgkDdiDestroyAllocation`에서 곧바로 풀림, `allocation_windows.c` 817~819), 그러면 첫 시도는 66 MiB, 캐시를 비운 둘째 시도는 12 MiB가 모자랐습니다 [계산: 첫 시도의 약속 합은 영수증에 없음].
+계산(지운 할당이 늦게 풀린다는 근거): 2차의 여유분 64 MiB 실행은 거절이 없어 캐시도 비우지 않았는데 최고 약속이 `peak_reserved_mib=3850` ≈ 3,340 + 512였습니다. 캐시를 비운 54 MiB가 곧바로 빠졌다면 B21 첫 시도의 약속 합은 3,394였어야 하고, 거절이 없는 실행의 최고는 3,906 이상이었어야 합니다. 그래서 B21의 첫 시도도 약 3,340이었고, **재시도 때 그 54 MiB는 UMD 칸에서는 사라졌지만(3,202 → 3,148) KMD 약속에는 아직 남아 있었다**고 봅니다 [가설: 두 실행은 다른 부팅이라 장면 상태가 똑같다는 보장은 없음]. 위 표의 "설명되지 않는 73 MiB" 가운데 54 MiB가 이것으로 설명되고 나머지 19 MiB는 Blender 창 때문에 늘어난 DWM 몫일 수 있습니다. KMD 약속은 `DxgkDdiDestroyAllocation`에서 풀리는데(`allocation_windows.c` 817~819), ICD의 `pfnDeallocateCb`는 `D3DKMTDestroyAllocation2`를 플래그 없이 불러(`windows/icd/agx_kmt_gpuva_bridge.c` 222~234, 2786까지) 그 호출이 언제 KMD에 닿을지는 dxgkrnl이 정합니다.
+
+고친 것(ICD만; D3D 소유자는 고리가 NULL이라 2786과 같은 길):
+
+| 파일:줄 | 바꾼 것 |
+|---|---|
+| `mesa/winsys/agx_win32_asahi_bo.c` 30, 486~524 | 거절된 BO 만들기의 캐시 비우기 앞뒤에 고리 `AgxWin32AllocPressureHook`(사건 1·2). `GlRecover` 백엔드(ICD)이고 고리가 있으면, 고리가 허락하는 동안(사건 3) 캐시를 다시 비우고 다시 만듦, 끝에 사건 4. 깨끗한 거절(남긴 자원 없음)만 다시 시도하는 조건은 그대로. 고리가 NULL이면 2786과 같은 한 번 비우기 + 한 번 재시도 |
+| `agx_win32_asahi_bo.h` | 고리 선언과 사건 설명 |
+| `windows/icd/agx_kmt_gpuva_bridge.c` 219~240 (`deallocate`의 플래그, `AgxKmtGpuvaSyncDestroy`), `.h` 선언 | 세는 값이 0보다 크면 `deallocate`가 `D3DKMT_DESTROYALLOCATION2.Flags.SynchronousDestroy = 1`(WDK `d3dukmdt.h` 666). 이 브리지는 ICD에만 있음 |
+| `windows/icd/agx_wgl_icd.cpp` 166~230 `wgl_alloc_pressure`, 472 | 사건 1·2에서 동기 파괴를 켜고 끔(`APPLE_AGX_ICD_SYNC_DESTROY=0`이면 안 켬). 사건 3: 16 MiB 이상이면 10, 20, 40, 80, 150, 300, 400 ms 기다림(합 `APPLE_AGX_ICD_ALLOC_RETRY_MS`, 기본 1000, 0 = 끔, 최대 5000). 사건 4: 만들어지면 `measure-wgl-alloc-retry`, 끝내 거절이면 `reject-wgl-alloc-retry` {재시도 수, 기다린 ms, 0/1, MiB, 캐시에서 돌려준 BO 수, 동기 파괴}, 처음 32번 |
+
+기다림은 ICD의 드라이버 한 잠금(P48) 안이라 그동안 같은 프로세스의 다른 GL 스레드도 기다립니다(거절이 난 때에만, 최대 1초). `SynchronousDestroy`의 동작(호출이 파괴가 끝난 뒤 돌아옴)은 Microsoft 문서에서 기억하는 뜻이고, 이 저장소의 WDK 헤더에는 설명이 없습니다 [미확인: 실기의 `measure-wgl-alloc-retry` 재시도 수 0과 1 이상이 가름]. 이것이 맞으면 첫 재시도(10 ms)에서 만들어져야 하고, 늦게 풀림이 동기 파괴로도 앞당겨지지 않으면 기다림만으로 풀리는지가 기다린 ms로 보입니다.
 
 드라이버가 만들 수 있는 낭비 후보와 코드상 상한:
 
 | 후보 | 코드 | 이번 실기 값으로 | 크기 |
 |---|---|---|---|
-| 작은 BO의 64 KiB 올림 | winsys `agx_bo_create`가 모든 BO를 64 KiB로 올림(`agx_win32_asahi_bo.c` 430~432; KMD·VidMm의 할당 정렬 64 KiB, 풀 단위 64 KiB). asahi는 셰이더 변형마다 BO 하나(고정 Mesa `agx_state.c` 1571 `"Executable"`, `agx_linker.c` 123), 쿼리마다 BO 하나(`agx_query.c` 190, 16바이트), 일괄 처리 풀은 256 KiB 덩이(`pool.c` 17·22) | 확정 못 함 | 최대 4,079 × 64 KiB = 255 MiB(모든 칸이 1바이트일 때). 실제는 새 영수증의 `rounding KiB` |
+| 작은 BO의 64 KiB 올림 | winsys `agx_bo_create`가 모든 BO를 64 KiB로 올림(`agx_win32_asahi_bo.c` 432~436; KMD·VidMm의 할당 정렬 64 KiB, 풀 단위 64 KiB). asahi는 셰이더 변형마다 BO 하나(고정 Mesa `agx_state.c` 1571 `"Executable"`, `agx_linker.c` 123), 쿼리마다 BO 하나(`agx_query.c` 190, 16바이트), 일괄 처리 풀은 256 KiB 덩이(`pool.c` 17·22) | 확정 못 함 | 최대 4,079 × 64 KiB = 255 MiB(모든 칸이 1바이트일 때). 실제는 새 영수증의 `rounding KiB` |
 | 밉·표본 과할당, 압축 메타데이터 | asahi의 레이아웃(`ail`) 크기를 그대로 받음(`agx_pipe.c` 725 `layout.size_B`) | 확정 못 함 | 라벨별 영수증(`Texture`·`Render_target`)으로 크기 범위만 |
 | BO 캐시 | 64 MiB·128개 상한(`agx_win32_asahi_bo.h` 19~20), 거절 때 비움 | 이미 비워짐 | 거절 순간 0 |
-| 지운 뒤 늦게 돌려주기 | UMD는 제출이 끝난 칸만 `pfnDeallocateCb`(`umd_win32_screen.c` 1838~1839); 지운 VA만 늦게 풂(`agx_win32_asahi_bo.c` 279~286, 64개) | 위 73 MiB가 이것인지 미확인 | — |
+| 지운 뒤 늦게 돌려주기 | UMD는 제출이 끝난 칸만 `pfnDeallocateCb`(`umd_win32_screen.c` 1838~1839); 지운 VA만 늦게 풂(`agx_win32_asahi_bo.c` 283~292, 64개) | 아래 계산: 73 MiB 가운데 54 MiB가 이것으로 보임 [가설] | 이번 고침의 대상 |
 | ICD가 붙인 사본 | `AGX_WIN32_BO_SHADOW`는 CPU 메모리(malloc), 풀 밖. T13 사설 사본은 ICD에서 꺼짐(`HeapStaging` 0) | 0 (위 표) | 0 |
 | 앱이 쥔 것 | Blender 4.5의 RENDERED 뷰포트 EEVEE와 최종 렌더 EEVEE는 각자 그림자 아틀라스를 가짐 [가설: 371개 2,116 MiB 안에 뷰포트의 512 MiB 아틀라스가 있는지 새 영수증의 크기 칸(>256M)으로 확인] | — | 드라이버 낭비 아님 |
 
@@ -1494,10 +1505,10 @@ KMD 쪽 거절 이유(`pool_windows.c` 779~849 `AdmissionPoolReserveOnce`, 536~5
 
 | 파일:줄 | 바꾼 것 |
 |---|---|
-| `mesa/winsys/agx_win32_asahi_bo.c` 70~72, 431, 465, 557 | `struct windows_bo`에 `RequestBytes`(Mesa가 요청한 크기, 64 KiB 올림 전). 새 BO와 캐시에서 다시 쓰는 BO에 기록만 함 |
-| 같은 파일 끝 `AgxWin32AsahiCensus` | 핸들 색인(`HandleMap`)을 훑어 BO마다 할당 크기(GPU 주소 길이, 가상 BO는 자기 64 KiB 닻), 요청 크기, 캐시·가상·가져온 것·실행·LOW_VA·CPU 매핑·GPU 전용을 세고, 크기 구간 8개, Mesa 라벨(문자열 비교, 처음 24개)별로 합함. 아무것도 바꾸지 않음 |
+| `mesa/winsys/agx_win32_asahi_bo.c` 73~75, 433, 467, 589 | `struct windows_bo`에 `RequestBytes`(Mesa가 요청한 크기, 64 KiB 올림 전). 새 BO와 캐시에서 다시 쓰는 BO에 기록만 함 |
+| 같은 파일 끝 `AgxWin32AsahiCensus`(1292~1340) | 핸들 색인(`HandleMap`)을 훑어 BO마다 할당 크기(GPU 주소 길이, 가상 BO는 자기 64 KiB 닻), 요청 크기, 캐시·가상·가져온 것·실행·LOW_VA·CPU 매핑·GPU 전용을 세고, 크기 구간 8개, Mesa 라벨(문자열 비교, 처음 24개)별로 합함. 아무것도 바꾸지 않음 |
 | `agx_win32_asahi_bo.h` 끝 | 구조체 `AGX_WIN32_ASAHI_CENSUS`와 선언 |
-| `windows/icd/agx_wgl_icd.cpp` 165~231 `wgl_census_note`, 250 | `reject-wgl-resource` 바로 뒤 `measure-wgl-census`(총계 17칸), `measure-wgl-census-size`(구간마다), `measure-wgl-census-label-<라벨>`(라벨마다). KiB 단위 |
+| `windows/icd/agx_wgl_icd.cpp` 232~290 `wgl_census_note`, 326(`wgl_resource_create` 안) | `reject-wgl-resource` 바로 뒤 `measure-wgl-census`(총계 17칸), `measure-wgl-census-size`(구간마다), `measure-wgl-census-label-<라벨>`(라벨마다). KiB 단위. GL 자원 하나가 끝내 거절됐을 때(winsys 안의 재시도들 뒤) 한 번, 프로세스마다 처음 2번. 핸들 색인을 훑는 동안 드라이버 한 잠금을 다시 잡음(되잡기 가능한 잠금) |
 
 이 영수증의 `rounding KiB`(할당 − 요청)가 올림 낭비의 정확한 양이고, `Executable`·`Batch_pool`·`Constant_buffer` 같은 라벨 줄이 어디서 나오는지를 줍니다. 다음 차례는 그 숫자로 고칠 것을 고릅니다: 셰이더 변형 묶기(작은 실행 BO 여러 개를 BO 하나에 나눠 담기), 작은 버퍼 묶기, 또는 낭비가 작으면 "풀이 모자람"으로 확정.
 
@@ -1510,7 +1521,7 @@ KMD 쪽 거절 이유(`pool_windows.c` 779~849 `AdmissionPoolReserveOnce`, 536~5
 | 기본 몫 너머 성장 | 기본 정책 몫으로 잰 크기(`BaseGranules`)를 넘는 덩이는 Windows가 `HighMemoryCondition`을 알릴 때만, 중립이면 512 MiB까지만 (`pool_windows.c` 553~572, rc109·rc115) | 정책을 올려 구역이 기본 몫(6,400)보다 커지면 이 규칙이 켜짐: 6,400 + 512 MiB 너머는 Windows 메모리가 넉넉할 때만. 지금(창 4096 < 6,400)은 꺼져 있음(영수증 `base_segment_mib=4096` = `segment_mib`) |
 | 승인 한도 | 구역 − 여유(기본 256 MiB, `pool_windows.c` 1787~1792) | 구역을 따라 자동으로 커짐 |
 | 풀 상태 표 | 64 KiB 단위 수만큼 `ExAllocatePool2`(1796~1803), CPU 창 `MmMapIoSpaceEx(창 주소, 구역 크기)`(1843) | 8 GiB = 131,072칸, 비페이지 풀 약 3 MiB [계산]. 바꿀 것 없음 |
-| VidMm에 알리는 구역 주소 | `ADMISSION_MEMORY_POOL_GPU_VA` 0x1700000000 + 구역 크기 (`pool_windows.c` 26, 1906~1908) | 0x1700000000 + 8 GiB = 0x1900000000. 구역 1·2의 주소(`apple_agx_physical_topology.c` 38·44)와 겹치지 않음 [사실: 시험의 값 0x100000000·0x1500000000]. 구역 주소는 VidMm 안의 이름이고 UAT 주소가 아님(P46 설계 2장) |
+| VidMm에 알리는 구역 주소 | `ADMISSION_MEMORY_POOL_GPU_VA` 0x1700000000 + 구역 크기 (`pool_windows.c` 26, 1906~1908) | 0x1700000000 + 8 GiB = 0x1900000000. 구역 1·2와 겹치면 `AppleAgxPhysicalTopologyAddPool`이 거절해 풀이 켜지지 않고 영수증에 상태 6이 남음(`apple_agx_physical_topology.c` 73~76, `pool_windows.c` 1906~1911): 겹침이 조용히 지나가지는 않음. 이 보드에서 구역 1·2의 실제 주소는 확인하지 못함 [미확인: 시험 코드의 값 0x100000000·0x1500000000이 실제와 같은지 모름] |
 | 한 덩이 최대 | 일반 BO는 구역 크기와 4 GiB − 64 KiB 중 작은 쪽(`allocation_windows.c` 80~95, VidMm의 FILL/TRANSFER가 MAXULONG 넘게 못 함), UMD도 한 덩이 `Bytes > MAXUINT32` 거절(`umd_win32_screen.c` 1039) | 그대로(한 덩이 4 GiB 미만은 구역이 커도 같음). 총량은 제한하지 않음 |
 | GPU 주소(UAT) | winsys가 VidMm `ReserveGpuVirtualAddress`로 BO마다 받음, 일반 범위 2^39 = 512 GiB(`agx_win32_gpuva.c` 6, 92~96), 셰이더(LOW_VA)는 4 GiB 창(`apple_agx_g4_submit.h` 75) | 일반 범위는 충분. 셰이더 4 GiB 창은 구역과 상관없음 |
 | UMD·ICD | 구역 크기를 읽지 않음. 일반 클래스 최대(`lifecycle.c` 735 `AdmissionGeneralMaximumBytes`)만 받음 | 바꿀 것 없음 |
@@ -1539,5 +1550,68 @@ KMD 쪽 거절 이유(`pool_windows.c` 779~849 `AdmissionPoolReserveOnce`, 536~5
 |---|---|
 | `struct windows_bo`의 `RequestBytes` | 기록만 하고 읽는 곳은 `AgxWin32AsahiCensus` 하나 |
 | `AgxWin32AsahiCensus` | D3D UMD는 부르지 않음(ICD의 `wgl_census_note`만) |
+| `agx_bo_create`의 거절 경로 | `AgxWin32AllocPressureHook`은 ICD만 설정(0으로 시작하는 전역). NULL이면 `released = cache_reclaim(b)`, 되돌려 준 것이 있고 고장·닫힘이 아니면 한 번 다시 만들기 — 2786의 `cache_reclaim(b) && !Failed && !Closing`과 같은 계산. 기다리는 갈래는 `GlRecover && 고리`일 때만 |
+| `agx_kmt_gpuva_bridge.c` | ICD 빌드에만 들어감(`build-icd-arm64.ps1` 51). D3D UMD는 런타임의 `pfnDeallocateCb`를 씀 |
 
 KMD 소스(`render-admission/src`)와 D3D UMD 소스는 바뀌지 않았습니다(`P53-driver.diff`).
+
+### 빌드 기록 (차례 2)
+
+`build-p53.sh`(기본 판을 2787로 바꿈, 차례 1은 `PACKAGE_BUILD=2786`)를 처음부터 한 번(실행 이름 `j274p53-11270905`, 2026-11-27 09:05~09:13): 15단계 모두 rc=0, prlctl 재시도 없음. DriverVer 30.0.2787.0, KMD `warning C` 92 · `error C` 0, STAMPINF/INF2CAT/SIGN 0, `Package versions coherent: 30.0.2787.0`, INFVERIF_RC 1627·`ERROR(1322)` 넷, ICD `screen=78 context=148`·`COMPILE_PASS 26 warnings=69`(2786과 같음: 새 코드의 경고 없음)·`LINK_PASS`·`EXPORTS_DRV 19/19`·내보내기 51개. `AppleAgxOpenGL64.dll`에 `measure-wgl-census`, `-size`, `-label-`, `measure-wgl-alloc-retry`, `reject-wgl-alloc-retry`, `APPLE_AGX_ICD_SYNC_DESTROY`, `APPLE_AGX_ICD_ALLOC_RETRY_MS` 문자열이 있음(`strings`). 결과물 `vm-share/media/nwoas/out/j274-full-20261127-0905-p53`, 단계 기록 `build-logs/p53-20261127-0905-p53-step*.log`, 전체 출력 `build-logs/p53t2-full-run.txt`.
+
+- 앞선 시도 하나(`j274p53-11270849`, 결과물 `out/j274-full-20261127-0849-p53`, 기록 `build-logs/p53t2-full-run-attempt1.txt`·`p53t2-probe-vm-run-attempt1.txt`)도 15단계 모두 rc=0이었지만 영수증만 있고 고침(동기 파괴·기다려 다시 시도)과 집계 때의 잠금이 없습니다. **실기에 쓰지 마십시오.** 결과물 폴더는 기록으로 남겼습니다.
+
+| 파일 | 바이트 | sha256 |
+|---|---|---|
+| AppleAgxOpenGL64.dll (ARM64 ICD) | 18405888 | `9570897a92d8a10d5fe4fc7105c6ffe636e32fbd25aeac5efa98597423f6ac7b` |
+| AppleAgxRenderAdmission.sys | 654096 | `a6ab1fe33ec2cc6f202fbf596130ce241ba4a3d53e5e97f2b34630f75bfda4d9` |
+| AppleAgxRenderAdmissionUmd.dll (ARM64X 전달) | 14848 | `24d7a14f0c63d8d3636c1903e48e61f5c5cd0438cceefe4d06ba58bf89a68346` |
+| AppleAgxRenderAdmissionUmdArm64.dll | 13529600 | `aea3ee20cbcfd401ba3fbc8555600ea9e2d3abb5d69ccd77f94ee5de7fe7d67f` |
+| AppleAgxRenderAdmissionUmdX64.dll | 14099456 | `64a0aacce6cf7a7c838865e4177beabd9a5beaf202c3db5f23c9516dae1763d7` |
+| AppleAgxRenderAdmissionUmd32.dll (x86) | 13744640 | `29ebfda3b2c169f03861513931b62e297d1f6f6605f3b77d81eff1354bfd42c6` |
+| AppleAgxRenderAdmission.arm64xwow.inf | 5824 | `d7b4871e37cd5a9b6c68405a944bf7597ba5492d7fec868b271b239ee7e89217` |
+| appleagxrenderadmission.cat | 5101 | `69ae48a92eaeabd99841b12d6dfd6f011f1450c664258a2552afcf53b50e047a` |
+| nwgl_probe.exe (결과물 폴더 맨 위, 패키지 밖) | 292352 | `8c3d83b7118cdcf156d174094b37a96145519c1f3e54f392a30b530878ba5bb6` |
+| nwd3d11_copy-arm64.exe | 165376 | `c2f8e3b3c1a091b30af88a40f1e77495ca62c589806d2583992d5c4665316c74` |
+| nwd3d11_copy-x64.exe | 179712 | `ed0601d7d6d44f2cbe0a4f371b8a808be3762a2f2fceafb09ea6d130ebf45338` |
+
+D3D UMD 둘(ARM64·x86)은 2786보다 512바이트 큽니다: 공유 winsys의 새 함수 `AgxWin32AsahiCensus`와 고리 변수가 들어가서입니다(D3D 쪽에서는 부르지 않음, 위 D3D 영향 표).
+
+VM 실행(`--pool-receipt`, `--isolate --timeout 240 --ramp-steps 9`, 전문 `build-logs/p53t2-probe-vm-run.txt`): 차례 1과 같은 `passed=12 failed=3`(Parallels 쪽 사정), `poolramp` PASS. VM의 OpenGL은 Parallels 것이라 **새 ICD 코드(집계, 동기 파괴, 기다려 다시 시도)는 VM에서 한 번도 돌지 않았고**, `pool-bounds` 줄도 VM에는 영수증이 없어 나오지 않습니다. 실기 B26·B27이 처음 돌립니다.
+
+### 아직 모르는 것 (차례 2, `P53-HW-REQUEST.md`)
+
+- 동기 파괴·기다려 다시 시도로 원래 무거운 장면의 512 MiB가 들어가는지(B26의 `measure-wgl-alloc-retry`와 거절 줄 0개 = 끝 기준 1). 들어가지 않으면 늦게 풀림 가설이 틀린 것입니다.
+- 3,202 MiB 가운데 64 KiB 올림 낭비가 얼마인지, 어느 라벨(셰이더·작은 버퍼·일괄 처리 풀)에서 나오는지(B27의 `measure-wgl-census*`). 이것으로 다음 차례가 작은 BO 묶기를 넣을지, 풀 부족으로 확정할지 정합니다.
+- 이 기기의 중개 표 크기와 정책 몫(`pool-bounds`): 풀 창을 키울 때 다음에 걸릴 한도.
+- 원래 무거운 장면이 승인 한도에 걸렸을 때 EEVEE 그림에서 무엇이 빠지는지(지휘 세션 2차의 남은 물음).
+
+## P53 최종 상태 (판 2787, 2026-11-27) — 끝났다는 기준 넷
+
+결론: **기준 1~4를 모두 채웠습니다. 기준 1은 첫 시도의 거절 기록 1줄이 남지만, 다시 시도한 할당이 들어갑니다. 풀 창 4 GiB를 키우는 일과 여유분 256 MiB를 정하는 일은 지휘 세션에 넘깁니다(아래 숫자).** 근거는 `P53-HW-RESULTS.md` 2차·3차의 실기 원문입니다.
+
+| 기준 | 상태 | 근거 |
+|---|---|---|
+| 1. 무거운 장면(B19와 같은 시험)에서 `reject-screen-create`·`reject-wgl-resource` 0줄 | **충족(뜻 기준)** — 첫 시도의 `reject-screen-create` 1줄은 남음, `reject-wgl-resource`·`reject-batch` 0줄 | 3차 B26(2787): 첫 시도가 승인 한도에 걸림(`pool-last-refusal reason=6 request_bytes=0x20000000 reserved_mib=3343 required_mib=3855` > `admit_mib=3840`, `segment_refusals` 0 → 1). 동기 파괴(`agx_kmt_gpuva_bridge.c` 232)와 다시 시도(`agx_win32_asahi_bo.c` 508~522, `agx_wgl_icd.cpp` 195~230) 뒤 할당이 만들어져 GL 쪽 거절(`reject-wgl-resource`)이 없음. EEVEE 결과 파일 697,285바이트 = 할당이 들어갔던 2차 실험과 같은 크기 |
+| 2. EEVEE 그림에 태양 그림자 | **충족** | 2차: 지휘 세션의 정정 — 그림자는 원래 나오고 있었음(무거운 장면의 하늘 텍스처 태양 때문에 Cycles와 달라 보였던 것). 작은 장면 4종과 하늘 없는 무거운 장면에서 EEVEE 그림자가 Cycles와 일치, 거절 0줄 |
+| 3. `nwgl_probe --isolate` 전부 PASS(새 시험 포함), Blender 4.5.9·5.0.1 기본 시험, D3D 기본 시험 유지 | **충족** | 3차 P1: 15/15 PASS(`poolramp` 포함). Blender 4.5.9 기본 시험 정상(거절 0줄). Blender 5.0.1 기본 시험(2787): 뷰포트 4방식·Workbench·EEVEE·Cycles CPU 렌더 모두 ok, `REJECTLINES 0`. D3D 기본 시험 arm64·x64 45/45 |
+| 4. `PATCHES.md` P53 절에 원인과 근거(파일:줄), `P53-driver.diff`, 작업 트리 깨끗 | **충족** | 원인: 차례 1 A·B(칸 풀이 `umd_win32_screen.c` 1393~1403, 실패 자리 1174, 승인 한도 `pool_windows.c` 805~810·1787~1792), 차례 2 A(늦게 풀림 계산). 고침: 차례 2 A의 표(파일:줄). `P53-driver.diff`는 지금 트리의 `git diff 1265aec -- drivers/`와 같음(차례 3에서 다시 만들어 비교). 커밋 뒤 작업 트리 깨끗 |
+
+`poolramp`(3차 P1)에서 본 것: 512 MiB가 처음 실패한 쥔 양은 3,328 MiB(다른 프로세스 약 131 MiB + 512를 더하면 한도 3,840을 넘음, 승인 한도 기전과 일치). churn(1 GiB를 지운 직후) `now=1`. 한도를 정말 넘는 거절에서는 이번 고침이 8번 다시 시도하며 1,000 ms를 기다린 뒤 거절합니다(`reject-wgl-alloc-retry … 00000008 000003e8 00000001`). 즉 진짜로 모자랄 때 16 MiB 이상의 거절 하나마다 최대 1초가 늦어집니다(`APPLE_AGX_ICD_ALLOC_RETRY_MS`로 줄이거나 0으로 끔).
+
+### 지휘 세션에 넘기는 것 (숫자)
+
+| 항목 | 값 (MiB) | 출처 |
+|---|---|---|
+| 풀 구역 3 = 하이퍼바이저 창 | 4,096 | B26 `pool-bounds segment_mib=4096` |
+| 승인 한도 = 구역 − 여유 256 | 3,840 | `admit_mib=3840`, `pool_windows.c` 1787~1792 |
+| 하이퍼바이저 중개 표 / 그 한도(−256) | 4,608 / 4,352 | `broker_mib=4608 broker_bound_mib=4352` |
+| Windows 그래픽 몫(정책 50%) / 그 한도(−256) | 6,671 / 6,415 | `graphics_share_mib=6671 share_bound_mib=6415`, `policy_percent=50` |
+| Blender 무거운 장면의 최고 약속 합(2787) | 3,802 | B26 뒤 영수증 `peak_reserved_mib` |
+| 그 장면 첫 시도에 필요했던 합 | 3,855 | `required_mib=3855` |
+| 여유 64 MiB 실험(2786)의 최고 약속 합, 거절·장치 제거 없음 | 3,850 | 2차 1 |
+
+- **창만 키우면** 구역은 중개 표 한도에서 멈춥니다: 4,352 MiB [계산: `render_pool_demand.c` 333~348 min(창, 중개 표 − 256, 몫 − 256), 64 MiB 단위]. 그 위로는 중개 표도 키워야 합니다.
+- **창과 중개 표를 함께 키우면** 기본 정책(50%)에서 구역은 6,400 MiB에서 멈춥니다. 8,192 MiB를 쓰려면 Windows 정책 `SystemPartitionCommitLimitPercentage` ≥ 64와 재부팅, 중개 표 ≥ 8,448 MiB가 필요합니다(차례 2 B).
+- **여유분 256 MiB**는 P38이 고른 어림값입니다. 장치 초기화는 약속 합이 구역을 넘을 때 났고, 64 MiB 실행 한 번은 무사했습니다. 기본값을 바꿀지는 지휘 세션이 다른 순서의 시험(`poolramp`, D3D12 큰 힙 채우기)을 거쳐 정할 일입니다(차례 2 C).
+- 돌리지 않은 것: B27(고침을 끄고 BO 내역 영수증 `measure-wgl-census*` 받기). 그래서 3,202 MiB 가운데 64 KiB 올림 낭비의 크기는 아직 모릅니다. 풀을 키우지 않고 여유를 더 만들려면 이것이 다음 단서입니다.

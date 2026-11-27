@@ -99,3 +99,141 @@ APPS B22 DONE
 3. 무거운 장면에서 하늘을 단색으로 바꾸고 태양 등을 낮은 각도(72°)로: EEVEE에 긴 태양 그림자가 Cycles와 같은 방향·모양으로 나옴(`B25-nosky-eevee.jpg` 대 `B25-nosky-cycles.jpg`), 거절 줄 0. 남은 차이(유리 굴절, 발광 번짐, 금속 반사)는 두 렌더 방식의 차이입니다.
 
 **따라서 끝났다는 기준 2("EEVEE 그림에 태양 그림자")는 이미 충족된 것으로 봅니다.** 남은 실제 문제는 기준 1입니다: 뷰포트 3방식을 거친 뒤 렌더하는 원래의 무거운 장면 시험(B19/B22)에서는 풀 승인 한도(3840 MiB)에 걸려 512 MiB 그림자 아틀라스 할당이 거절됩니다(1차 결과). 풀이 실무 장면 하나로 거의 차는 것은 실제 한계이므로 1차의 세 가지 지시(낭비 내역, 풀 구역을 4096 MiB보다 크게 쓰기 위한 KMD 쪽 준비, 여유분 근거)는 그대로 유효합니다. 할당이 거절됐을 때 EEVEE 그림에서 무엇이 빠지는지는 아직 가려지지 않았습니다(B19의 그림에는 태양 등의 짧은 그림자가 흐리게 보임).
+
+## 3차 (2026-11-27 09:19~09:40, 판 2787)
+
+결론: **원래의 무거운 장면(뷰포트 3방식 뒤 렌더)에서 512 MiB 그림자 아틀라스가 최종 할당됩니다.** 첫 시도는 여전히 승인 한도에 걸리지만(`segment_refusals` 0 → 1, `reject-screen-create` 1줄, `required_mib=3855 > 3840`), 동기 파괴 + 다시 시도 뒤 성공해 `reject-wgl-resource`·`reject-batch`는 0줄입니다. EEVEE 결과 파일은 할당이 들어갔던 2차 실험의 것과 같은 크기(697,285바이트)입니다. `nwgl_probe --isolate` 15/15 PASS(`poolramp` 포함), Blender 4.5.9 기본 시험 정상(거절 0줄), D3D 기본 시험 arm64·x64 45/45.
+
+지휘 세션의 판정: 끝났다는 기준 1의 문구("`reject-screen-create`·`reject-wgl-resource` 0줄")에서 `reject-screen-create` 1줄은 첫 시도의 기록으로 남지만, 기준의 뜻(그 할당이 실패하지 않을 것)은 충족됐다고 봅니다. 기준 2는 2차에서 충족, 기준 3 충족. 풀 구역 자체를 4 GiB보다 키우는 일(하이퍼바이저 창, Windows 그래픽 메모리 정책)은 지휘 세션의 다음 일로 넘깁니다(차례 2의 조사 결과를 씁니다). B27(고침 끔으로 BO 내역 받기)은 돌리지 않았습니다.
+
+### B26: 2787, 장치 시작 직후 — 영수증 전·Blender 4.5.9 무거운 장면·영수증 후 (원문 발췌)
+
+```
+NWGL poolreceipt pool when=now read=1 version=16 segment_mib=4096 admit_mib=3840 base_segment_mib=4096 ram_mib=13342 reserved_mib=131 peak_reserved_mib=131 promised_mib=131 held_mib=132 committed_mib=131 reserved_allocations=823 reserve_failures=0 floor_refusals=0 segment_refusals=0 headroom_refusals=0 refusals_low_nosignal_backing_arith=0,0,0,0 new_slab_failures=0 pressure_waits=0 pressure_failed=0 native_staging_mib=0
+NWGL poolreceipt pool-bounds when=now segment_mib=4096 broker_mib=4608 broker_bound_mib=4352 graphics_share_mib=6671 share_bound_mib=6415 base_segment_mib=4096 pool_percent=75 policy_percent=50 policy_max_percent=80 policy_cpu_only_mib=16384 policy_flags=0x0
+NWGL poolreceipt pool-last-refusal when=now reason=0 request_bytes=0x0 reserved_mib=0 held_mib=0 committed_mib=0 high=0 low=0 required_mib=0 reserve_cap_mib=0 private_mib=0 time_ms=0
+NWGL poolreceipt pool when=now read=1 version=16 segment_mib=4096 admit_mib=3840 base_segment_mib=4096 ram_mib=13342 reserved_mib=161 peak_reserved_mib=3802 promised_mib=417 held_mib=2912 committed_mib=2529 reserved_allocations=889 reserve_failures=0 floor_refusals=0 segment_refusals=1 headroom_refusals=0 refusals_low_nosignal_backing_arith=0,0,0,0 new_slab_failures=0 pressure_waits=0 pressure_failed=0 native_staging_mib=0
+NWGL poolreceipt pool-bounds when=now segment_mib=4096 broker_mib=4608 broker_bound_mib=4352 graphics_share_mib=6671 share_bound_mib=6415 base_segment_mib=4096 pool_percent=75 policy_percent=50 policy_max_percent=80 policy_cpu_only_mib=16384 policy_flags=0x0
+NWGL poolreceipt pool-last-refusal when=now reason=6 request_bytes=0x20000000 reserved_mib=3343 held_mib=3728 committed_mib=3471 high=2 low=2 required_mib=3855 reserve_cap_mib=4096 private_mib=256 time_ms=204218
+NWBL viewport fps mode=SOLID frames=465 seconds=20.0 fps=23.2
+NWBL viewport fps mode=MATERIAL frames=280 seconds=30.0 fps=9.3
+NWBL viewport fps mode=RENDERED frames=284 seconds=30.0 fps=9.5
+NWBL render BLENDER_EEVEE_NEXT ok seconds=10.7 file=697285
+NWBL render CYCLES ok seconds=25.6 file=733483
+measure-memory-refusal hr=0x8007000e qpc=4905221785 00000003 00000001 00000000 00001cfe 00000000 00000001 00000001 0000000f 20000000 00000000 00000001 00000000 00000fef 00000001 00000000 00000000
+measure-memory-state hr=0x8007000e qpc=4905222867 00000003 00000001 00000000 00001cfe 00000000 00000001 00000000 00000fee c81a9600 00000000 0000002e 00000000 00000000 00000000 00000000 00000000
+reject-screen-create hr=0x80004005 qpc=4905223192 00000fee 00000001 20000000 00000000 8007000e 00000000 0000000f
+```
+
+### P1: nwgl_probe --isolate (2787) 요약과 poolramp 판정 줄
+
+```
+NWGL poolramp step=10 held_mib=2560 objects=10360 step_ms=1063 atlas128=1/0x0 atlas64=-1/0x0 atlas32=-1/0x0
+NWGL poolramp step=11 held_mib=2816 objects=11396 step_ms=953 atlas128=1/0x0 atlas64=-1/0x0 atlas32=-1/0x0
+NWGL poolramp step=12 held_mib=3072 objects=12432 step_ms=954 atlas128=1/0x0 atlas64=-1/0x0 atlas32=-1/0x0
+NWGL poolramp step=13 held_mib=3328 objects=13468 step_ms=1188 atlas128=0/0x505 atlas64=1/0x0 atlas32=0/0x505
+NWGL poolramp step=14 held_mib=3584 objects=14504 step_ms=1047 atlas128=0/0x505 atlas64=0/0x505 atlas32=0/0x505
+NWGL poolramp step=15 held_mib=3648 objects=14508 held_refused=texture error=0x505 step_ms=1109
+NWGL poolramp ramp peak_held_mib=3648 first_atlas_failure_held_mib=3328 judged_2g=1
+NWGL poolramp churn held_mib=2624 freed_mib=1024 now=1 finish=-1 after_100ms=-1 after_1s=-1 last_error=0x0
+NWGL poolramp judged_2g=1 after_release=1 draw=1 gl_errors=0 result=PASS
+NWGL summary isolate=1 info=PASS buffers=PASS cubemap=PASS readback=PASS layered=PASS recover=PASS blenderinit=PASS shared=PASS xfb=PASS msaa=PASS compute=PASS shadowatlas=PASS layercopy=PASS drawbuf0none=PASS poolramp=PASS passed=15 failed=0
+reject-private-escape hr=0xd000009a 00000001 d000009a 00004000 00004000 00002020 00000001 00000001
+reject-batch hr=0x80004005 00000003 0000041e 00000000 00000101
+reject-screen-create hr=0x80004005 000034b8 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b1 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b1 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b1 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b1 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b1 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b1 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b1 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b1 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-wgl-alloc-retry hr=0x8007000e 00000008 000003e8 00000001 00000204 00000007 00000001
+reject-batch hr=0x80004005 00000005 00000005 00020400 00001001
+reject-wgl-resource hr=0x8007000e 00000d07 00000400 00010400 00000080 0000000a 00000004 00000002 000034b1 00000000
+reject-screen-create hr=0x80004005 000034b8 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b2 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b2 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b2 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b2 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b2 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b2 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b2 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000034b2 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-wgl-alloc-retry hr=0x8007000e 00000008 000003e8 00000001 00000081 00000006 00000001
+reject-batch hr=0x80004005 00000005 00000005 00008100 00001001
+reject-wgl-resource hr=0x8007000e 00000d07 00000400 00010400 00000020 0000000a 00000004 00000002 000034b2 00000000
+reject-screen-create hr=0x80004005 000038c1 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 20400000 00000000 8007000e 00000000 0000000f
+reject-wgl-alloc-retry hr=0x8007000e 00000008 000003e8 00000001 00000204 00000004 00000001
+reject-batch hr=0x80004005 00000005 00000005 00020400 00001001
+reject-wgl-resource hr=0x8007000e 00000d07 00000400 00010400 00000080 0000000a 00000004 00000002 000038bd 00000000
+reject-screen-create hr=0x80004005 000038bd 00000001 10200000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 10200000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 10200000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 10200000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 10200000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 10200000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 10200000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 10200000 00000000 8007000e 00000000 0000000f
+reject-wgl-alloc-retry hr=0x8007000e 00000008 000003e8 00000001 00000102 00000000 00000001
+reject-batch hr=0x80004005 00000005 00000005 00010200 00001001
+reject-wgl-resource hr=0x8007000e 00000d07 00000400 00010400 00000040 0000000a 00000004 00000002 000038bd 00000000
+reject-screen-create hr=0x80004005 000038bd 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038bd 00000001 08100000 00000000 8007000e 00000000 0000000f
+reject-wgl-alloc-retry hr=0x8007000e 00000008 000003e8 00000001 00000081 00000000 00000001
+reject-batch hr=0x80004005 00000005 00000005 00008100 00001001
+reject-wgl-resource hr=0x8007000e 00000d07 00000400 00010400 00000020 0000000a 00000004 00000002 000038bd 00000000
+reject-screen-create hr=0x80004005 000038c5 00000001 01020000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038c1 00000001 01020000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038c1 00000001 01020000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038c1 00000001 01020000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038c1 00000001 01020000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038c1 00000001 01020000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038c1 00000001 01020000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038c1 00000001 01020000 00000000 8007000e 00000000 0000000f
+reject-screen-create hr=0x80004005 000038c1 00000001 01020000 00000000 8007000e 00000000 0000000f
+reject-wgl-alloc-retry hr=0x8007000e 00000008 000003e8 00000001 00000010 00000004 00000001
+reject-batch hr=0x80004005 00000005 00000005 00001020 00001001
+reject-wgl-resource hr=0x8007000e 00005402 00000800 00010800 00000001 0000000a 00000004 00000002 000038c1 00000000
+```
+
+### Blender 5.0.1 기본 시험 (2787, 09:4x) — 원문
+
+```
+Q job 9 done -> /Users/angigyeom/Desktop/DEV/NWOAS/nwoas_scripts/apps-s282/runs/B27-blender5-modes-2787-20261127-092756.txt
+APPS B21 BLENDER 5.0.1 MODES (2787): viewport solid/wire/material/rendered screenshots, Workbench/EEVEE/Cycles-CPU renders; refusal trace
+O NWBL backend OPENGL | Apple M1 (G13G) | 4.6 (Core Profile) Mesa 26.3.0-devel
+O NWBL mode SOLID
+O NWBL shot solid ok
+O NWBL mode WIREFRAME
+O NWBL shot wire ok
+O NWBL mode MATERIAL
+O NWBL shot material ok
+O NWBL mode RENDERED
+O NWBL shot rendered ok
+O NWBL mode SOLID
+O NWBL render BLENDER_WORKBENCH ok seconds=0.4 file=342579
+O NWBL render BLENDER_EEVEE_NEXT ok seconds=4.5 file=290653
+O NWBL render CYCLES ok seconds=3.1 file=409738
+O NWBL done
+OLINES 14
+REJECTLINES 0
+APPS B21 DONE
+```
+
+위 실행으로 끝났다는 기준 3의 Blender 5.0.1 항목을 채웁니다(뷰포트 4방식 캡처, Workbench·EEVEE·Cycles CPU 렌더 모두 ok, `REJECTLINES` 줄 참조).
