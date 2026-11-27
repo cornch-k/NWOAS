@@ -12,7 +12,7 @@
 //   heaps        DEFAULT heaps: textures 16 MiB, RT/DS 32 MiB, buffers 4 MiB, MSAA RT/DS 8 MiB (4 MiB aligned)
 //   placed-*     Godot's default textures (2D white/black..., D16 depth, cube, cube array, 3D 4x4x4, 2D arrays) and
 //                what its renderer makes next (mipmapped 2D, BC1/BC3/BC7, R11G11B10 and RGBA16F render targets, D32 and
-//                D24S8 depth, 1D, a UAV 3D texture, 4x MSAA colour), each placed after GetResourceAllocationInfo
+//                D24S8 depth, 1D, a UAV 3D texture), each placed after GetResourceAllocationInfo
 //   committed-3d a committed Texture3D (control), reserved-2d a reserved Texture2D (when tiled resources are reported)
 //   views        a 65536-entry shader-visible CBV/SRV/UAV heap (Godot's default) and a 1024 sampler heap; typed SRVs
 //                (UNORM and SRGB of the typeless 2D, cube, cube array, 3D, 2D array, R16_UNORM of the D16, BC), RTVs,
@@ -25,6 +25,8 @@
 //                read back and compared
 //   big-rt       a committed 16384x16384 RGBA8 render target: S_OK or E_OUTOFMEMORY are PASS, the device must stay
 //   list1        ID3D12Device4::CreateCommandList1 (a closed list; absent interface = PASS, printed)
+//   placed-msaa4-rgba8, msaa4-clear  last: a 4x RGBA8 render target in a 4 MiB-aligned RT/DS heap, cleared (skipped
+//                when 4x is not reported; the VM's Parallels driver removes the device here, so it runs after the rest)
 // The last line is "NWGI summary passed=N failed=M removed=0x... result=PASS|FAIL".
 // Build: build.ps1 (ARM64 and x64 with the VM's MSVC). Run: nwd3d12_godotinit.exe [--warp] [--skip-big] [--timeout 120]
 #include <windows.h>
@@ -392,16 +394,18 @@ int main(int argc, char **argv) {
       {"msaa4-rgba8", &msaa, TexDesc(T2, DXGI_FORMAT_R8G8B8A8_TYPELESS, 256, 256, 1, 1, RTF, 4),
        DXGI_FORMAT_R8G8B8A8_UNORM, false, true},
   };
-  for (Item &it : items) {
+  // MSAA is placed last (end of main): the VM's Parallels D3D12 driver removed the device on that placement, and a
+  // removal there must not hide the steps Godot needs at start-up
+  auto placeItem = [&](Item &it) {
     char stepName[64];
     snprintf(stepName, sizeof(stepName), "placed-%s", it.name);
     if (it.optional && !msaaOk) {
       Step(stepName, true, S_OK, "skipped=1 (4x RGBA8 not reported)");
-      continue;
+      return;
     }
     if (!it.heap->heap) {
       Step(stepName, false, E_POINTER, "no_heap=1");
-      continue;
+      return;
     }
     D3D12_CLEAR_VALUE cv = {};
     cv.Format = it.clear;
@@ -412,7 +416,9 @@ int main(int argc, char **argv) {
          (int)it.desc.Dimension, (int)it.desc.Format, (unsigned long long)it.desc.Width, it.desc.Height,
          it.desc.DepthOrArraySize, it.desc.MipLevels, (unsigned)it.desc.Flags, (unsigned long long)size,
          (unsigned long long)align);
-  }
+  };
+  for (int i = 0; i < ICOUNT; ++i)
+    if (i != IMSAA) placeItem(items[i]);
 
   // committed 3D (control) and reserved 2D
   ID3D12Resource *committed3d = nullptr, *reserved2d = nullptr;
@@ -837,6 +843,24 @@ int main(int argc, char **argv) {
     } else {
       Step("list1", true, h, "device4=0");
     }
+  }
+
+  // placed-msaa4-rgba8 (last): place, clear through an RTV, submit
+  placeItem(items[IMSAA]);
+  if (items[IMSAA].res && rtvHeap) {
+    D3D12_RENDER_TARGET_VIEW_DESC v = {};
+    v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    v.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+    D3D12_CPU_DESCRIPTOR_HANDLE h = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += (SIZE_T)4 * rtvInc;
+    g_dev->CreateRenderTargetView(items[IMSAA].res, &v, h);
+    Barrier(g.list, items[IMSAA].res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const float grey[4] = {0.5f, 0.5f, 0.5f, 1.0f};
+    g.list->ClearRenderTargetView(h, grey, 0, nullptr);
+    HRESULT hm = Submit(g);
+    Step("msaa4-clear", SUCCEEDED(hm), hm);
+  } else {
+    Step("msaa4-clear", !msaaOk, S_OK, "skipped=1");
   }
 
   for (Item &it : items) Release(it.res);
