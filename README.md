@@ -132,6 +132,15 @@ licensed under Apache-2.0:
 - Copyright (C) 2019 osy86. All rights reserved.
 - Copyright (C) 2021 The Asahi Linux Contributors
 
+## License
+
+This repository is licensed under the [MIT + NO CLAUDE License (`MITNC-1.0`)](LICENSE)
+(`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). It applies to the work authored
+in this project. Third-party and upstream-derived material keeps its original
+license and notices: `macvdmtool/` (Apache-2.0, see `macvdmtool/LICENSE`), files
+taken from or patching m1n1, Project Mu, Mesa and windows-on-m1 (see the file
+headers and the `THIRD_PARTY.md` / `LICENSE.*` files next to them).
+
 ## Note
 
 Historical root `NWOAS/autounattend.xml` contains automatic disk-wipe directives;
